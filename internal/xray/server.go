@@ -89,6 +89,23 @@ func (s *Server) SetVoiceManager(vm *VoiceManager) {
 	s.mux.Handle("/v1/voice", vm)
 }
 
+// MapsPath is where the graph viewer for --mental-maps-dir is mounted. It sits
+// under /v1/, so every request passes the session check like the rest of the API.
+const MapsPath = "/v1/maps/"
+
+// SetMaps mounts the graph viewer built by viewer.Handler at MapsPath. The page's
+// <base> must be BasePath + MapsPath; use MapsPrefix. Must be called before the
+// server starts accepting connections.
+func (s *Server) SetMaps(h http.Handler) {
+	if h != nil {
+		s.mux.Handle(MapsPath, h)
+	}
+}
+
+// MapsPrefix is the public path of the graph viewer: the base path, if the
+// server runs under one, then MapsPath.
+func (s *Server) MapsPrefix() string { return s.basePath + MapsPath }
+
 // SetMCPAuth mounts the MCP resource endpoint and the co-located OAuth 2.1
 // authorization server on the main mux. auth provides discovery + token
 // issuance; mcpHandler is the bearer-guarded MCP JSON-RPC handler (built via
@@ -260,8 +277,9 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 			return
 		}
 
-		// Unauthenticated — redirect browsers, return 401 for API/WS
-		if strings.HasPrefix(path, "/v1/") {
+		// Unauthenticated — redirect browsers, return 401 for API/WS. The graph
+		// viewer's page is opened from the address bar, so it is a browser route.
+		if strings.HasPrefix(path, "/v1/") && path != MapsPath {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte(`{"error":"unauthorized"}`)) //nolint:errcheck

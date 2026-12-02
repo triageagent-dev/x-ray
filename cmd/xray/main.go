@@ -36,6 +36,7 @@ import (
 	msengine "github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	msindex "github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	graphmcp "github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/viewer"
 	arconfig "github.com/triageagent-dev/x-ray/v2/internal/config"
 	"github.com/triageagent-dev/x-ray/v2/internal/observability"
 	"github.com/triageagent-dev/x-ray/v2/internal/version"
@@ -671,6 +672,15 @@ func main() {
 		xray.WithBasePath(xray.BasePath(publicURL)))
 	if meshInst != nil {
 		srv.JoinMesh(meshInst, meshSelf) // a sign-in may complete on any replica
+	}
+
+	// The maps loaded by --mental-maps-dir (and any carried in MemoryCells) get a
+	// browser graph page at /v1/maps/, behind the same sign-in as the API.
+	if memMapsDeps != nil {
+		if maps, ok := memMapsDeps.Resolver.(viewer.Maps); ok {
+			srv.SetMaps(viewer.Handler(srv.MapsPrefix(), maps, *memMapsDeps, version.Version))
+			log.Info().Str("path", srv.MapsPrefix()).Msg("mental maps graph page enabled")
+		}
 	}
 
 	if gcpProject != "" || geminiAPIKey != "" {
