@@ -1679,6 +1679,8 @@ let hitTimestamps = []
 function connectStream() {
   if (typeof WebSocket === "undefined") return
   if (inHost) return // sandboxed MCP host iframe — no HTTP origin to dial
+  // A host that serves this page without the /ws hub says so in a meta tag.
+  if (document.querySelector('meta[name="xray-stream"][content="off"]')) return
   if (location.protocol !== "http:" && location.protocol !== "https:") return // e.g. a file:// preview
   setInterval(updateStreamHud, 2000) // ages the rolling hit count back down between hits
   updateStreamHud()

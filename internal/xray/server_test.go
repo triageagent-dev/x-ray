@@ -823,3 +823,35 @@ func TestServer_DevUser_OnlyWithSignInOff(t *testing.T) {
 	dev.Handler().ServeHTTP(w, req)
 	assert.JSONEq(t, `{"username":"alice","userID":"github:1"}`, w.Body.String())
 }
+
+// ── graph viewer for --mental-maps-dir ────────────────────────────────────────
+
+func TestServer_MapsViewer_RequiresSignIn(t *testing.T) {
+	s := NewServer(zerolog.Nop(), NewMemoryStore(), nil,
+		GitHubOAuthConfig{ClientID: "test-client"}, AzureOAuthConfig{}, "", 0, nil)
+	s.SetMaps(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("maps")) }))
+	h := s.Handler()
+
+	// The page is opened from the address bar: send the browser to sign in.
+	w := do(t, h, "GET", "/v1/maps/", nil)
+	assert.Equal(t, http.StatusFound, w.Code)
+	assert.Equal(t, "/login", w.Header().Get("Location"))
+
+	// Its data answers 401, and nothing reaches the handler.
+	for _, p := range []string{"/v1/maps/projects", "/v1/maps/graph?project=x", "/v1/maps/node?qn=x", "/v1/maps/search?q=x"} {
+		w = do(t, h, "GET", p, nil)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, p)
+		assert.NotContains(t, w.Body.String(), "maps", p)
+	}
+
+	// A signed-in session reaches it.
+	w = authedDo(t, h, "GET", "/v1/maps/projects", nil)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "maps", w.Body.String())
+}
+
+func TestServer_MapsViewer_PrefixFollowsBasePath(t *testing.T) {
+	s := NewServer(zerolog.Nop(), NewMemoryStore(), nil, GitHubOAuthConfig{}, AzureOAuthConfig{}, "", 0, nil, WithBasePath("/xray"))
+	assert.Equal(t, "/xray/v1/maps/", s.MapsPrefix())
+	assert.Equal(t, "/v1/maps/", NewServer(zerolog.Nop(), NewMemoryStore(), nil, GitHubOAuthConfig{}, AzureOAuthConfig{}, "", 0, nil).MapsPrefix())
+}

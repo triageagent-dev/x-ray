@@ -12,6 +12,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"html"
 	"net/http"
 	"strings"
 	"sync"
@@ -61,6 +62,24 @@ func builtPage() string {
 	})
 	return pageHTML
 }
+
+// PageFor returns the browser page for a host that serves it under base (a
+// path ending in "/", for example "/v1/maps/") rather than at /ui next to
+// /graph. A <base> tag points the page's relative fetches (./graph, ./node,
+// ./projects, ./version, ./metrics) at base; stream false adds a marker that
+// keeps the page from dialling a /ws hub the host does not serve. base is
+// escaped for an HTML attribute, so a path with a quote cannot break out of it.
+// The About link is left out: that sheet is served by /ui only.
+func PageFor(base string, stream bool) string {
+	head := `<base href="` + html.EscapeString(base) + `">`
+	if !stream {
+		head += `<meta name="xray-stream" content="off">`
+	}
+	page := strings.Replace(builtPage(), aboutLink, "", 1)
+	return strings.Replace(page, "<head>", "<head>"+head, 1)
+}
+
+const aboutLink = `<a class="about" href="/ui/about">About</a>`
 
 // Register wires the MCP App onto an existing MCPServer: the ui:// resource, the
 // show_code_graph tool that renders it, and the code_graph_data tool the inline

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **The maps loaded by `--mental-maps-dir` have a graph page at `/v1/maps/`.** The server gave them to voice and MCP only, and its graph page lived in `xray graph serve-snapshots`, so a map loaded this way could not be looked at. `/v1/maps/` serves the same page, with the map selector, and its `projects`, `graph`, `node`, `search`, `version` and `metrics` endpoints, for every map in the registry, including maps carried in `MemoryCell`s. It sits under `/v1/` behind the same sign-in as the rest of the API (an unsigned browser is sent to sign in, a script gets 401), follows a path in `--public-url`, and is read-only. The About link and the live `/ws` stream are left out. Without `--mental-maps-dir` nothing changes.
+
 ## [2.10.1] - 2026-11-21
 
 ### Added
