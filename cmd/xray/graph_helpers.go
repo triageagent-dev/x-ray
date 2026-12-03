@@ -71,6 +71,12 @@ func registerAccessFlags(fs *flag.FlagSet) accessFlags {
 // says at startup what an exposed server would otherwise leave unsaid: that
 // nobody is asked for a credential.
 func (a accessFlags) config(addr string, logger zerolog.Logger) (httpguard.Config, error) {
+	return a.configAuth(addr, logger, false)
+}
+
+// configAuth is config for a server that checks agent tokens itself (auth
+// mode), where "no -auth-token-file" does not mean "nobody is asked".
+func (a accessFlags) configAuth(addr string, logger zerolog.Logger, authMode bool) (httpguard.Config, error) {
 	cfg := httpguard.Config{Addr: addr, AllowedHosts: splitList(*a.allowedHosts), AllowedOrigins: splitList(*a.allowedOrigins)}
 	if *a.tokenFile != "" {
 		tok, err := httpguard.LoadToken(*a.tokenFile)
@@ -79,7 +85,7 @@ func (a accessFlags) config(addr string, logger zerolog.Logger) (httpguard.Confi
 		}
 		cfg.Token = tok
 		logger.Info().Str("tokenFile", *a.tokenFile).Msg("access: bearer token required on every route but /healthz")
-	} else if !httpguard.IsLoopback(addr) {
+	} else if !authMode && !httpguard.IsLoopback(addr) {
 		logger.Warn().Str("addr", addr).Msg("access: listening beyond loopback with no -auth-token-file — anyone who can reach this address can read every map, and write with -writable")
 	}
 	return cfg, nil

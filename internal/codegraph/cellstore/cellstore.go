@@ -203,7 +203,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 				Annotations: map[string]string{annHash: h, annMap: label, annRel: rel},
 			},
 			Spec: mcell.MemoryCellSpec{
-				ID: name, Kind: kindNote, Scope: "public", Subject: label,
+				ID: name, Kind: kindNote, Scope: "private", Subject: label,
 				Title: titleOf(res, rel), Content: previewOf(res), Confidence: "1.0", Status: "active",
 				CreatedAt: now(), UpdatedAt: now(),
 				Data: map[string]mcell.DataEntry{"result": {Bytes: b64(blob), Mime: "application/json"}},

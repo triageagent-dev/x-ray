@@ -79,7 +79,7 @@ func runServeSnapshots(argv []string) error {
 	if err != nil {
 		return err
 	}
-	accessCfg, err := access.config(*addr, logger)
+	accessCfg, err := access.configAuth(*addr, logger, *requireToken)
 	if err != nil {
 		return err
 	}

@@ -65,6 +65,15 @@ func TestNotes_RoundTripDiffAndDelete(t *testing.T) {
 	if n.create != 2 {
 		t.Fatalf("created %d cells for two notes", n.create)
 	}
+	var cells mcell.MemoryCellList
+	if err := c.List(ctx, &cells); err != nil {
+		t.Fatal(err)
+	}
+	for _, cl := range cells.Items {
+		if cl.Spec.Scope != "private" {
+			t.Fatalf("note cell %s has scope %q: a tenant's notes must never be public", cl.Name, cl.Spec.Scope)
+		}
+	}
 	got, err := st.Load(ctx, "mem.den")
 	if err != nil || got == nil || len(got.Files) != 2 {
 		t.Fatalf("load: %v %+v", err, got)
