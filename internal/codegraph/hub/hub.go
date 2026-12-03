@@ -11,6 +11,7 @@ package hub
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -108,11 +109,45 @@ func ClientCount() int {
 	return len(clients)
 }
 
+// hidePrefix, when set, keeps every frame about a node whose qualified name
+// starts with it off the stream: the live feed has no identity, so a tenant's
+// memory must not appear on it (ADR-069).
+var hidePrefix atomic.Value // string
+
+// HideNodesWithPrefix keeps frames about nodes whose qualified name starts with
+// prefix from reaching any subscriber. An empty prefix turns the filter off.
+func HideNodesWithPrefix(prefix string) { hidePrefix.Store(prefix) }
+
+func hidden(qn string) bool {
+	p, _ := hidePrefix.Load().(string)
+	return p != "" && strings.HasPrefix(qn, p)
+}
+
 // PublishHit broadcasts a hit event to all connected subscribers and
 // increments each QN's hit counter. A cheap no-op when there are no
 // subscribers AND evt carries no QNs (the common case for HitCount-only
 // callers is still cheap: the map lookups below are O(len(QNs))).
 func PublishHit(evt HitEvent) {
+	if p, _ := hidePrefix.Load().(string); p != "" {
+		qns := make([]string, 0, len(evt.QNs))
+		var kinds []string
+		for i, qn := range evt.QNs {
+			if hidden(qn) {
+				continue
+			}
+			qns = append(qns, qn)
+			if i < len(evt.Kinds) {
+				kinds = append(kinds, evt.Kinds[i])
+			}
+		}
+		if len(qns) == 0 && len(evt.QNs) > 0 {
+			return
+		}
+		evt.QNs = qns
+		if len(evt.Kinds) > 0 {
+			evt.Kinds = kinds
+		}
+	}
 	if len(evt.QNs) > 0 {
 		hitMu.Lock()
 		for _, qn := range evt.QNs {
@@ -141,6 +176,18 @@ func HitCount(qn string) int64 {
 
 // PublishChange broadcasts a graph-update event to all connected subscribers.
 func PublishChange(evt ChangeEvent) {
+	if p, _ := hidePrefix.Load().(string); p != "" && len(evt.Paths) > 0 {
+		paths := make([]string, 0, len(evt.Paths))
+		for _, pa := range evt.Paths {
+			if !hidden(pa) {
+				paths = append(paths, pa)
+			}
+		}
+		if len(paths) == 0 {
+			return
+		}
+		evt.Paths = paths
+	}
 	broadcast(FrameChange, evt)
 }
 

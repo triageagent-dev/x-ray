@@ -1,0 +1,293 @@
+package engine
+
+// NotesStore keeps the rows of a writable notes map somewhere other than the
+// map's .graph.gob.gz file. The served copy is always the in-memory graph;
+// the store is read once, when the server starts, and written after a change
+// (ADR-071). A change writes only the rows that differ, so a note costs one
+// row, not a rewrite of the whole map.
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // pure-Go driver: no CGO, one static binary
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
+)
+
+// NotesData is what a store holds for one notes map: the per-"file" parse
+// results (one note each) and the text→vector cache, the same two pieces a
+// snapshot body carries.
+type NotesData struct {
+	Files map[string]parser.Result
+	Cache map[string][]float32
+}
+
+// NotesStore persists notes maps by label.
+type NotesStore interface {
+	// Labels lists the maps the store holds.
+	Labels(ctx context.Context) ([]string, error)
+	// Load returns one map's rows, or nil when the store has none for label.
+	Load(ctx context.Context, label string) (*NotesData, error)
+	// Sync makes the store's rows for label equal d, writing only the rows
+	// that differ, in one transaction.
+	Sync(ctx context.Context, label string, d NotesData) error
+	// Delete removes every row of the map.
+	Delete(ctx context.Context, label string) error
+	Close() error
+}
+
+// SQLiteNotes is a NotesStore in one SQLite database file.
+type SQLiteNotes struct {
+	db *sql.DB
+
+	mu    sync.Mutex
+	known map[string]*notesKnown // what the database holds, per label, so Sync can diff without reading it back
+}
+
+type notesKnown struct {
+	rels map[string]string   // rel → hash of its stored result
+	vecs map[string]struct{} // key of each stored vector
+}
+
+const notesSchema = `
+CREATE TABLE IF NOT EXISTS notes (
+	label      TEXT NOT NULL,
+	rel        TEXT NOT NULL,
+	hash       TEXT NOT NULL,
+	result     BLOB NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (label, rel)
+);
+CREATE TABLE IF NOT EXISTS vecs (
+	label TEXT NOT NULL,
+	key   TEXT NOT NULL,
+	text  TEXT NOT NULL,
+	vec   BLOB NOT NULL,
+	PRIMARY KEY (label, key)
+);`
+
+// OpenSQLiteNotes opens (creating if needed) the database at path. WAL keeps
+// readers off the writer and a process killed after a commit loses nothing.
+func OpenSQLiteNotes(path string) (*SQLiteNotes, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // one writer; the registry serialises its own writes anyway
+	if _, err := db.Exec(notesSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlite notes schema: %w", err)
+	}
+	return &SQLiteNotes{db: db, known: map[string]*notesKnown{}}, nil
+}
+
+func (s *SQLiteNotes) Close() error { return s.db.Close() }
+
+func (s *SQLiteNotes) Labels(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT label FROM notes UNION SELECT DISTINCT label FROM vecs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	sort.Strings(out)
+	return out, rows.Err()
+}
+
+func (s *SQLiteNotes) Load(ctx context.Context, label string) (*NotesData, error) {
+	d := &NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}}
+	k := &notesKnown{rels: map[string]string{}, vecs: map[string]struct{}{}}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT rel, hash, result FROM notes WHERE label = ?`, label)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var rel, hash string
+		var blob []byte
+		if err := rows.Scan(&rel, &hash, &blob); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var res parser.Result
+		if err := json.Unmarshal(blob, &res); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("note %s/%s: %w", label, rel, err)
+		}
+		d.Files[rel] = res
+		k.rels[rel] = hash
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	vrows, err := s.db.QueryContext(ctx, `SELECT key, text, vec FROM vecs WHERE label = ?`, label)
+	if err != nil {
+		return nil, err
+	}
+	defer vrows.Close()
+	for vrows.Next() {
+		var key, text string
+		var blob []byte
+		if err := vrows.Scan(&key, &text, &blob); err != nil {
+			return nil, err
+		}
+		d.Cache[text] = decodeVec(blob)
+		k.vecs[key] = struct{}{}
+	}
+	if err := vrows.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.known[label] = k
+	s.mu.Unlock()
+	if len(d.Files) == 0 && len(d.Cache) == 0 {
+		return nil, nil
+	}
+	return d, nil
+}
+
+func (s *SQLiteNotes) Sync(ctx context.Context, label string, d NotesData) error {
+	s.mu.Lock()
+	k := s.known[label]
+	s.mu.Unlock()
+	if k == nil { // first write for a label this process never loaded
+		if _, err := s.Load(ctx, label); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		k = s.known[label]
+		s.mu.Unlock()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // a committed tx makes this a no-op
+
+	nextRels := make(map[string]string, len(d.Files))
+	now := nowUnix()
+	for rel, res := range d.Files {
+		blob, err := json.Marshal(res)
+		if err != nil {
+			return fmt.Errorf("note %s/%s: %w", label, rel, err)
+		}
+		h := sum(blob)
+		nextRels[rel] = h
+		if k.rels[rel] == h {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO notes (label, rel, hash, result, updated_at) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(label, rel) DO UPDATE SET hash = excluded.hash, result = excluded.result, updated_at = excluded.updated_at`,
+			label, rel, h, blob, now); err != nil {
+			return err
+		}
+	}
+	for rel := range k.rels {
+		if _, ok := nextRels[rel]; !ok {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE label = ? AND rel = ?`, label, rel); err != nil {
+				return err
+			}
+		}
+	}
+
+	nextVecs := make(map[string]struct{}, len(d.Cache))
+	for text, vec := range d.Cache {
+		key := sum([]byte(text))
+		nextVecs[key] = struct{}{}
+		if _, ok := k.vecs[key]; ok {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR REPLACE INTO vecs (label, key, text, vec) VALUES (?, ?, ?, ?)`,
+			label, key, text, encodeVec(vec)); err != nil {
+			return err
+		}
+	}
+	for key := range k.vecs {
+		if _, ok := nextVecs[key]; !ok {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM vecs WHERE label = ? AND key = ?`, label, key); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.known[label] = &notesKnown{rels: nextRels, vecs: nextVecs}
+	s.mu.Unlock()
+	return nil
+}
+
+func nowUnix() int64 { return time.Now().Unix() }
+
+func (s *SQLiteNotes) Delete(ctx context.Context, label string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE label = ?`, label); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vecs WHERE label = ?`, label); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.known, label)
+	s.mu.Unlock()
+	return nil
+}
+
+func sum(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+func encodeVec(v []float32) []byte {
+	b := make([]byte, 4*len(v))
+	for i, f := range v {
+		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(f))
+	}
+	return b
+}
+
+func decodeVec(b []byte) []float32 {
+	v := make([]float32, len(b)/4)
+	for i := range v {
+		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))
+	}
+	return v
+}

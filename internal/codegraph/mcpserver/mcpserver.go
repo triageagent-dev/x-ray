@@ -19,6 +19,7 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
+	"github.com/triageagent-dev/x-ray/v2/internal/memfiles"
 )
 
 // Updater re-indexes changed files into the live graph. Implemented by the
@@ -41,6 +42,10 @@ type Note struct {
 	Title string            // optional short name
 	Attrs map[string]string // optional caller facets (session, topic); the server adds "at" and "expires"
 	TTL   time.Duration     // how long to keep it: 0 = the server default, TTLNever (negative) = forever
+	// Key, when set, names the note: a second Remember with the same key replaces
+	// the first instead of adding another. A key is a relative path of plain
+	// names ("<project>/<name>"); the caller has already validated it.
+	Key string
 }
 
 // Remembered reports where a note landed.
@@ -69,6 +74,8 @@ type Rememberer interface {
 	// is not a Memory node in a notes map: forget is the undo of remember, not
 	// a general delete.
 	Forget(ctx context.Context, label, qn string) (Forgotten, error)
+	// ForgetKey removes the note that Remember stored under key.
+	ForgetKey(ctx context.Context, label, key string) (Forgotten, error)
 }
 
 // Deps are the graph + index + updater the tools operate on.
@@ -97,6 +104,24 @@ type Deps struct {
 	// in the remember tool's description so the caller knows what silence
 	// means. Zero reads as DefaultMemoryTTL, negative as never.
 	MemoryTTL time.Duration
+
+	// MemoryFiles, when set, puts remember and forget in the mode for Claude
+	// Code's memory files (ADR-070): a memory has a project and a name, saving
+	// the same pair again replaces it, none expires, and the Sink (when there
+	// is one) writes the Markdown file after the map has the memory.
+	MemoryFiles *MemoryFiles
+}
+
+// MemoryFileSink writes and removes the Markdown copy of a memory.
+type MemoryFileSink interface {
+	Write(f memfiles.File) error
+	Remove(project, name string) error
+}
+
+// MemoryFiles marks a notes map as a memory-files map. Sink may be nil: the
+// map still takes memories by name, with no files written.
+type MemoryFiles struct {
+	Sink MemoryFileSink
 }
 
 // Resolved is one map's graph + index, returned by a Resolver. It is the

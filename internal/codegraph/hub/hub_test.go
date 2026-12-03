@@ -130,3 +130,44 @@ func TestPublishChangeNoSubscribersIsNoop(t *testing.T) {
 	}
 	PublishChange(ChangeEvent{Op: "update", Paths: []string{"a.go"}})
 }
+
+func TestHideNodesWithPrefix_KeepsTenantMemoryOffTheFeed(t *testing.T) {
+	ResetForTest()
+	defer ResetForTest()
+	HideNodesWithPrefix("mem.")
+	defer HideNodesWithPrefix("")
+
+	ch, unsub := Subscribe()
+	defer unsub()
+
+	// A hit that names only a tenant's memory sends nothing.
+	PublishHit(HitEvent{QNs: []string{"mem.den//memory/p/x.md::x"}, Kinds: []string{"Memory"}})
+	PublishChange(ChangeEvent{Op: "update", Paths: []string{"mem.den//memory/p/x.md"}})
+	select {
+	case f := <-ch:
+		t.Fatalf("a tenant's memory reached the feed: %s", f.Data)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// A mixed hit keeps the visible nodes, and Kinds stays parallel to QNs.
+	PublishHit(HitEvent{QNs: []string{"mem.den//a", "code//b.go::F"}, Kinds: []string{"Memory", "Func"}})
+	f := <-ch
+	var evt HitEvent
+	if err := json.Unmarshal(f.Data, &evt); err != nil {
+		t.Fatal(err)
+	}
+	if len(evt.QNs) != 1 || evt.QNs[0] != "code//b.go::F" || len(evt.Kinds) != 1 || evt.Kinds[0] != "Func" {
+		t.Fatalf("filtered hit: %+v", evt)
+	}
+	if HitCount("mem.den//a") != 0 {
+		t.Fatal("a hidden node was counted")
+	}
+
+	PublishChange(ChangeEvent{Op: "update", Paths: []string{"mem.den//x", "code//y.go"}})
+	f = <-ch
+	var ce ChangeEvent
+	_ = json.Unmarshal(f.Data, &ce)
+	if len(ce.Paths) != 1 || ce.Paths[0] != "code//y.go" {
+		t.Fatalf("filtered change: %+v", ce)
+	}
+}

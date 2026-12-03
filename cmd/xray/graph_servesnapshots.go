@@ -14,11 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	tenantacc "github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantadmin"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
 	buildinfo "github.com/triageagent-dev/x-ray/v2/internal/version"
 )
@@ -44,6 +46,14 @@ func runServeSnapshots(argv []string) error {
 	skillsMap := fs.String("skills-map", "skills", "map label backing list_skills/get_skill (one Doc node per SKILL.md); empty disables both tools")
 	memoryMap := fs.String("memory-map", "session", "map label that remember writes into by default; created on first use; empty disables the tool (needs -writable)")
 	memoryTTL := fs.String("memory-ttl", mcpserver.FormatTTL(mcpserver.DefaultMemoryTTL), "how long a note lives when remember names no ttl: a duration (7d, 24h, 90m) or never; expired notes are swept on read and hourly")
+	storePath := fs.String("store-path", "", "keep notes maps (the -memory-map, and every tenant's memory) in this SQLite file instead of rewriting their .graph.gob.gz on each note (ADR-071). Notes still serve from memory; the file is read once at start. Empty = notes live in -snapshot-dir as before")
+	storeImport := fs.String("store-import", "", "comma list of notes maps to copy from their .graph.gob.gz into -store-path on first start (default: the -memory-map; a lone dash means none). The files are read, never changed")
+	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs -store-path). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
+	grantsFile := fs.String("agent-grants-file", "", "import the agents of an earlier grants file (JSON: name, sha256 of the token, tenants) into the store at start, skipping any agent that exists. Agents are normally created with the admin endpoint or `xray graph agent-token`")
+	tokenTTL := fs.String("agent-token-ttl", "90d", "how long a new agent token lasts when its creator names no ttl: 90d, 24h, or never. Existing tokens keep the expiry they have")
+	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
+	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
+	flushDirs := fs.String("memory-flush-dir", "", "tenant=dir[,tenant=dir]: set where a tenant's memories are written as Claude Code's Markdown files, creating the tenant if missing (needs -store-path). The same can be set with the admin endpoint (ADR-070)")
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
 	keyPath := snapshotKeyFlag(fs)
 	recipient := snapshotRecipientFlag(fs)
@@ -107,8 +117,52 @@ func runServeSnapshots(argv []string) error {
 
 	// remember needs somewhere to persist: on a read-only dir the tool is left
 	// unregistered rather than registered-and-failing.
+	var store *engine.SQLiteNotes
+	if *storePath != "" {
+		store, err = engine.OpenSQLiteNotes(*storePath)
+		if err != nil {
+			return fmt.Errorf("-store-path: %w", err)
+		}
+		defer store.Close()
+		reg.SetNotesStore(store)
+		logger.Info().Str("path", *storePath).Msg("notes store: SQLite; notes maps persist as rows, not as files")
+	}
+	// Tenancy lives in the store: tenants, agents and grants are records an admin
+	// changes while the server runs (ADR-069). It needs the SQLite file.
+	var accessSvc *tenantacc.Service
+	var accessStore *tenantacc.SQLite
+	seedTenants, err := parseTenants(*tenantsFlag)
+	if err != nil {
+		return err
+	}
+	seedFlush, err := parseFlushDirs(*flushDirs)
+	if err != nil {
+		return err
+	}
+	if *storePath == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "") {
+		return fmt.Errorf("-tenants, -memory-flush-dir and -agent-grants-file need -store-path: tenants live in the store")
+	}
+	var hideTenants func(string) bool
+	if *storePath != "" {
+		accessStore, err = tenantacc.OpenSQLite(*storePath)
+		if err != nil {
+			return fmt.Errorf("access store: %w", err)
+		}
+		defer accessStore.Close()
+		accessSvc = tenantacc.NewService(accessStore)
+		if err := accessSvc.Load(ctx); err != nil {
+			return fmt.Errorf("access store: %w", err)
+		}
+		if err := seedAccess(ctx, accessSvc, seedTenants, seedFlush, *grantsFile, logger); err != nil {
+			return err
+		}
+		// The open page endpoints and the live feed must not show a tenant's memory.
+		hideTenants = engine.TenantVisibility("")
+		hub.HideNodesWithPrefix(engine.TenantLabelPrefix)
+	}
+
 	var memory mcpserver.Rememberer
-	if *memoryMap != "" && *writable {
+	if *memoryMap != "" && (*writable || store != nil) {
 		memory = reg
 		logger.Info().Str("map", *memoryMap).Str("defaultTTL", mcpserver.FormatTTL(noteTTL)).Msgf("memory: notes map %q, default ttl %s", *memoryMap, mcpserver.FormatTTL(noteTTL))
 	} else if *memoryMap != "" {
@@ -136,6 +190,28 @@ func runServeSnapshots(argv []string) error {
 		}
 		registered++
 	}
+	if store != nil {
+		// The store's maps replace any file of the same label; then the files
+		// named for import are copied in once, if the store does not hold them.
+		if err := reg.LoadStoredNotes(ctx); err != nil {
+			return err
+		}
+		imports := splitList(*storeImport)
+		if len(imports) == 0 && *memoryMap != "" {
+			imports = []string{*memoryMap}
+		}
+		if *storeImport == "-" {
+			imports = nil
+		}
+		for _, label := range imports {
+			if _, err := reg.ImportNotesFile(ctx, label); err != nil {
+				return err
+			}
+		}
+		if registered == 0 {
+			registered = len(reg.Labels())
+		}
+	}
 	if registered == 0 {
 		return fmt.Errorf("no usable snapshots in %s (all failed fingerprint/format checks)", *snapDir)
 	}
@@ -157,13 +233,60 @@ func runServeSnapshots(argv []string) error {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: reg, Logger: logger, SkillsMap: *skillsMap, Memory: memory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
+	// With tenancy on, the plain endpoint sees no tenant's memory.
+	var plain mcpserver.Resolver = reg
+	if accessSvc != nil {
+		plain = scopedResolver{Registry: reg, visible: engine.TenantVisibility("")}
+	}
+	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: memory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
+	if accessSvc != nil {
+		router := newTenantRouter(accessSvc, reg, memory, *skillsMap, logger)
+		var syncs *syncManager
+		if !*noImport {
+			syncs = &syncManager{reg: reg, svc: accessSvc, every: *syncEvery, logger: logger, running: map[string]*runningSync{}}
+			go syncs.loop(ctx)
+		}
+		defTTL, err := tenantacc.ParseTTL(*tokenTTL)
+		if err != nil {
+			return fmt.Errorf("-agent-token-ttl: %w", err)
+		}
+		admin := tenantadmin.Handler(accessSvc, tenantadmin.Hooks{
+			DefaultTokenTTL: defTTL,
+			DeleteMemory: func(ctx context.Context, tenant string) error {
+				router.forget(tenant)
+				_, err := reg.RemoveNotesMap(ctx, engine.TenantMapLabel(tenant))
+				return err
+			},
+			Changed: func() {
+				router.forgetAll()
+				if syncs != nil {
+					syncs.poke()
+				}
+			},
+		})
+		// Checks are served from memory; this notices a change another process made to the store.
+		go accessSvc.Watch(ctx, 3*time.Second, func() {
+			router.forgetAll()
+			if syncs != nil {
+				syncs.poke()
+			}
+		})
+		mux.Handle("/mcp/t/", router)
+		mux.Handle("/mcp/admin", admin)
+		mux.Handle("/mcp/admin/", admin)
+		ts, _ := accessSvc.Tenants(ctx)
+		as, _ := accessSvc.Agents(ctx)
+		logger.Info().Int("tenants", len(ts)).Int("agents", len(as)).Msg("tenancy: tenant endpoints at /mcp/t/<tenant>, admin tools at /mcp/admin")
+		if len(as) == 0 {
+			logger.Warn().Msg("tenancy: no agents yet, so no token opens a tenant or the admin endpoint; create the first admin with `xray graph agent-token -admin`")
+		}
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, reg.Status())
+		writeJSON(w, reg.StatusWhere(hideTenants))
 	})
 
 	// GET /version — the build version stamped into the binary (internal/version).
@@ -180,7 +303,7 @@ func runServeSnapshots(argv []string) error {
 	// get_graph_stats' "_metrics" block, reachable without an MCP client.
 	// Unauthenticated and read-only, matching every other endpoint here.
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, reg.Metrics())
+		writeJSON(w, scrubMetrics(reg.Metrics(), hideTenants))
 	})
 
 	// GET /ui (+ /ui/*.js) — the browser graph view. Multi-project: the page reads
@@ -196,12 +319,12 @@ func runServeSnapshots(argv []string) error {
 
 	// GET /projects — labels + residency for the UI's project selector.
 	mux.HandleFunc("/projects", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, reg.ProjectList())
+		writeJSON(w, reg.ProjectListWhere(hideTenants))
 	})
 
 	// GET /graph?project=… — the selected project's whole-graph dump for the UI.
 	mux.HandleFunc("/graph", func(w http.ResponseWriter, r *http.Request) {
-		res, err := reg.ResolveMap(r.Context(), r.URL.Query().Get("project"))
+		res, err := reg.ResolveMap(visibleCtx(r.Context(), hideTenants), r.URL.Query().Get("project"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -240,7 +363,7 @@ func runServeSnapshots(argv []string) error {
 			http.Error(w, oerr.Error(), http.StatusBadRequest)
 			return
 		}
-		out, err := mcpserver.SearchDirect(r.Context(),
+		out, err := mcpserver.SearchDirect(visibleCtx(r.Context(), hideTenants),
 			mcpserver.Deps{Resolver: reg, Logger: logger},
 			r.URL.Query().Get("project"), q, searchLimitParam(r),
 			mcpserver.KindsForFilter(r.URL.Query().Get("kind")), index.Select{Attr: attr, Order: order}, r.URL.Query().Get("cutoff") == "gap")
@@ -261,7 +384,7 @@ func runServeSnapshots(argv []string) error {
 			http.Error(w, "qn query param required", http.StatusBadRequest)
 			return
 		}
-		res, err := reg.ResolveByQN(r.Context(), qn)
+		res, err := reg.ResolveByQN(visibleCtx(r.Context(), hideTenants), qn)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return

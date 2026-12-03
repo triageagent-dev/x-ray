@@ -51,6 +51,7 @@ func usage() string {
 
   serve-snapshots   serve read tools from pre-built graph snapshots
   servicemap        build a service-dependency graph from a catalog
+  agent-token       mint or revoke an agent's token for a tenant endpoint of serve-snapshots
   update <file>...  incrementally re-index changed files in a running server
   status            print graph stats from a running server
   build             force a full reindex in a running server
@@ -91,6 +92,8 @@ func runGraph(argv []string) {
 		err = runDump(rest)
 	case "servicemap":
 		err = runServiceMap(rest)
+	case "agent-token":
+		err = runAgentToken(rest)
 	case "serve-snapshots":
 		err = runServeSnapshots(rest)
 	case "update", "status", "build":
