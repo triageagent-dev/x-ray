@@ -209,9 +209,15 @@ func runServeSnapshots(argv []string) error {
 				tenantacc.FirstAdminName, tok)
 			logger.Warn().Str("agent", tenantacc.FirstAdminName).Msg("first admin created; its token was printed once on stderr")
 		}
-		// The open page endpoints and the live feed must not show a tenant's memory.
-		hideTenants = engine.TenantVisibility("")
-		hub.HideNodesWithPrefix(engine.TenantLabelPrefix)
+		// The UI's page endpoints and the live feed show a tenant's memory only
+		// to someone who may see every tenant: in auth mode the UI needs an
+		// agent granted "*", and a loopback server is reachable only from its
+		// own machine. A server open to the network with no sign-in hides it.
+		// The plain /mcp hides it in every case (it takes no token).
+		if !*requireToken && !httpguard.IsLoopback(*addr) {
+			hideTenants = engine.TenantVisibility("")
+			hub.HideNodesWithPrefix(engine.TenantLabelPrefix)
+		}
 	}
 
 	var memory mcpserver.Rememberer
