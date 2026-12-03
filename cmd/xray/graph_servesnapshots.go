@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"strings"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"syscall"
 	"time"
 
@@ -55,7 +55,9 @@ func runServeSnapshots(argv []string) error {
 	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs -store-path). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
 	grantsFile := fs.String("agent-grants-file", "", "import the agents of an earlier grants file (JSON: name, sha256 of the token, tenants) into the store at start, skipping any agent that exists. Agents are normally created with the admin endpoint or `xray graph agent-token`")
 	requireToken := fs.Bool("require-token", false, "auth mode: no route, MCP or UI, answers without an agent's bearer token except /healthz (needs -store-path). The plain /mcp and the UI need an agent granted every tenant; /mcp/t/<tenant> and /mcp/admin need a token here and are then checked against the tenant grant and the admin flag. The browser UI takes the token once as /ui?token=...")
-	bootstrapFile := fs.String("bootstrap-admin-token-file", "", "file holding a token (32+ characters) for the agent bootstrap-admin, which is made an admin of every tenant at start and follows the file when it changes: the first admin of a server with no shell, e.g. a mounted Secret. Only the hash is stored (needs -store-path)")
+	bootstrapFile := fs.String("bootstrap-admin-hash-file", "", "file holding the SHA-256 (64 hex characters) of a token, for the agent bootstrap-admin: an admin of every tenant at start, following the file when it changes. The first admin of a server with no shell, from a mounted Secret that holds only the hash: the operator keeps the token (`printf %s \"$TOKEN\" | shasum -a 256`). Needs a store")
+	pullSecret := fs.String("registry-pull-secret", "", "with -store cells: a dockerconfigjson Secret in the store's namespace with the credentials for pulling a mental_map cell's graphRef artifact; empty = anonymous")
+	mapCellEvery := fs.Duration("map-cells-interval", 30*time.Second, "with -store cells: how often mental_map cells (inline graph or graphRef) are read to add, update and remove maps")
 	tokenTTL := fs.String("agent-token-ttl", "90d", "how long a new agent token lasts when its creator names no ttl: 90d, 24h, or never. Existing tokens keep the expiry they have")
 	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
 	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
@@ -66,8 +68,8 @@ func runServeSnapshots(argv []string) error {
 	access := registerAccessFlags(fs)
 	_ = fs.Parse(argv)
 
-	if *snapDir == "" {
-		return fmt.Errorf("-snapshot-dir is required (build snapshots with `xray graph snapshot`)")
+	if *snapDir == "" && *storeKind != "cells" {
+		return fmt.Errorf("-snapshot-dir is required (build snapshots with `xray graph snapshot`); with -store cells maps may come from mental_map cells instead")
 	}
 
 	logger := newLogger(*logLevel)
@@ -138,6 +140,8 @@ func runServeSnapshots(argv []string) error {
 	}
 	var store engine.NotesStore
 	var accessBackend tenantacc.Store
+	var cellClient client.Client
+	var cellNS string
 	switch kind {
 	case "sqlite":
 		sn, err := engine.OpenSQLiteNotes(*storePath)
@@ -158,6 +162,7 @@ func runServeSnapshots(argv []string) error {
 		if err != nil {
 			return fmt.Errorf("-store cells: %w", err)
 		}
+		cellClient, cellNS = kc, ns
 		store = cellstore.NewNotes(kc, ns)
 		accessBackend = cellstore.NewAccess(kc, ns)
 		logger.Info().Str("namespace", ns).Msg("store: MemoryCells in Kubernetes; notes and access records live in etcd")
@@ -177,7 +182,7 @@ func runServeSnapshots(argv []string) error {
 		return err
 	}
 	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken || *bootstrapFile != "") {
-		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -require-token and -bootstrap-admin-token-file need a store (-store-path or -store cells): tenants and agents live in the store")
+		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -require-token and -bootstrap-admin-hash-file need a store (-store-path or -store cells): tenants and agents live in the store")
 	}
 	var hideTenants func(string) bool
 	if accessBackend != nil {
@@ -191,12 +196,12 @@ func runServeSnapshots(argv []string) error {
 		if *bootstrapFile != "" {
 			b, err := os.ReadFile(*bootstrapFile)
 			if err != nil {
-				return fmt.Errorf("-bootstrap-admin-token-file: %w", err)
+				return fmt.Errorf("-bootstrap-admin-hash-file: %w", err)
 			}
-			if err := accessSvc.EnsureBootstrapAdmin(ctx, strings.TrimSpace(string(b))); err != nil {
-				return fmt.Errorf("-bootstrap-admin-token-file: %w", err)
+			if err := accessSvc.EnsureBootstrapAdmin(ctx, string(b)); err != nil {
+				return fmt.Errorf("-bootstrap-admin-hash-file: %w", err)
 			}
-			logger.Info().Str("agent", tenantacc.BootstrapAdminName).Msg("bootstrap admin ready (only its hash is stored)")
+			logger.Info().Str("agent", tenantacc.BootstrapAdminName).Msg("bootstrap admin ready (from a hash; no token is held)")
 		}
 		// The open page endpoints and the live feed must not show a tenant's memory.
 		hideTenants = engine.TenantVisibility("")
@@ -211,12 +216,15 @@ func runServeSnapshots(argv []string) error {
 		logger.Info().Msg("remember disabled: snapshot dir is read-only (run with -writable to enable); recall still serves the notes map if it is shipped")
 	}
 
-	matches, err := filepath.Glob(filepath.Join(*snapDir, "*.graph.gob.gz"))
-	if err != nil {
-		return fmt.Errorf("glob snapshots: %w", err)
-	}
-	if len(matches) == 0 {
-		return fmt.Errorf("no *.graph.gob.gz snapshots in %s — build them with `xray graph snapshot`", *snapDir)
+	var matches []string
+	if *snapDir != "" {
+		matches, err = filepath.Glob(filepath.Join(*snapDir, "*.graph.gob.gz"))
+		if err != nil {
+			return fmt.Errorf("glob snapshots: %w", err)
+		}
+		if len(matches) == 0 && kind != "cells" {
+			return fmt.Errorf("no *.graph.gob.gz snapshots in %s — build them with `xray graph snapshot`", *snapDir)
+		}
 	}
 	registered := 0
 	for _, path := range matches {
@@ -254,7 +262,7 @@ func runServeSnapshots(argv []string) error {
 			registered = len(reg.Labels())
 		}
 	}
-	if registered == 0 {
+	if registered == 0 && kind != "cells" {
 		return fmt.Errorf("no usable snapshots in %s (all failed fingerprint/format checks)", *snapDir)
 	}
 
@@ -270,8 +278,14 @@ func runServeSnapshots(argv []string) error {
 
 	// Watch the snapshot dir so snapshots added/refreshed/removed at runtime (e.g.
 	// a remounted OCI image-volume) are picked up without a restart.
-	if err := reg.WatchDir(ctx, *snapDir); err != nil {
-		logger.Warn().Err(err).Msg("snapshot dir watch disabled (added snapshots need a restart)")
+	if *snapDir != "" {
+		if err := reg.WatchDir(ctx, *snapDir); err != nil {
+			logger.Warn().Err(err).Msg("snapshot dir watch disabled (added snapshots need a restart)")
+		}
+	}
+	if cellClient != nil {
+		mc := newMapCells(cellClient, cellNS, reg, *pullSecret, logger)
+		go mc.run(ctx, *mapCellEvery)
 	}
 
 	mux := http.NewServeMux()

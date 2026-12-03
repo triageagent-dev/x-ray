@@ -478,26 +478,29 @@ func (s *Service) DeleteAgent(ctx context.Context, name string) error {
 const BootstrapAdminName = "bootstrap-admin"
 
 // EnsureBootstrapAdmin makes the agent bootstrap-admin (every tenant, admin, no
-// expiry) exist with the hash of token. The token comes from a file the
-// operator controls (a Secret in a cluster), so the first admin needs no shell
-// in the pod; when the file's token changes the agent follows it. Nothing but the
-// hash is stored.
-func (s *Service) EnsureBootstrapAdmin(ctx context.Context, token string) error {
-	if len(token) < 32 {
-		return fmt.Errorf("bootstrap admin token must be at least 32 characters")
+// expiry) exist with the given SHA-256 token hash (64 hex characters). The
+// operator keeps the token and gives the server only its hash, in a file or a
+// Secret, so no token sits in the cluster and the first admin needs no shell in
+// the pod. When the hash in the file changes the agent follows it.
+func (s *Service) EnsureBootstrapAdmin(ctx context.Context, hash string) error {
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	if len(hash) != 64 {
+		return fmt.Errorf("a bootstrap admin hash is the SHA-256 of the token, 64 hex characters")
 	}
-	h := HashToken(token)
+	if _, err := hex.DecodeString(hash); err != nil {
+		return fmt.Errorf("a bootstrap admin hash is the SHA-256 of the token, 64 hex characters")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
 	a, ok := s.agents[BootstrapAdminName]
-	if ok && a.Hash == h && a.Admin && a.ExpiresAt.IsZero() && len(a.Tenants) == 1 && a.Tenants[0] == "*" {
+	if ok && a.Hash == hash && a.Admin && a.ExpiresAt.IsZero() && len(a.Tenants) == 1 && a.Tenants[0] == "*" {
 		return nil
 	}
 	if !ok {
 		a = Agent{Name: BootstrapAdminName, CreatedAt: s.now().UTC()}
 	}
-	a.Hash, a.Admin, a.Tenants, a.ExpiresAt = h, true, []string{"*"}, time.Time{}
+	a.Hash, a.Admin, a.Tenants, a.ExpiresAt = hash, true, []string{"*"}, time.Time{}
 	return s.store.PutAgent(ctx, a)
 }
 

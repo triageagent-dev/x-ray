@@ -12,6 +12,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/google"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -140,8 +141,12 @@ func scanGraphLayer(rc io.Reader) ([]byte, int, error) {
 // then the docker config of the process. With no secret named it is the latter
 // alone, which is anonymous in a pod.
 func pullKeychain(ctx context.Context, c client.Reader, namespace, secret string) (authn.Keychain, error) {
+	// Artifact Registry and the other Google registries are read with the
+	// workload's own identity (Workload Identity, or the metadata server), as the
+	// Triage core reads its graph artifacts, so a map in GAR needs no pull Secret.
+	base := authn.NewMultiKeychain(google.Keychain, authn.DefaultKeychain)
 	if secret == "" {
-		return authn.DefaultKeychain, nil
+		return base, nil
 	}
 	var sec corev1.Secret
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: secret}, &sec); err != nil {
@@ -165,7 +170,7 @@ func pullKeychain(ctx context.Context, c client.Reader, namespace, secret string
 		}
 		k[host] = a
 	}
-	return authn.NewMultiKeychain(k, authn.DefaultKeychain), nil
+	return authn.NewMultiKeychain(k, google.Keychain, authn.DefaultKeychain), nil
 }
 
 // secretKeychain maps a registry host to the credentials a Secret holds for it.

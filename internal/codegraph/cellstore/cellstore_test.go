@@ -238,7 +238,7 @@ func TestAccessOnCells_TheSameFlowsAsSQLite(t *testing.T) {
 	if v3, _ := st.Version(ctx); v3 == v1 {
 		t.Fatal("version did not change after a write")
 	}
-	if err := svc.EnsureBootstrapAdmin(ctx, "bootstrap-token-0123456789abcdef0123456789"); err != nil {
+	if err := svc.EnsureBootstrapAdmin(ctx, access.HashToken("bootstrap-token-0123456789abcdef0123456789")); err != nil {
 		t.Fatal(err)
 	}
 	if a, ok := svc.Authenticate(ctx, "bootstrap-token-0123456789abcdef0123456789"); !ok || !a.Admin {

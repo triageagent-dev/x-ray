@@ -323,26 +323,28 @@ func TestExpiryIsKeptByTheStoreAndAnOldFileGainsTheColumn(t *testing.T) {
 	}
 }
 
-func TestBootstrapAdmin_FromAFile_FollowsTheFileAndStoresOnlyAHash(t *testing.T) {
+func TestBootstrapAdmin_FromAHash_FollowsTheFileAndHoldsNoToken(t *testing.T) {
 	ctx := context.Background()
 	s, path := newSvc(t)
 	tok := "bootstrap-token-0123456789abcdef0123456789"
-	if err := s.EnsureBootstrapAdmin(ctx, "short"); err == nil {
-		t.Fatal("a short token was accepted")
+	for _, bad := range []string{"short", strings.Repeat("z", 64), tok} {
+		if err := s.EnsureBootstrapAdmin(ctx, bad); err == nil {
+			t.Fatalf("%q was accepted as a hash", bad)
+		}
 	}
-	if err := s.EnsureBootstrapAdmin(ctx, tok); err != nil {
+	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok)+"\n"); err != nil { // a file's trailing newline
 		t.Fatal(err)
 	}
 	a, ok := s.Authenticate(ctx, tok)
 	if !ok || !a.Admin || !a.Allows("anything") || a.Name != BootstrapAdminName {
 		t.Fatalf("bootstrap admin: %+v %v", a, ok)
 	}
-	if err := s.EnsureBootstrapAdmin(ctx, tok); err != nil { // restart: no change
+	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok)); err != nil { // a restart changes nothing
 		t.Fatal(err)
 	}
-	// The Secret rotates: the agent follows the file, the old token dies.
+	// The operator rotates the token and the hash in the Secret: the agent follows.
 	tok2 := "rotated-token-0123456789abcdef0123456789abc"
-	if err := s.EnsureBootstrapAdmin(ctx, tok2); err != nil {
+	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok2)); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.Authenticate(ctx, tok); ok {
@@ -353,7 +355,7 @@ func TestBootstrapAdmin_FromAFile_FollowsTheFileAndStoresOnlyAHash(t *testing.T)
 	}
 	// Someone narrowed it by hand: the next start puts it back.
 	_ = s.Grant(ctx, BootstrapAdminName, "*", true)
-	if err := s.EnsureBootstrapAdmin(ctx, tok2); err != nil {
+	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok2)); err != nil {
 		t.Fatal(err)
 	}
 	if a, _ := s.Authenticate(ctx, tok2); !a.Allows("x") {
