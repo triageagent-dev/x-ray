@@ -158,7 +158,11 @@ func TestBrowserLogin(t *testing.T) {
 	if rec := do("POST", "/login", "token=wrong-wrong-wrong-wrong", nil, nil); rec.Code != http.StatusUnauthorized || len(rec.Result().Cookies()) != 0 {
 		t.Fatalf("wrong token: %d %v", rec.Code, rec.Result().Cookies())
 	}
-	rec := do("POST", "/login", "token="+token, nil, nil)
+	if rec := do("GET", "/login", "", html, nil); rec.Header().Get("Referrer-Policy") == "no-referrer" {
+		t.Fatal("no-referrer makes the browser post the form with Origin: null, which is refused")
+	}
+	// A browser posts the form with its own origin; that must pass the origin check.
+	rec := do("POST", "/login", "token="+token, map[string]string{"Origin": "http://example.com"}, nil)
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/ui" {
 		t.Fatalf("sign in: %d %q", rec.Code, rec.Header().Get("Location"))
 	}

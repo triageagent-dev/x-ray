@@ -3,10 +3,13 @@
 # token. Internal only: a ClusterIP Service, no Ingress, no route.
 #
 #   kubectl create namespace xray
-#   # The first admin: give the server only the SHA-256 of a token you keep.
-#   printf %s "$TOKEN" | shasum -a 256 | cut -d' ' -f1 \
-#     | kubectl -n xray create secret generic xray-bootstrap --from-file=hash=/dev/stdin
 #   helm install xray ./charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml
+#   kubectl -n xray logs deploy/xray -c xray | grep -A4 'X-Ray: no working admin'
+#
+# On its first start (an empty store) the server creates the agent "admin" and
+# prints its token once to its log; only the token's hash is stored. Later
+# starts change nothing while an admin works. Sign in at /login with it, or use
+# it on /mcp/admin to create the agents you need.
 #
 # Maps arrive as mental_map cells in the same namespace: an inline graph
 # (data.graph) or a digest-pinned OCI reference (data.graphRef), read every
@@ -31,25 +34,12 @@ args:
   - -addr=:80
   - -store=cells
   - -require-token
-  - -bootstrap-admin-hash-file=/etc/xray/bootstrap/hash
   - -embedding-endpoint=http://localhost:8090
   - -embedding-model=nomic
   - -embedding-dims=256
   - -embedding-max-input-chars=8192
   - -route-fanout=3
   - -log-level=info
-
-extraVolumes:
-  - name: bootstrap
-    secret:
-      secretName: xray-bootstrap
-      items:
-        - key: hash
-          path: hash
-extraVolumeMounts:
-  - name: bootstrap
-    mountPath: /etc/xray/bootstrap
-    readOnly: true
 
 strategy:
   type: Recreate

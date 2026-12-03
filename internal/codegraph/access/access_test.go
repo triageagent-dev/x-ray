@@ -323,58 +323,58 @@ func TestExpiryIsKeptByTheStoreAndAnOldFileGainsTheColumn(t *testing.T) {
 	}
 }
 
-func TestBootstrapAdmin_FromAHash_FollowsOnlyTheFileAndHoldsNoToken(t *testing.T) {
+func TestFirstAdmin_GeneratedOnceAndHeldAsAHash(t *testing.T) {
 	ctx := context.Background()
 	s, path := newSvc(t)
-	tok := "bootstrap-token-0123456789abcdef0123456789"
-	for _, bad := range []string{"short", strings.Repeat("z", 64), tok} {
-		if err := s.EnsureBootstrapAdmin(ctx, bad); err == nil {
-			t.Fatalf("%q was accepted as a hash", bad)
-		}
-	}
-	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok)+"\n"); err != nil { // a file's trailing newline
-		t.Fatal(err)
+	tok, err := s.EnsureAdmin(ctx, 90*24*time.Hour)
+	if err != nil || tok == "" {
+		t.Fatalf("a fresh store must get an admin: %q %v", tok, err)
 	}
 	a, ok := s.Authenticate(ctx, tok)
-	if !ok || !a.Admin || !a.Allows("anything") || a.Name != BootstrapAdminName {
-		t.Fatalf("bootstrap admin: %+v %v", a, ok)
+	if !ok || !a.Admin || !a.Allows("anything") || a.Name != FirstAdminName || a.ExpiresAt.IsZero() {
+		t.Fatalf("first admin: %+v %v", a, ok)
 	}
-	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok)); err != nil { // a restart changes nothing
+	// Every later start changes nothing while an admin works, even after the
+	// admin rotated its token through the tools.
+	tok2, err := s.RotateAgent(ctx, FirstAdminName, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// The operator rotates the token and the hash in the Secret: the agent follows.
-	tok2 := "rotated-token-0123456789abcdef0123456789abc"
-	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok2)); err != nil {
-		t.Fatal(err)
+	if again, err := s.EnsureAdmin(ctx, time.Hour); err != nil || again != "" {
+		t.Fatalf("a start with a working admin issued a token: %q %v", again, err)
+	}
+	if _, ok := s.Authenticate(ctx, tok2); !ok {
+		t.Fatal("the rotated token stopped working after a start")
 	}
 	if _, ok := s.Authenticate(ctx, tok); ok {
-		t.Fatal("the old bootstrap token survived a rotation")
-	}
-	if _, ok := s.Authenticate(ctx, tok2); !ok {
-		t.Fatal("the new bootstrap token does not work")
-	}
-	// The tools cannot change it: the next start would undo the change, and a
-	// rotated token would silently come back.
-	if _, err := s.RotateAgent(ctx, BootstrapAdminName, 0); err == nil {
-		t.Fatal("rotating the bootstrap admin through the tools was accepted")
-	}
-	if _, err := s.SetExpiry(ctx, BootstrapAdminName, time.Hour); err == nil {
-		t.Fatal("expiring the bootstrap admin through the tools was accepted")
-	}
-	if err := s.Grant(ctx, BootstrapAdminName, "*", true); err == nil {
-		t.Fatal("narrowing the bootstrap admin through the tools was accepted")
-	}
-	if _, err := s.CreateAgent(ctx, "second-admin", []string{"*"}, true, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DeleteAgent(ctx, BootstrapAdminName); err == nil {
-		t.Fatal("deleting the bootstrap admin through the tools was accepted")
-	}
-	if _, ok := s.Authenticate(ctx, tok2); !ok {
-		t.Fatal("the bootstrap token stopped working")
+		t.Fatal("the token rotated away came back")
 	}
 	raw, _ := os.ReadFile(path)
 	if strings.Contains(string(raw), tok) || strings.Contains(string(raw), tok2) {
 		t.Fatal("a token is stored in the file")
+	}
+	// Any working admin counts, whatever its name.
+	s2, _ := newSvc(t)
+	if _, err := s2.CreateAgent(ctx, "ops", []string{"*"}, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := s2.EnsureAdmin(ctx, 0); again != "" {
+		t.Fatal("a store with an admin got another")
+	}
+}
+
+func TestFirstAdmin_ExpiredAdminIsReissued(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	old, _ := s.EnsureAdmin(ctx, time.Hour)
+	now = now.Add(2 * time.Hour)
+	tok, err := s.EnsureAdmin(ctx, time.Hour)
+	if err != nil || tok == "" || tok == old {
+		t.Fatalf("an expired admin must be reissued at start: %q %v", tok, err)
+	}
+	if _, ok := s.Authenticate(ctx, tok); !ok {
+		t.Fatal("reissued token does not work")
 	}
 }

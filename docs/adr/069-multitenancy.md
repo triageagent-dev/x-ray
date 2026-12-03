@@ -171,10 +171,10 @@ must see exactly what the rule allows. A surface added later joins the table or 
   memory with the token's hash, looks the agent up by it on every request (a rotated, deleted or expired
   token ends its sessions at once), and ends it after 12 hours, at `POST /logout` or at a restart. A session
   opens the platform routes only, never `/mcp/t/<tenant>` or `/mcp/admin`, which take a header.
-- **First admin.** `-bootstrap-admin-hash-file` (a Secret in a cluster) holds the SHA-256 of the first
-  admin's token. The agent `bootstrap-admin` follows that hash at every start and never expires; the admin
-  tools refuse to rotate, expire, regrant or delete it, since the next start would undo the change.
-  Rotating it means changing the hash in the Secret.
+- **First admin.** A store with no working admin (a fresh one, or one whose every admin has expired) gets
+  one at start: the agent `admin`, granted every tenant, with the default token lifetime. Its token is printed
+  once to stderr (the pod's log in a cluster) and only its hash is stored. Every later start changes nothing
+  while an admin works, so a token rotated or expired through the tools stays that way.
 - **Notes in a cluster are private cells.** Each note of `mem.<tenant>` is a `MemoryCell` with `scope:
   private`. Whoever can read MemoryCells in the namespace can still read them; that is the cluster's RBAC.
 - **Not built:** the main memory server (it does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant

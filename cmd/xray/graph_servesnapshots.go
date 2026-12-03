@@ -55,7 +55,6 @@ func runServeSnapshots(argv []string) error {
 	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs -store-path). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
 	grantsFile := fs.String("agent-grants-file", "", "import the agents of an earlier grants file (JSON: name, sha256 of the token, tenants) into the store at start, skipping any agent that exists. Agents are normally created with the admin endpoint or `xray graph agent-token`")
 	requireToken := fs.Bool("require-token", false, "auth mode: no route, MCP or UI, answers without an agent's bearer token except /healthz (needs -store-path). The plain /mcp and the UI need an agent granted every tenant; /mcp/t/<tenant> and /mcp/admin need a token here and are then checked against the tenant grant and the admin flag. A browser signs in at /login (the token in a POST body, never a URL; the cookie holds a session id)")
-	bootstrapFile := fs.String("bootstrap-admin-hash-file", "", "file holding the SHA-256 (64 hex characters) of a token, for the agent bootstrap-admin: an admin of every tenant at start, following the file when it changes. The first admin of a server with no shell, from a mounted Secret that holds only the hash: the operator keeps the token (`printf %s \"$TOKEN\" | shasum -a 256`). Needs a store")
 	pullSecret := fs.String("registry-pull-secret", "", "with -store cells: a dockerconfigjson Secret in the store's namespace with the credentials for pulling a mental_map cell's graphRef artifact; empty = anonymous")
 	mapCellEvery := fs.Duration("map-cells-interval", 30*time.Second, "with -store cells: how often mental_map cells (inline graph or graphRef) are read to add, update and remove maps")
 	tokenTTL := fs.String("agent-token-ttl", "90d", "how long a new agent token lasts when its creator names no ttl: 90d, 24h, or never. Existing tokens keep the expiry they have")
@@ -181,8 +180,8 @@ func runServeSnapshots(argv []string) error {
 	if err != nil {
 		return err
 	}
-	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken || *bootstrapFile != "") {
-		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -require-token and -bootstrap-admin-hash-file need a store (-store-path or -store cells): tenants and agents live in the store")
+	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken) {
+		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, and -require-token need a store (-store-path or -store cells): tenants and agents live in the store")
 	}
 	var hideTenants func(string) bool
 	if accessBackend != nil {
@@ -193,15 +192,22 @@ func runServeSnapshots(argv []string) error {
 		if err := seedAccess(ctx, accessSvc, seedTenants, seedFlush, *grantsFile, logger); err != nil {
 			return err
 		}
-		if *bootstrapFile != "" {
-			b, err := os.ReadFile(*bootstrapFile)
-			if err != nil {
-				return fmt.Errorf("-bootstrap-admin-hash-file: %w", err)
-			}
-			if err := accessSvc.EnsureBootstrapAdmin(ctx, string(b)); err != nil {
-				return fmt.Errorf("-bootstrap-admin-hash-file: %w", err)
-			}
-			logger.Info().Str("agent", tenantacc.BootstrapAdminName).Msg("bootstrap admin ready (from a hash; no token is held)")
+		// A fresh store (or one whose every admin has expired) gets an admin.
+		// Its token is printed once, here, and only its hash is kept.
+		firstTTL, err := tenantacc.ParseTTL(*tokenTTL)
+		if err != nil {
+			return fmt.Errorf("-agent-token-ttl: %w", err)
+		}
+		tok, err := accessSvc.EnsureAdmin(ctx, firstTTL)
+		if err != nil {
+			return fmt.Errorf("first admin: %w", err)
+		}
+		if tok != "" {
+			fmt.Fprintf(os.Stderr, "\nX-Ray: no working admin agent, so agent %q was given a new token.\n"+
+				"It is shown this once and is not stored anywhere (only its hash is):\n\n    %s\n\n"+
+				"Use it on /mcp/admin or to sign in at /login, then create named agents with agent_create.\n\n",
+				tenantacc.FirstAdminName, tok)
+			logger.Warn().Str("agent", tenantacc.FirstAdminName).Msg("first admin created; its token was printed once on stderr")
 		}
 		// The open page endpoints and the live feed must not show a tenant's memory.
 		hideTenants = engine.TenantVisibility("")

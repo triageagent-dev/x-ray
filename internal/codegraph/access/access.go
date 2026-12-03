@@ -104,21 +104,7 @@ type Service struct {
 	agents  map[string]Agent // by name
 	byHash  map[string]string
 
-	// bootstrapManaged is set once EnsureBootstrapAdmin has run: the bootstrap
-	// admin then follows the hash the operator supplies, and a change made
-	// through the tools would be undone at the next start, so it is refused.
-	bootstrapManaged bool
-
 	now func() time.Time // the clock; tests set it
-}
-
-// managedLocked refuses a change to the bootstrap admin that its hash
-// file or Secret would undo at the next start.
-func (s *Service) managedLocked(name string) error {
-	if s.bootstrapManaged && name == BootstrapAdminName {
-		return fmt.Errorf("agent %q follows the hash in -bootstrap-admin-hash-file (its Secret in a cluster): rotate, expire or remove it there; a change here would be undone at the next start", name)
-	}
-	return nil
 }
 
 // NewService wraps a store. Call Load before use.
@@ -407,9 +393,6 @@ func (s *Service) RotateAgent(ctx context.Context, name string, ttl time.Duratio
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	if err := s.managedLocked(name); err != nil {
-		return "", err
-	}
 	a, ok := s.agents[name]
 	if !ok {
 		return "", fmt.Errorf("no agent %q", name)
@@ -439,9 +422,6 @@ func (s *Service) SetExpiry(ctx context.Context, name string, ttl time.Duration)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	if err := s.managedLocked(name); err != nil {
-		return time.Time{}, err
-	}
 	a, ok := s.agents[name]
 	if !ok {
 		return time.Time{}, fmt.Errorf("no agent %q", name)
@@ -455,9 +435,6 @@ func (s *Service) Grant(ctx context.Context, name, tenant string, revoke bool) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	if err := s.managedLocked(name); err != nil {
-		return err
-	}
 	a, ok := s.agents[name]
 	if !ok {
 		return fmt.Errorf("no agent %q", name)
@@ -488,9 +465,6 @@ func (s *Service) DeleteAgent(ctx context.Context, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	if err := s.managedLocked(name); err != nil {
-		return err
-	}
 	a, ok := s.agents[name]
 	if !ok {
 		return fmt.Errorf("no agent %q", name)
@@ -509,37 +483,32 @@ func (s *Service) DeleteAgent(ctx context.Context, name string) error {
 	return s.store.DeleteAgent(ctx, name)
 }
 
-// BootstrapAdminName is the agent a bootstrap token belongs to.
-const BootstrapAdminName = "bootstrap-admin"
+// FirstAdminName is the agent a fresh store's admin is created as.
+const FirstAdminName = "admin"
 
-// EnsureBootstrapAdmin makes the agent bootstrap-admin (every tenant, admin, no
-// expiry) exist with the given SHA-256 token hash (64 hex characters). The
-// operator keeps the token and gives the server only its hash, in a file or a
-// Secret, so no token sits in the cluster and the first admin needs no shell in
-// the pod. When the hash in the file changes the agent follows it; the admin
-// tools refuse to rotate, expire, regrant or delete it, since the next start
-// would put the file's hash back. It has no expiry: it is the way back in.
-func (s *Service) EnsureBootstrapAdmin(ctx context.Context, hash string) error {
-	hash = strings.ToLower(strings.TrimSpace(hash))
-	if len(hash) != 64 {
-		return fmt.Errorf("a bootstrap admin hash is the SHA-256 of the token, 64 hex characters")
-	}
-	if _, err := hex.DecodeString(hash); err != nil {
-		return fmt.Errorf("a bootstrap admin hash is the SHA-256 of the token, 64 hex characters")
-	}
+// EnsureAdmin gives a store with no usable admin one. When some admin agent
+// exists and has not expired it does nothing and returns "". Otherwise it
+// creates the agent "admin" (or issues it a new token if it exists), with
+// every tenant and the given token lifetime, and returns the token: the
+// caller shows it once. Only its hash is kept, here as everywhere.
+func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.reloadDeferred(ctx)
-	s.bootstrapManaged = true
-	a, ok := s.agents[BootstrapAdminName]
-	if ok && a.Hash == hash && a.Admin && a.ExpiresAt.IsZero() && len(a.Tenants) == 1 && a.Tenants[0] == "*" {
-		return nil
+	now := s.now()
+	for _, a := range s.agents {
+		if a.Admin && !a.Expired(now) {
+			s.mu.Unlock()
+			return "", nil
+		}
 	}
-	if !ok {
-		a = Agent{Name: BootstrapAdminName, CreatedAt: s.now().UTC()}
+	a, exists := s.agents[FirstAdminName]
+	s.mu.Unlock()
+	if !exists {
+		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
 	}
-	a.Hash, a.Admin, a.Tenants, a.ExpiresAt = hash, true, []string{"*"}, time.Time{}
-	return s.store.PutAgent(ctx, a)
+	if !a.Admin {
+		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -admin`", FirstAdminName)
+	}
+	return s.RotateAgent(ctx, FirstAdminName, ttl)
 }
 
 // ImportAgent adds an agent that already has a token hash, unless one of that
