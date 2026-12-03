@@ -323,7 +323,7 @@ func TestExpiryIsKeptByTheStoreAndAnOldFileGainsTheColumn(t *testing.T) {
 	}
 }
 
-func TestBootstrapAdmin_FromAHash_FollowsTheFileAndHoldsNoToken(t *testing.T) {
+func TestBootstrapAdmin_FromAHash_FollowsOnlyTheFileAndHoldsNoToken(t *testing.T) {
 	ctx := context.Background()
 	s, path := newSvc(t)
 	tok := "bootstrap-token-0123456789abcdef0123456789"
@@ -353,13 +353,25 @@ func TestBootstrapAdmin_FromAHash_FollowsTheFileAndHoldsNoToken(t *testing.T) {
 	if _, ok := s.Authenticate(ctx, tok2); !ok {
 		t.Fatal("the new bootstrap token does not work")
 	}
-	// Someone narrowed it by hand: the next start puts it back.
-	_ = s.Grant(ctx, BootstrapAdminName, "*", true)
-	if err := s.EnsureBootstrapAdmin(ctx, HashToken(tok2)); err != nil {
+	// The tools cannot change it: the next start would undo the change, and a
+	// rotated token would silently come back.
+	if _, err := s.RotateAgent(ctx, BootstrapAdminName, 0); err == nil {
+		t.Fatal("rotating the bootstrap admin through the tools was accepted")
+	}
+	if _, err := s.SetExpiry(ctx, BootstrapAdminName, time.Hour); err == nil {
+		t.Fatal("expiring the bootstrap admin through the tools was accepted")
+	}
+	if err := s.Grant(ctx, BootstrapAdminName, "*", true); err == nil {
+		t.Fatal("narrowing the bootstrap admin through the tools was accepted")
+	}
+	if _, err := s.CreateAgent(ctx, "second-admin", []string{"*"}, true, 0); err != nil {
 		t.Fatal(err)
 	}
-	if a, _ := s.Authenticate(ctx, tok2); !a.Allows("x") {
-		t.Fatal("bootstrap admin lost its grant")
+	if err := s.DeleteAgent(ctx, BootstrapAdminName); err == nil {
+		t.Fatal("deleting the bootstrap admin through the tools was accepted")
+	}
+	if _, ok := s.Authenticate(ctx, tok2); !ok {
+		t.Fatal("the bootstrap token stopped working")
 	}
 	raw, _ := os.ReadFile(path)
 	if strings.Contains(string(raw), tok) || strings.Contains(string(raw), tok2) {

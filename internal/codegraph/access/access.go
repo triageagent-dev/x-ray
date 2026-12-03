@@ -104,7 +104,21 @@ type Service struct {
 	agents  map[string]Agent // by name
 	byHash  map[string]string
 
+	// bootstrapManaged is set once EnsureBootstrapAdmin has run: the bootstrap
+	// admin then follows the hash the operator supplies, and a change made
+	// through the tools would be undone at the next start, so it is refused.
+	bootstrapManaged bool
+
 	now func() time.Time // the clock; tests set it
+}
+
+// managedLocked refuses a change to the bootstrap admin that its hash
+// file or Secret would undo at the next start.
+func (s *Service) managedLocked(name string) error {
+	if s.bootstrapManaged && name == BootstrapAdminName {
+		return fmt.Errorf("agent %q follows the hash in -bootstrap-admin-hash-file (its Secret in a cluster): rotate, expire or remove it there; a change here would be undone at the next start", name)
+	}
+	return nil
 }
 
 // NewService wraps a store. Call Load before use.
@@ -211,11 +225,20 @@ func (s *Service) Agents(_ context.Context) ([]Agent, error) {
 // and looks the hash up in memory. The lookup is a map access, not a constant-time
 // compare: the stored value is a SHA-256 of 256 random bits, so a caller who
 // controls only the token cannot steer the hash and learns nothing from timing.
-func (s *Service) Authenticate(_ context.Context, bearer string) (Agent, bool) {
+func (s *Service) Authenticate(ctx context.Context, bearer string) (Agent, bool) {
 	if bearer == "" {
 		return Agent{}, false
 	}
-	want := HashToken(bearer)
+	return s.ByHash(ctx, HashToken(bearer))
+}
+
+// ByHash returns the agent whose current token has this hash, unless it has
+// expired. A browser session keeps the hash, never the token, and is checked
+// through this on every request, so rotating or deleting the agent ends it.
+func (s *Service) ByHash(_ context.Context, want string) (Agent, bool) {
+	if want == "" {
+		return Agent{}, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	name, ok := s.byHash[want]
@@ -384,6 +407,9 @@ func (s *Service) RotateAgent(ctx context.Context, name string, ttl time.Duratio
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
+	if err := s.managedLocked(name); err != nil {
+		return "", err
+	}
 	a, ok := s.agents[name]
 	if !ok {
 		return "", fmt.Errorf("no agent %q", name)
@@ -413,6 +439,9 @@ func (s *Service) SetExpiry(ctx context.Context, name string, ttl time.Duration)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
+	if err := s.managedLocked(name); err != nil {
+		return time.Time{}, err
+	}
 	a, ok := s.agents[name]
 	if !ok {
 		return time.Time{}, fmt.Errorf("no agent %q", name)
@@ -426,6 +455,9 @@ func (s *Service) Grant(ctx context.Context, name, tenant string, revoke bool) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
+	if err := s.managedLocked(name); err != nil {
+		return err
+	}
 	a, ok := s.agents[name]
 	if !ok {
 		return fmt.Errorf("no agent %q", name)
@@ -456,6 +488,9 @@ func (s *Service) DeleteAgent(ctx context.Context, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
+	if err := s.managedLocked(name); err != nil {
+		return err
+	}
 	a, ok := s.agents[name]
 	if !ok {
 		return fmt.Errorf("no agent %q", name)
@@ -481,7 +516,9 @@ const BootstrapAdminName = "bootstrap-admin"
 // expiry) exist with the given SHA-256 token hash (64 hex characters). The
 // operator keeps the token and gives the server only its hash, in a file or a
 // Secret, so no token sits in the cluster and the first admin needs no shell in
-// the pod. When the hash in the file changes the agent follows it.
+// the pod. When the hash in the file changes the agent follows it; the admin
+// tools refuse to rotate, expire, regrant or delete it, since the next start
+// would put the file's hash back. It has no expiry: it is the way back in.
 func (s *Service) EnsureBootstrapAdmin(ctx context.Context, hash string) error {
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	if len(hash) != 64 {
@@ -493,6 +530,7 @@ func (s *Service) EnsureBootstrapAdmin(ctx context.Context, hash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
+	s.bootstrapManaged = true
 	a, ok := s.agents[BootstrapAdminName]
 	if ok && a.Hash == hash && a.Admin && a.ExpiresAt.IsZero() && len(a.Tenants) == 1 && a.Tenants[0] == "*" {
 		return nil

@@ -5,12 +5,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 )
 
 func authFixture(t *testing.T) (http.Handler, map[string]string) {
+	t.Helper()
+	h, tok, _ := authFixtureSvc(t)
+	return h, tok
+}
+
+func authFixtureSvc(t *testing.T) (http.Handler, map[string]string, *access.Service) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "x.db"))
@@ -31,7 +39,7 @@ func authFixture(t *testing.T) (http.Handler, map[string]string) {
 	for _, p := range []string{"/healthz", "/mcp", "/mcp/t/den", "/mcp/t/den/x", "/mcp/admin", "/ui", "/graph", "/projects", "/ws", "/status", "/metrics", "/search", "/node", "/version"} {
 		mux.Handle(p, ok)
 	}
-	return authOnly(svc, mux), tok
+	return authOnly(svc, mux), tok, svc
 }
 
 func do(h http.Handler, path, bearer string, cookie *http.Cookie) *httptest.ResponseRecorder {
@@ -79,31 +87,88 @@ func TestAuthMode_NothingAnswersWithoutAToken(t *testing.T) {
 	}
 }
 
-func TestAuthMode_TheBrowserTradesTheTokenForACookie(t *testing.T) {
-	h, tok := authFixture(t)
-	w := do(h, "/ui?token="+tok["platform"], "", nil)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/ui" {
-		t.Fatalf("redirect: %d %q", w.Code, w.Header().Get("Location"))
+func post(h http.Handler, path, form string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", path, strings.NewReader(form))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if cookie != nil {
+		r.AddCookie(cookie)
 	}
-	var c *http.Cookie
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func sessionCookie(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
 	for _, k := range w.Result().Cookies() {
-		if k.Name == authCookie {
-			c = k
+		if k.Name == httpguard.SessionCookie {
+			return k
 		}
 	}
-	if c == nil || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("cookie: %+v", c)
+	t.Fatalf("no session cookie: %d %v", w.Code, w.Result().Cookies())
+	return nil
+}
+
+func TestAuthMode_TheBrowserSignsInWithAForm(t *testing.T) {
+	h, tok, svc := authFixtureSvc(t)
+
+	// A token in the URL opens nothing and sets nothing.
+	if w := do(h, "/ui?token="+tok["platform"], "", nil); w.Code == 200 || w.Code == http.StatusSeeOther && w.Header().Get("Location") != "/login" ||
+		len(w.Result().Cookies()) != 0 {
+		t.Fatalf("?token= must not sign in: %d %q %v", w.Code, w.Header().Get("Location"), w.Result().Cookies())
+	}
+	// A browser opening the UI signed out is sent to the form.
+	r := httptest.NewRequest("GET", "/ui", nil)
+	r.Header.Set("Accept", "text/html")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/login" {
+		t.Fatalf("signed-out browser: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := do(h, "/login", "", nil); w.Code != 200 {
+		t.Fatalf("the form must answer without a token: %d", w.Code)
+	}
+	for name, form := range map[string]string{"wrong": "token=xat_wrong", "tenant-limited": "token=" + tok["den"]} {
+		if w := post(h, "/login", form, nil); w.Code != http.StatusUnauthorized || len(w.Result().Cookies()) != 0 {
+			t.Fatalf("%s token must not sign in: %d", name, w.Code)
+		}
+	}
+
+	w = post(h, "/login", "token="+tok["platform"], nil)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/ui" {
+		t.Fatalf("sign in: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	c := sessionCookie(t, w)
+	if strings.Contains(c.Value, tok["platform"]) || strings.Contains(c.Value, access.HashToken(tok["platform"])) ||
+		!c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("the cookie must be an opaque session id: %+v", c)
 	}
 	if w := do(h, "/graph", "", c); w.Code != 200 {
-		t.Fatalf("the cookie must authenticate the JSON the UI reads: %d", w.Code)
+		t.Fatalf("the session must open the JSON the UI reads: %d", w.Code)
 	}
-	if w := do(h, "/ui?token=xat_wrong", "", nil); w.Code != 401 {
-		t.Fatalf("a wrong token at /ui: %d", w.Code)
+	if w := do(h, "/mcp/t/den", "", c); w.Code != 401 {
+		t.Fatalf("a browser session must not open an agent route: %d", w.Code)
 	}
-	if w := do(h, "/ui?token="+tok["den"], "", nil); w.Code != 401 {
-		t.Fatalf("a tenant-limited token must not open the platform UI: %d", w.Code)
-	}
-	if w := do(h, "/graph", "", &http.Cookie{Name: authCookie, Value: "forged"}); w.Code != 401 {
+	if w := do(h, "/graph", "", &http.Cookie{Name: httpguard.SessionCookie, Value: "forged"}); w.Code != 401 {
 		t.Fatalf("a forged cookie: %d", w.Code)
+	}
+
+	// Rotating the token ends the session at once.
+	if _, err := svc.RotateAgent(context.Background(), "platform", 0); err != nil {
+		t.Fatal(err)
+	}
+	if w := do(h, "/graph", "", c); w.Code != 401 {
+		t.Fatalf("a session outlived its rotated token: %d", w.Code)
+	}
+}
+
+func TestAuthMode_LogoutEndsTheSession(t *testing.T) {
+	h, tok := authFixture(t)
+	c := sessionCookie(t, post(h, "/login", "token="+tok["platform"], nil))
+	if w := post(h, "/logout", "", c); w.Code != http.StatusSeeOther {
+		t.Fatalf("logout: %d", w.Code)
+	}
+	if w := do(h, "/graph", "", c); w.Code != 401 {
+		t.Fatalf("a session after logout: %d", w.Code)
 	}
 }

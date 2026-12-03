@@ -87,7 +87,7 @@ Both servers listen on loopback unless told otherwise (`127.0.0.1:8084` for `ser
 
 - **Host.** On a loopback address only `localhost`, `127.0.0.1` and `::1` are accepted; `-allowed-hosts` adds names. This stops a web page from rebinding its own hostname to the loopback address and driving the server from the browser.
 - **Origin.** A browser request from another origin is refused unless it is in `-allowed-origins`. MCP clients, curl and the hook send no Origin and pass.
-- **Token.** `-auth-token-file` (or `$XRAY_AUTH_TOKEN_FILE`) requires `Authorization: Bearer <token>`. Without it nobody is asked for a credential, so a server given a wider `-addr` logs a warning.
+- **Token.** `-auth-token-file` (or `$XRAY_AUTH_TOKEN_FILE`) requires `Authorization: Bearer <token>`. A browser signs in at `/login` with the token in a form (a POST body, never a URL) and gets a session cookie that holds a random id, not the token. Without it nobody is asked for a credential, so a server given a wider `-addr` logs a warning.
 
 ```bash
 openssl rand -hex 32 > ~/.config/xray/token

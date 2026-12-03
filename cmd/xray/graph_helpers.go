@@ -60,7 +60,7 @@ type accessFlags struct {
 
 func registerAccessFlags(fs *flag.FlagSet) accessFlags {
 	return accessFlags{
-		tokenFile:      fs.String("auth-token-file", os.Getenv(envAuthTokenFile), "file holding a bearer token (16+ characters, e.g. `openssl rand -hex 32`) required on every route but /healthz; the browser UI takes it once as /ui?token=… and keeps it in a cookie. Empty = no token. Default $"+envAuthTokenFile),
+		tokenFile:      fs.String("auth-token-file", os.Getenv(envAuthTokenFile), "file holding a bearer token (16+ characters, e.g. `openssl rand -hex 32`) required on every route but /healthz; a browser signs in at /login (the token in a POST body; the cookie holds a session id). Empty = no token. Default $"+envAuthTokenFile),
 		allowedHosts:   fs.String("allowed-hosts", "", "comma-separated Host names to accept besides loopback; a loopback -addr accepts only localhost, 127.0.0.1 and ::1 (DNS-rebinding guard), and any entry here turns the check on for other addresses too"),
 		allowedOrigins: fs.String("allowed-origins", "", "comma-separated browser origins (scheme://host[:port]) allowed to call the server besides its own; requests from any other origin are refused"),
 	}

@@ -1,0 +1,198 @@
+package httpguard
+
+// Browser sign-in for a token-protected server. A browser cannot attach a
+// header to a page load or a WebSocket, so it signs in once:
+//
+//   - GET /login serves a form with one password field.
+//   - POST /login sends the token in the request body (never the URL, so it is
+//     not kept in history, a proxy log or a Referer), and on success the server
+//     sets a cookie holding a random session id, not the token.
+//   - The session lives in process memory only and ends at its expiry, at
+//     POST /logout, or when the server restarts. The token is checked again
+//     for every request through the session's subject (see Sessions.Get), so
+//     a revoked or rotated token ends its sessions at once.
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"html/template"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SessionCookie names the browser session cookie.
+const SessionCookie = "xray_session"
+
+// SessionTTL is how long a browser session lasts.
+const SessionTTL = 12 * time.Hour
+
+// Session is what the server keeps for one signed-in browser.
+type Session struct {
+	Subject string // what the token resolved to (an agent's token hash, or "token")
+	Expires time.Time
+}
+
+// Sessions keeps browser sessions in memory, keyed by a random id.
+type Sessions struct {
+	mu  sync.Mutex
+	m   map[string]Session
+	ttl time.Duration
+	now func() time.Time
+}
+
+// NewSessions returns an empty store whose sessions last ttl.
+func NewSessions(ttl time.Duration) *Sessions {
+	return &Sessions{m: map[string]Session{}, ttl: ttl, now: time.Now}
+}
+
+// New starts a session for subject, ending no later than notAfter when that is
+// set (a token that expires sooner than the session).
+func (s *Sessions) New(subject string, notAfter time.Time) (string, Session, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", Session{}, err
+	}
+	id := hex.EncodeToString(b)
+	exp := s.now().Add(s.ttl)
+	if !notAfter.IsZero() && notAfter.Before(exp) {
+		exp = notAfter
+	}
+	ses := Session{Subject: subject, Expires: exp}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for k, v := range s.m { // drop expired sessions as new ones start
+		if !now.Before(v.Expires) {
+			delete(s.m, k)
+		}
+	}
+	s.m[id] = ses
+	return id, ses, nil
+}
+
+// Get returns the live session for the request's cookie.
+func (s *Sessions) Get(r *http.Request) (Session, bool) {
+	c, err := r.Cookie(SessionCookie)
+	if err != nil || c.Value == "" {
+		return Session{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ses, ok := s.m[c.Value]
+	if !ok {
+		return Session{}, false
+	}
+	if !s.now().Before(ses.Expires) {
+		delete(s.m, c.Value)
+		return Session{}, false
+	}
+	return ses, true
+}
+
+// End removes the request's session, if any.
+func (s *Sessions) End(r *http.Request) {
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		s.mu.Lock()
+		delete(s.m, c.Value)
+		s.mu.Unlock()
+	}
+}
+
+// LoginCheck resolves a submitted token to a session subject and the time the
+// token itself stops working (zero for never). ok=false refuses the sign-in.
+type LoginCheck func(r *http.Request, token string) (subject string, notAfter time.Time, ok bool)
+
+// Login serves /login and /logout. It reports whether it handled the request.
+func Login(w http.ResponseWriter, r *http.Request, s *Sessions, check LoginCheck) bool {
+	switch r.URL.Path {
+	case "/login":
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			loginPage(w, http.StatusOK, false)
+		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, 4096)
+			if err := r.ParseForm(); err != nil {
+				loginPage(w, http.StatusBadRequest, true)
+				return true
+			}
+			subject, notAfter, ok := check(r, strings.TrimSpace(r.PostForm.Get("token")))
+			if !ok {
+				loginPage(w, http.StatusUnauthorized, true)
+				return true
+			}
+			id, ses, err := s.New(subject, notAfter)
+			if err != nil {
+				http.Error(w, "could not start a session", http.StatusInternalServerError)
+				return true
+			}
+			http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: id, Path: "/", Expires: ses.Expires,
+				HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure(r)})
+			http.Redirect(w, r, "/ui", http.StatusSeeOther)
+		default:
+			w.Header().Set("Allow", "GET, POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+		return true
+	case "/logout":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return true
+		}
+		s.End(r)
+		http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1,
+			HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure(r)})
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return true
+	}
+	return false
+}
+
+// WantsPage reports whether an unauthenticated request is a browser opening a
+// page, which is sent to /login rather than given a bare 401.
+func WantsPage(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	p := r.URL.Path
+	if p != "/" && p != "/ui" && !strings.HasPrefix(p, "/ui/") {
+		return false
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+func secure(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>X-Ray sign in</title>
+<style>
+body{font:15px/1.4 system-ui,sans-serif;background:#f5f4ef;color:#222;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+form{background:#fff;border:1px solid #ddd;border-radius:8px;padding:24px;width:min(360px,90vw)}
+h1{font-size:18px;margin:0 0 16px}label{display:block;margin-bottom:6px}
+input{width:100%;box-sizing:border-box;padding:8px;font:inherit;border:1px solid #bbb;border-radius:4px}
+button{margin-top:12px;padding:8px 16px;font:inherit;border:0;border-radius:4px;background:#222;color:#fff;cursor:pointer}
+p.err{color:#a00;margin:0 0 12px}
+</style></head><body>
+<form method="post" action="/login" autocomplete="off">
+<h1>X-Ray</h1>
+{{if .}}<p class="err">That token was not accepted.</p>{{end}}
+<label for="token">Agent token</label>
+<input id="token" name="token" type="password" autofocus required autocomplete="off" spellcheck="false">
+<button type="submit">Sign in</button>
+</form></body></html>`))
+
+func loginPage(w http.ResponseWriter, code int, failed bool) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.WriteHeader(code)
+	_ = loginTmpl.Execute(w, failed)
+}

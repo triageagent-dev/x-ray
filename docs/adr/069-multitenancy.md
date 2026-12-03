@@ -136,11 +136,9 @@ must see exactly what the rule allows. A surface added later joins the table or 
 - **Tenants and agents are records in the server, not flags.** The store (`internal/codegraph/access`) holds
   tenants (key, name, the directory its memories are written to), agents (name, the SHA-256 of its token, an
   admin flag) and grants (agent to tenant, or `*`). On a local server it is SQLite, in the file that holds the
-  notes (`-store-path`); the same records belong in a cell in a cluster (not built, below). Every request
-  checks the store, so a tenant, an agent or a grant that is created, changed or removed applies to the next
-  request. Another process may write the file (the admin command does) because every write raises a version
-  that the server compares on each use. With 100 tenants nothing is listed anywhere: creating them took
-  about 24 ms in the test.
+  notes (`-store-path`); in a cluster it is one `MemoryCell` per tenant and per agent (`-store cells`), all
+  `private`. The records are served from memory, as above. With 100 tenants nothing is listed anywhere:
+  creating them took about 24 ms in the test.
 - **Admin tools.** `/mcp/admin` serves `tenant_list`, `tenant_create`, `tenant_set_flush_dir`,
   `tenant_delete` (confirmed by repeating the key; it removes the tenant's grants and its memory map, not the
   files already written), `agent_list`, `agent_create` (returns the token once), `agent_grant`,
@@ -167,7 +165,18 @@ must see exactly what the rule allows. A surface added later joins the table or 
 - **Seeding.** `-tenants`, `-memory-flush-dir tenant=dir` and `-agent-grants-file` only add to the store at
   start (the grants file is an import of an earlier file's agents, skipping any that exist), so they may stay
   in a service definition; they are not how tenants are managed.
-- **Not built:** the cluster store (the same records in a cell, read and written by the main server; that
-  server does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant
+- **Auth mode (`-require-token`).** No route answers without an agent token except `/healthz` and `/login`.
+  A browser signs in with a form at `/login`: the token goes in a POST body, never in a URL, and the cookie
+  (`xray_session`, HttpOnly, SameSite=Strict) holds a random session id. The server keeps the session in
+  memory with the token's hash, looks the agent up by it on every request (a rotated, deleted or expired
+  token ends its sessions at once), and ends it after 12 hours, at `POST /logout` or at a restart. A session
+  opens the platform routes only, never `/mcp/t/<tenant>` or `/mcp/admin`, which take a header.
+- **First admin.** `-bootstrap-admin-hash-file` (a Secret in a cluster) holds the SHA-256 of the first
+  admin's token. The agent `bootstrap-admin` follows that hash at every start and never expires; the admin
+  tools refuse to rotate, expire, regrant or delete it, since the next start would undo the change.
+  Rotating it means changing the hash in the Secret.
+- **Notes in a cluster are private cells.** Each note of `mem.<tenant>` is a `MemoryCell` with `scope:
+  private`. Whoever can read MemoryCells in the namespace can still read them; that is the cluster's RBAC.
+- **Not built:** the main memory server (it does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant
   rename, a `-tenant` on the build commands, and the `/v1/maps/` page of the main server, which serves every
   map it has.
