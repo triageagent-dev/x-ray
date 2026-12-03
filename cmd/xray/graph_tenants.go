@@ -13,6 +13,11 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
@@ -355,4 +360,33 @@ func scrubMetrics(m map[string]any, visible func(string) bool) map[string]any {
 		}
 	}
 	return out
+}
+
+// clusterClient is a Kubernetes client for the MemoryCell objects, from the
+// in-cluster config or the kubeconfig, and the namespace they live in.
+func clusterClient(ns string) (client.Client, string, error) {
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, "", err
+	}
+	sc := runtime.NewScheme()
+	if err := mcell.AddToScheme(sc); err != nil {
+		return nil, "", err
+	}
+	c, err := client.New(cfg, client.Options{Scheme: sc})
+	if err != nil {
+		return nil, "", err
+	}
+	if ns == "" {
+		ns = os.Getenv("POD_NAMESPACE")
+	}
+	if ns == "" {
+		if b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+			ns = strings.TrimSpace(string(b))
+		}
+	}
+	if ns == "" {
+		ns = "xray"
+	}
+	return c, ns, nil
 }

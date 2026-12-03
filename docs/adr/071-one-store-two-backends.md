@@ -122,6 +122,7 @@ are the cluster backend. The same X-Ray binary runs both and picks one at start.
   `xray export` and `xray import` of it, are not built.
 - The same SQLite file also holds the access records of ADR-069 (`access_tenants`, `access_agents`,
   `access_grants`, `access_meta`).
-- **Not built:** the memory server (cells, voice notes) on the same interface, the cluster backend behind it,
+- **Cells backend (`internal/codegraph/cellstore`, `-store cells`).** One `MemoryCell` per note (kind `note`, the parse result and the vector as data blobs, named by a hash of the map and the note's file) and one cell per tenant and per agent (the token's hash, never the token). A write is an update of that cell; the in-memory copy still serves every request. A second pod sees a change after the access service's poll. Tested against the controller-runtime fake client, not yet against an API server. A server in a cluster uses it with `-snapshot-dir` read-only from an OCI image volume.
+- **Not built:** the memory server (cells, voice notes) on the same interface,
   export and import, and the build-and-swap of point 7 (the registry still edits a map's graph under its
   indexer's lock, as before).

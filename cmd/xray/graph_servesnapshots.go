@@ -16,6 +16,7 @@ import (
 	"time"
 
 	tenantacc "github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/cellstore"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
@@ -48,6 +49,8 @@ func runServeSnapshots(argv []string) error {
 	memoryMap := fs.String("memory-map", "session", "map label that remember writes into by default; created on first use; empty disables the tool (needs -writable)")
 	memoryTTL := fs.String("memory-ttl", mcpserver.FormatTTL(mcpserver.DefaultMemoryTTL), "how long a note lives when remember names no ttl: a duration (7d, 24h, 90m) or never; expired notes are swept on read and hourly")
 	storePath := fs.String("store-path", "", "keep notes maps (the -memory-map, and every tenant's memory) in this SQLite file instead of rewriting their .graph.gob.gz on each note (ADR-071). Notes still serve from memory; the file is read once at start. Empty = notes live in -snapshot-dir as before")
+	storeKind := fs.String("store", "", "where notes, tenants and agents live: sqlite (the file of -store-path, the default when it is set) or cells (MemoryCell objects in Kubernetes, in etcd, through the in-cluster config or the kubeconfig; no file, so maps come read-only from an OCI image volume as -snapshot-dir)")
+	storeNS := fs.String("store-namespace", "", "namespace of the cells with -store cells (default: this pod's namespace, else xray)")
 	storeImport := fs.String("store-import", "", "comma list of notes maps to copy from their .graph.gob.gz into -store-path on first start (default: the -memory-map; a lone dash means none). The files are read, never changed")
 	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs -store-path). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
 	grantsFile := fs.String("agent-grants-file", "", "import the agents of an earlier grants file (JSON: name, sha256 of the token, tenants) into the store at start, skipping any agent that exists. Agents are normally created with the admin endpoint or `xray graph agent-token`")
@@ -120,20 +123,51 @@ func runServeSnapshots(argv []string) error {
 
 	// remember needs somewhere to persist: on a read-only dir the tool is left
 	// unregistered rather than registered-and-failing.
-	var store *engine.SQLiteNotes
-	if *storePath != "" {
-		store, err = engine.OpenSQLiteNotes(*storePath)
+	kind := *storeKind
+	if kind == "" && *storePath != "" {
+		kind = "sqlite"
+	}
+	if kind != "" && kind != "sqlite" && kind != "cells" {
+		return fmt.Errorf("-store %q: use sqlite or cells", kind)
+	}
+	if kind == "sqlite" && *storePath == "" {
+		return fmt.Errorf("-store sqlite needs -store-path")
+	}
+	if kind == "cells" && *storePath != "" {
+		return fmt.Errorf("-store cells keeps everything in the cluster: do not give -store-path")
+	}
+	var store engine.NotesStore
+	var accessBackend tenantacc.Store
+	switch kind {
+	case "sqlite":
+		sn, err := engine.OpenSQLiteNotes(*storePath)
 		if err != nil {
 			return fmt.Errorf("-store-path: %w", err)
 		}
-		defer store.Close()
+		defer sn.Close()
+		store = sn
+		as, err := tenantacc.OpenSQLite(*storePath)
+		if err != nil {
+			return fmt.Errorf("access store: %w", err)
+		}
+		defer as.Close()
+		accessBackend = as
+		logger.Info().Str("path", *storePath).Msg("store: SQLite; notes maps persist as rows, not as files")
+	case "cells":
+		kc, ns, err := clusterClient(*storeNS)
+		if err != nil {
+			return fmt.Errorf("-store cells: %w", err)
+		}
+		store = cellstore.NewNotes(kc, ns)
+		accessBackend = cellstore.NewAccess(kc, ns)
+		logger.Info().Str("namespace", ns).Msg("store: MemoryCells in Kubernetes; notes and access records live in etcd")
+	}
+	if store != nil {
 		reg.SetNotesStore(store)
-		logger.Info().Str("path", *storePath).Msg("notes store: SQLite; notes maps persist as rows, not as files")
 	}
 	// Tenancy lives in the store: tenants, agents and grants are records an admin
 	// changes while the server runs (ADR-069). It needs the SQLite file.
 	var accessSvc *tenantacc.Service
-	var accessStore *tenantacc.SQLite
 	seedTenants, err := parseTenants(*tenantsFlag)
 	if err != nil {
 		return err
@@ -142,17 +176,12 @@ func runServeSnapshots(argv []string) error {
 	if err != nil {
 		return err
 	}
-	if *storePath == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken || *bootstrapFile != "") {
-		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -require-token and -bootstrap-admin-token-file need -store-path: tenants and agents live in the store")
+	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken || *bootstrapFile != "") {
+		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -require-token and -bootstrap-admin-token-file need a store (-store-path or -store cells): tenants and agents live in the store")
 	}
 	var hideTenants func(string) bool
-	if *storePath != "" {
-		accessStore, err = tenantacc.OpenSQLite(*storePath)
-		if err != nil {
-			return fmt.Errorf("access store: %w", err)
-		}
-		defer accessStore.Close()
-		accessSvc = tenantacc.NewService(accessStore)
+	if accessBackend != nil {
+		accessSvc = tenantacc.NewService(accessBackend)
 		if err := accessSvc.Load(ctx); err != nil {
 			return fmt.Errorf("access store: %w", err)
 		}
