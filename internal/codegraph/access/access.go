@@ -474,6 +474,33 @@ func (s *Service) DeleteAgent(ctx context.Context, name string) error {
 	return s.store.DeleteAgent(ctx, name)
 }
 
+// BootstrapAdminName is the agent a bootstrap token belongs to.
+const BootstrapAdminName = "bootstrap-admin"
+
+// EnsureBootstrapAdmin makes the agent bootstrap-admin (every tenant, admin, no
+// expiry) exist with the hash of token. The token comes from a file the
+// operator controls (a Secret in a cluster), so the first admin needs no shell
+// in the pod; when the file's token changes the agent follows it. Nothing but the
+// hash is stored.
+func (s *Service) EnsureBootstrapAdmin(ctx context.Context, token string) error {
+	if len(token) < 32 {
+		return fmt.Errorf("bootstrap admin token must be at least 32 characters")
+	}
+	h := HashToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.reloadDeferred(ctx)
+	a, ok := s.agents[BootstrapAdminName]
+	if ok && a.Hash == h && a.Admin && a.ExpiresAt.IsZero() && len(a.Tenants) == 1 && a.Tenants[0] == "*" {
+		return nil
+	}
+	if !ok {
+		a = Agent{Name: BootstrapAdminName, CreatedAt: s.now().UTC()}
+	}
+	a.Hash, a.Admin, a.Tenants, a.ExpiresAt = h, true, []string{"*"}, time.Time{}
+	return s.store.PutAgent(ctx, a)
+}
+
 // ImportAgent adds an agent that already has a token hash, unless one of that
 // name exists. It is how an earlier grants file moves into the store.
 func (s *Service) ImportAgent(ctx context.Context, name, hash string, tenants []string) (bool, error) {

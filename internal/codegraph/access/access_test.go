@@ -2,7 +2,9 @@ package access
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -318,5 +320,47 @@ func TestExpiryIsKeptByTheStoreAndAnOldFileGainsTheColumn(t *testing.T) {
 	as, _ := s2.Agents(ctx)
 	if len(as) != 1 || as[0].ExpiresAt.IsZero() {
 		t.Fatalf("expiry not stored: %+v", as)
+	}
+}
+
+func TestBootstrapAdmin_FromAFile_FollowsTheFileAndStoresOnlyAHash(t *testing.T) {
+	ctx := context.Background()
+	s, path := newSvc(t)
+	tok := "bootstrap-token-0123456789abcdef0123456789"
+	if err := s.EnsureBootstrapAdmin(ctx, "short"); err == nil {
+		t.Fatal("a short token was accepted")
+	}
+	if err := s.EnsureBootstrapAdmin(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	a, ok := s.Authenticate(ctx, tok)
+	if !ok || !a.Admin || !a.Allows("anything") || a.Name != BootstrapAdminName {
+		t.Fatalf("bootstrap admin: %+v %v", a, ok)
+	}
+	if err := s.EnsureBootstrapAdmin(ctx, tok); err != nil { // restart: no change
+		t.Fatal(err)
+	}
+	// The Secret rotates: the agent follows the file, the old token dies.
+	tok2 := "rotated-token-0123456789abcdef0123456789abc"
+	if err := s.EnsureBootstrapAdmin(ctx, tok2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Authenticate(ctx, tok); ok {
+		t.Fatal("the old bootstrap token survived a rotation")
+	}
+	if _, ok := s.Authenticate(ctx, tok2); !ok {
+		t.Fatal("the new bootstrap token does not work")
+	}
+	// Someone narrowed it by hand: the next start puts it back.
+	_ = s.Grant(ctx, BootstrapAdminName, "*", true)
+	if err := s.EnsureBootstrapAdmin(ctx, tok2); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := s.Authenticate(ctx, tok2); !a.Allows("x") {
+		t.Fatal("bootstrap admin lost its grant")
+	}
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), tok) || strings.Contains(string(raw), tok2) {
+		t.Fatal("a token is stored in the file")
 	}
 }

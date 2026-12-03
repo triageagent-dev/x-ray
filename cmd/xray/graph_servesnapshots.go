@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -50,6 +51,8 @@ func runServeSnapshots(argv []string) error {
 	storeImport := fs.String("store-import", "", "comma list of notes maps to copy from their .graph.gob.gz into -store-path on first start (default: the -memory-map; a lone dash means none). The files are read, never changed")
 	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs -store-path). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
 	grantsFile := fs.String("agent-grants-file", "", "import the agents of an earlier grants file (JSON: name, sha256 of the token, tenants) into the store at start, skipping any agent that exists. Agents are normally created with the admin endpoint or `xray graph agent-token`")
+	requireToken := fs.Bool("require-token", false, "auth mode: no route, MCP or UI, answers without an agent's bearer token except /healthz (needs -store-path). The plain /mcp and the UI need an agent granted every tenant; /mcp/t/<tenant> and /mcp/admin need a token here and are then checked against the tenant grant and the admin flag. The browser UI takes the token once as /ui?token=...")
+	bootstrapFile := fs.String("bootstrap-admin-token-file", "", "file holding a token (32+ characters) for the agent bootstrap-admin, which is made an admin of every tenant at start and follows the file when it changes: the first admin of a server with no shell, e.g. a mounted Secret. Only the hash is stored (needs -store-path)")
 	tokenTTL := fs.String("agent-token-ttl", "90d", "how long a new agent token lasts when its creator names no ttl: 90d, 24h, or never. Existing tokens keep the expiry they have")
 	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
 	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
@@ -139,8 +142,8 @@ func runServeSnapshots(argv []string) error {
 	if err != nil {
 		return err
 	}
-	if *storePath == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "") {
-		return fmt.Errorf("-tenants, -memory-flush-dir and -agent-grants-file need -store-path: tenants live in the store")
+	if *storePath == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken || *bootstrapFile != "") {
+		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -require-token and -bootstrap-admin-token-file need -store-path: tenants and agents live in the store")
 	}
 	var hideTenants func(string) bool
 	if *storePath != "" {
@@ -155,6 +158,16 @@ func runServeSnapshots(argv []string) error {
 		}
 		if err := seedAccess(ctx, accessSvc, seedTenants, seedFlush, *grantsFile, logger); err != nil {
 			return err
+		}
+		if *bootstrapFile != "" {
+			b, err := os.ReadFile(*bootstrapFile)
+			if err != nil {
+				return fmt.Errorf("-bootstrap-admin-token-file: %w", err)
+			}
+			if err := accessSvc.EnsureBootstrapAdmin(ctx, strings.TrimSpace(string(b))); err != nil {
+				return fmt.Errorf("-bootstrap-admin-token-file: %w", err)
+			}
+			logger.Info().Str("agent", tenantacc.BootstrapAdminName).Msg("bootstrap admin ready (only its hash is stored)")
 		}
 		// The open page endpoints and the live feed must not show a tenant's memory.
 		hideTenants = engine.TenantVisibility("")
@@ -406,7 +419,12 @@ func runServeSnapshots(argv []string) error {
 		Str("memoryMap", *memoryMap).Bool("remember", memory != nil).
 		Msg("serving from snapshots; embedder used for queries only")
 
-	srv := &http.Server{Addr: *addr, Handler: httpguard.Wrap(mux, accessCfg)}
+	var root http.Handler = mux
+	if *requireToken {
+		root = authOnly(accessSvc, mux)
+		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
+	}
+	srv := &http.Server{Addr: *addr, Handler: httpguard.Wrap(root, accessCfg)}
 
 	// Graceful shutdown: on SIGINT/SIGTERM, flush every dirty worked copy back to
 	// its snapshot so edits made since the last eviction survive the restart.
