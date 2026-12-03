@@ -156,6 +156,12 @@ must see exactly what the rule allows. A surface added later joins the table or 
   (ADR-070), visible only to that tenant's endpoint through one rule (`engine.TenantVisibility`) that
   `Resolve`, `ResolveByQN` and `ResolveMap` apply, so a named map, a qualified name and semantic routing all
   honour it.
+- **Notes on a tenant path.** `remember` on `/mcp/t/<tenant>` takes two forms. With a project and a name it
+  saves a memory (ADR-070). With neither it saves a free note with `title`, `attrs` and `ttl`, exactly as the
+  plain endpoint does, into the same map `mem.<tenant>`, and `forget` takes its `qn`. An agent written for the
+  plain endpoint, such as the always-on agent (`remember`, `recall`, `search_graph` with an `attr` filter),
+  therefore runs against a tenant endpoint unchanged, with `--xray-memory-map mem.<tenant>`, the tenant URL and
+  an `Authorization` header.
 - **Open endpoints.** With tenancy on, `/graph`, `/node`, `/search`, `/projects`, `/status` and `/metrics`
   hide every `mem.*` map, and the live `/ws` feed drops frames about their nodes.
 - **Seeding.** `-tenants`, `-memory-flush-dir tenant=dir` and `-agent-grants-file` only add to the store at

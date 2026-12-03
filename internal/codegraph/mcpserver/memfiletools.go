@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -20,9 +21,9 @@ import (
 func memoryFilesRememberDesc(d Deps) string {
 	files := ""
 	if d.MemoryFiles != nil && d.MemoryFiles.Sink != nil {
-		files = " The memory is also written as a Markdown file, with its line in MEMORY.md, where this server runs next to the agent."
+		files = " A memory is also written as a Markdown file, with its line in MEMORY.md, where this server runs next to the agent."
 	}
-	return fmt.Sprintf("Save one memory in the shared memory map %q: a fact, preference, decision or piece of project context that a later session should have. A memory has a project (Claude Code's project directory name, for example -Users-name-code-repo) and a name; saving the same project and name again replaces it, so keep one memory per topic and update it. Memories do not expire. Write text so that it makes sense out of context. Use type feedback for guidance the user gave, user for who they are, project for ongoing work, reference for where something lives.%s Read memories back with recall.", d.MemoryMap, files)
+	return fmt.Sprintf("Save to the shared memory map %q, in one of two forms. A MEMORY (give project and name): a fact, preference, decision or piece of project context that a later session should have; the project is Claude Code's project directory name (for example -Users-name-code-repo), saving the same project and name again replaces it, so keep one memory per topic and update it, and it does not expire. Use type feedback for guidance the user gave, user for who they are, project for ongoing work, reference for where something lives, and give a one-line description.%s A NOTE (give neither project nor name): a free note that expires, as on the plain endpoint; it takes title, attrs (key=value,key=value; about=<handle> ties it to a record) and ttl (7d by default, or 30d, 24h, never), and forget removes it by the qn this call returns. Write text so that it makes sense out of context. Read both back with recall.", d.MemoryMap, files)
 }
 
 func registerMemoryFileTools(s *server.MCPServer, d Deps) {
@@ -34,14 +35,32 @@ func registerMemoryFileTools(s *server.MCPServer, d Deps) {
 			OpenWorldHint:   boolPtr(false),
 		}),
 		mcp.WithDescription(memoryFilesRememberDesc(d)),
-		mcp.WithString("project", mcp.Description("The project the memory belongs to: Claude Code's project directory name, e.g. -Users-name-code-repo"), mcp.Required()),
-		mcp.WithString("name", mcp.Description("A short file-style name, letters digits . _ - only, e.g. no-co-authored-by. The same project and name replaces the memory."), mcp.Required()),
-		mcp.WithString("text", mcp.Description("The memory itself, in Markdown"), mcp.Required()),
-		mcp.WithString("description", mcp.Description("One line saying what the memory is for; it becomes the hook in MEMORY.md"), mcp.Required()),
-		mcp.WithString("type", mcp.Description("user, feedback, project or reference (default project)")),
-		mcp.WithString("title", mcp.Description("The link text in MEMORY.md; the name when empty")),
+		mcp.WithString("text", mcp.Description("The memory or note itself, in Markdown"), mcp.Required()),
+		mcp.WithString("project", mcp.Description("A memory: the project it belongs to, Claude Code's project directory name, e.g. -Users-name-code-repo. Omit with name for a free note.")),
+		mcp.WithString("name", mcp.Description("A memory: a short file-style name, letters digits . _ - only, e.g. no-co-authored-by. The same project and name replaces the memory.")),
+		mcp.WithString("description", mcp.Description("A memory: one line saying what it is for; it becomes the hook in MEMORY.md (required for a memory)")),
+		mcp.WithString("type", mcp.Description("A memory: user, feedback, project or reference (default project)")),
+		mcp.WithString("title", mcp.Description("The link text in MEMORY.md for a memory; the short name of a note")),
+		mcp.WithString("attrs", mcp.Description("A note: facets as key=value,key=value; about=<handle> ties it to a record")),
+		mcp.WithString("ttl", mcp.Description("A note: how long it lives, 7d by default, or 30d, 24h, 90m, never")),
 	), logged(d, "remember", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		out, err := rememberFile(ctx, d, req.GetArguments())
+		args := req.GetArguments()
+		var out map[string]any
+		var err error
+		switch noteOrMemory(args) {
+		case "note":
+			var attrs map[string]string
+			var ttl time.Duration
+			if attrs, err = parseAttrs(argStr(args, "attrs")); err == nil {
+				if ttl, err = ParseTTL(argStr(args, "ttl")); err == nil {
+					out, err = remember(ctx, d, argStr(args, "text"), argStr(args, "title"), attrs, ttl)
+				}
+			}
+		case "memory":
+			out, err = rememberFile(ctx, d, args)
+		default:
+			err = fmt.Errorf("give both project and name to save a memory, or neither to save a free note")
+		}
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -55,16 +74,37 @@ func registerMemoryFileTools(s *server.MCPServer, d Deps) {
 			IdempotentHint:  boolPtr(true),
 			OpenWorldHint:   boolPtr(false),
 		}),
-		mcp.WithDescription(fmt.Sprintf("Remove one memory from the shared memory map %q by its project and name, and its Markdown file and MEMORY.md line where this server writes them. Use it for a memory that is wrong or that the user asked you to drop.", d.MemoryMap)),
-		mcp.WithString("project", mcp.Description("The memory's project"), mcp.Required()),
-		mcp.WithString("name", mcp.Description("The memory's name"), mcp.Required()),
+		mcp.WithDescription(fmt.Sprintf("Remove one memory from the shared memory map %q by its project and name (and its Markdown file and MEMORY.md line where this server writes them), or one free note by its qn. Use it for something that is wrong or that the user asked you to drop.", d.MemoryMap)),
+		mcp.WithString("project", mcp.Description("A memory's project")),
+		mcp.WithString("name", mcp.Description("A memory's name")),
+		mcp.WithString("qn", mcp.Description("A free note's qualified name, as remember returned it")),
 	), logged(d, "forget", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		out, err := forgetFile(ctx, d, req.GetArguments())
+		args := req.GetArguments()
+		var out map[string]any
+		var err error
+		if argStr(args, "project") == "" && argStr(args, "name") == "" && argStr(args, "qn") != "" {
+			out, err = forget(ctx, d, argStr(args, "qn"))
+		} else {
+			out, err = forgetFile(ctx, d, args)
+		}
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		return jsonResult(out)
 	}))
+}
+
+// noteOrMemory says which form a remember call is: a memory has a project and a
+// name, a note has neither; one without the other is neither.
+func noteOrMemory(args map[string]any) string {
+	p, n := strings.TrimSpace(argStr(args, "project")), strings.TrimSpace(argStr(args, "name"))
+	switch {
+	case p == "" && n == "":
+		return "note"
+	case p != "" && n != "":
+		return "memory"
+	}
+	return ""
 }
 
 func rememberFile(ctx context.Context, d Deps, args map[string]any) (map[string]any, error) {

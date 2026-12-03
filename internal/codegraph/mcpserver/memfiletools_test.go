@@ -90,3 +90,23 @@ func TestForgetFile_RemovesTheMemoryAndItsFile(t *testing.T) {
 		t.Fatal("a path was accepted")
 	}
 }
+
+func TestRememberOnATenantPath_AFreeNoteStillWorks(t *testing.T) {
+	sink := &fakeSink{}
+	d, fm := fileDeps(sink)
+	// What an agent written for the plain endpoint sends: text, title, attrs, ttl.
+	out, err := remember(context.Background(), d, "an event note", "event", map[string]string{"topic": "events"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fm.label != "mem.den" || fm.note.Key != "" || fm.note.Title != "event" || fm.note.Attrs["topic"] != "events" || len(sink.written) != 0 {
+		t.Fatalf("a free note must be a keyed-less note and write no file: %+v %+v", fm.note, sink.written)
+	}
+	_ = out
+	if noteOrMemory(map[string]any{"text": "x"}) != "note" ||
+		noteOrMemory(map[string]any{"project": "p", "name": "n"}) != "memory" ||
+		noteOrMemory(map[string]any{"project": "p"}) != "" ||
+		noteOrMemory(map[string]any{"name": "n"}) != "" {
+		t.Fatal("form detection")
+	}
+}
