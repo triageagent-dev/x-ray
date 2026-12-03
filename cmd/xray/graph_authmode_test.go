@@ -74,16 +74,24 @@ func TestAuthMode_NothingAnswersWithoutAToken(t *testing.T) {
 			t.Errorf("%s with a platform token: %d", p, w.Code)
 		}
 	}
-	// A tenant agent reaches tenant routes only; the shared surfaces are the platform's.
-	for _, p := range []string{"/mcp/t/den", "/mcp/t/den/x", "/mcp/admin"} {
+	// A tenant agent reaches its tenant routes and reads the UI (filtered by its
+	// grants); the plain /mcp, /metrics and writes are the platform's.
+	for _, p := range []string{"/mcp/t/den", "/mcp/t/den/x", "/mcp/admin", "/ui", "/graph", "/projects", "/ws", "/status", "/search", "/node"} {
 		if w := do(h, p, tok["den"], nil); w.Code != 200 {
-			t.Errorf("%s with a tenant token must reach the handler that checks the grant: %d", p, w.Code)
+			t.Errorf("%s with a tenant token: %d", p, w.Code)
 		}
 	}
-	for _, p := range []string{"/mcp", "/ui", "/graph", "/projects", "/ws", "/status", "/metrics", "/search", "/node"} {
+	for _, p := range []string{"/mcp", "/metrics"} {
 		if w := do(h, p, tok["den"], nil); w.Code != 401 {
 			t.Errorf("%s with a tenant-limited token: %d", p, w.Code)
 		}
+	}
+	r := httptest.NewRequest("POST", "/graph", nil)
+	r.Header.Set("Authorization", "Bearer "+tok["den"])
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Errorf("a tenant token must not write through a UI route: %d", w.Code)
 	}
 }
 
@@ -128,10 +136,8 @@ func TestAuthMode_TheBrowserSignsInWithAForm(t *testing.T) {
 	if w := do(h, "/login", "", nil); w.Code != 200 {
 		t.Fatalf("the form must answer without a token: %d", w.Code)
 	}
-	for name, form := range map[string]string{"wrong": "token=xat_wrong", "tenant-limited": "token=" + tok["den"]} {
-		if w := post(h, "/login", form, nil); w.Code != http.StatusUnauthorized || len(w.Result().Cookies()) != 0 {
-			t.Fatalf("%s token must not sign in: %d", name, w.Code)
-		}
+	if w := post(h, "/login", "token=xat_wrong", nil); w.Code != http.StatusUnauthorized || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("a wrong token must not sign in: %d", w.Code)
 	}
 
 	w = post(h, "/login", "token="+tok["platform"], nil)
@@ -170,5 +176,36 @@ func TestAuthMode_LogoutEndsTheSession(t *testing.T) {
 	}
 	if w := do(h, "/graph", "", c); w.Code != 401 {
 		t.Fatalf("a session after logout: %d", w.Code)
+	}
+}
+
+// The UI shows a tenant agent the shared maps and its own tenant's memory, and
+// an agent granted every tenant all of it.
+func TestAuthMode_TheUIShowsWhatTheGrantsAllow(t *testing.T) {
+	var seen func(string) bool
+	var got bool
+	_, tok, svc := authFixtureSvc(t)
+	_, _ = svc.CreateTenant(context.Background(), "cc", "", "")
+	ccTok, _ := svc.CreateAgent(context.Background(), "cc-bot", []string{"cc"}, false, 0)
+	capture := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen, got = pageVisibility(r, func(string) bool { return false }), true
+	})
+	h := authOnly(svc, capture)
+	check := func(token string) func(string) bool {
+		got = false
+		r := httptest.NewRequest("GET", "/projects", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+		if !got {
+			t.Fatal("request did not reach the handler")
+		}
+		return seen
+	}
+	v := check(ccTok)
+	if v == nil || !v("mem.cc") || v("mem.den") || !v("xray") {
+		t.Fatal("a tenant agent must see its own memory and the shared maps, and no other tenant's memory")
+	}
+	if v := check(tok["platform"]); v != nil {
+		t.Fatal("an agent granted every tenant must see everything")
 	}
 }

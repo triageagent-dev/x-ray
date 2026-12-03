@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 )
 
 // SQLite is a Store in a SQLite file. It may be the file the notes store uses;
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS access_grants (
 
 // OpenSQLite opens (creating if needed) the database at path.
 func OpenSQLite(path string) (*SQLite, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := engine.PrivateDBFile(path); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")

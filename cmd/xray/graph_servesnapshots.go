@@ -209,14 +209,13 @@ func runServeSnapshots(argv []string) error {
 				tenantacc.FirstAdminName, tok)
 			logger.Warn().Str("agent", tenantacc.FirstAdminName).Msg("first admin created; its token was printed once on stderr")
 		}
-		// The UI's page endpoints and the live feed show a tenant's memory only
-		// to someone who may see every tenant: in auth mode the UI needs an
-		// agent granted "*", and a loopback server is reachable only from its
-		// own machine. A server open to the network with no sign-in hides it.
-		// The plain /mcp hides it in every case (it takes no token).
+		// The UI's pages and live feed: in auth mode each request shows what its
+		// agent's grants allow (pageVisibility). Without auth, a loopback server
+		// is reachable only from its own machine and shows every map; one open
+		// to the network with no sign-in hides every tenant's memory. The plain
+		// /mcp hides it in every case.
 		if !*requireToken && !httpguard.IsLoopback(*addr) {
 			hideTenants = engine.TenantVisibility("")
-			hub.HideNodesWithPrefix(engine.TenantLabelPrefix)
 		}
 	}
 
@@ -353,8 +352,8 @@ func runServeSnapshots(argv []string) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, reg.StatusWhere(hideTenants))
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, reg.StatusWhere(pageVisibility(r, hideTenants)))
 	})
 
 	// GET /version — the build version stamped into the binary (internal/version).
@@ -370,8 +369,8 @@ func runServeSnapshots(argv []string) error {
 	// counts, and query-embedding call/cache-hit counts. Same numbers as
 	// get_graph_stats' "_metrics" block, reachable without an MCP client.
 	// Unauthenticated and read-only, matching every other endpoint here.
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, scrubMetrics(reg.Metrics(), hideTenants))
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, scrubMetrics(reg.Metrics(), pageVisibility(r, hideTenants)))
 	})
 
 	// GET /ui (+ /ui/*.js) — the browser graph view. Multi-project: the page reads
@@ -383,16 +382,16 @@ func runServeSnapshots(argv []string) error {
 
 	// GET /ws — live hub.Frame stream (search hits + incremental graph
 	// updates) so /ui can render a "graph in use" effect instead of polling.
-	mux.HandleFunc("/ws", hub.ServeWS(logger))
+	mux.HandleFunc("/ws", hub.ServeWSVisible(logger, func(r *http.Request) func(string) bool { return pageVisibility(r, hideTenants) }))
 
 	// GET /projects — labels + residency for the UI's project selector.
-	mux.HandleFunc("/projects", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, reg.ProjectListWhere(hideTenants))
+	mux.HandleFunc("/projects", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, reg.ProjectListWhere(pageVisibility(r, hideTenants)))
 	})
 
 	// GET /graph?project=… — the selected project's whole-graph dump for the UI.
 	mux.HandleFunc("/graph", func(w http.ResponseWriter, r *http.Request) {
-		res, err := reg.ResolveMap(visibleCtx(r.Context(), hideTenants), r.URL.Query().Get("project"))
+		res, err := reg.ResolveMap(visibleCtx(r.Context(), pageVisibility(r, hideTenants)), r.URL.Query().Get("project"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -431,7 +430,7 @@ func runServeSnapshots(argv []string) error {
 			http.Error(w, oerr.Error(), http.StatusBadRequest)
 			return
 		}
-		out, err := mcpserver.SearchDirect(visibleCtx(r.Context(), hideTenants),
+		out, err := mcpserver.SearchDirect(visibleCtx(r.Context(), pageVisibility(r, hideTenants)),
 			mcpserver.Deps{Resolver: reg, Logger: logger},
 			r.URL.Query().Get("project"), q, searchLimitParam(r),
 			mcpserver.KindsForFilter(r.URL.Query().Get("kind")), index.Select{Attr: attr, Order: order}, r.URL.Query().Get("cutoff") == "gap")
@@ -452,7 +451,7 @@ func runServeSnapshots(argv []string) error {
 			http.Error(w, "qn query param required", http.StatusBadRequest)
 			return
 		}
-		res, err := reg.ResolveByQN(visibleCtx(r.Context(), hideTenants), qn)
+		res, err := reg.ResolveByQN(visibleCtx(r.Context(), pageVisibility(r, hideTenants)), qn)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return

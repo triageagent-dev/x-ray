@@ -8,10 +8,12 @@ package main
 //     unknown tenant name is not learned by probing; their own handlers then
 //     check the tenant grant and the admin flag. A browser session does not
 //     open them: they are for agents, which send a header.
-//   - Every other route (the plain /mcp, the UI page and the JSON it reads, /ws)
-//     is the platform's, not a tenant's, and needs an agent granted every
-//     tenant ("*"): a tenant-limited agent reaches shared maps through its own
-//     tenant path and cannot write to the shared notes.
+//   - The UI (its page, the JSON it reads and /ws, GET only) opens for any
+//     agent. What it shows follows the agent's grants (pageVisibility): the
+//     shared maps, plus the memory of each tenant it holds; an agent granted
+//     every tenant ("*") sees every tenant's memory.
+//   - Every other route (the plain /mcp, /metrics, writes) is the platform's
+//     and needs an agent granted every tenant ("*").
 //   - A browser signs in at /login with the token in a POST body; it never goes
 //     in a URL. The cookie holds a random session id. The server keeps the
 //     session in memory with the token's hash, never the token, and looks the
@@ -19,19 +21,68 @@ package main
 //     token ends its sessions at once. A restart ends every session.
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 )
+
+type agentCtxKey struct{}
+
+func withAgent(ctx context.Context, a access.Agent) context.Context {
+	return context.WithValue(ctx, agentCtxKey{}, a)
+}
+
+func agentFrom(ctx context.Context) (access.Agent, bool) {
+	a, ok := ctx.Value(agentCtxKey{}).(access.Agent)
+	return a, ok
+}
+
+// uiRoute is a read the UI makes: open to any signed-in agent, filtered by its grants.
+func uiRoute(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch p := r.URL.Path; p {
+	case "/ui", "/ws", "/projects", "/graph", "/search", "/node", "/status", "/version":
+		return true
+	default:
+		return strings.HasPrefix(p, "/ui/")
+	}
+}
+
+// pageVisibility is what the UI may show this request. With a signed-in agent:
+// everything for one granted every tenant, else the shared maps and the memory
+// of the tenants it holds. With none (no auth mode), the server's rule.
+func pageVisibility(r *http.Request, fallback func(string) bool) func(string) bool {
+	a, ok := agentFrom(r.Context())
+	if !ok {
+		return fallback
+	}
+	if a.Allows("*") {
+		return nil
+	}
+	own := map[string]bool{}
+	for _, t := range a.Tenants {
+		own[engine.TenantMapLabel(t)] = true
+	}
+	return func(label string) bool {
+		if strings.HasPrefix(label, engine.TenantLabelPrefix) {
+			return own[label]
+		}
+		return true
+	}
+}
 
 func authOnly(svc *access.Service, next http.Handler) http.Handler {
 	sessions := httpguard.NewSessions(httpguard.SessionTTL)
 	checkLogin := func(r *http.Request, tok string) (string, time.Time, bool) {
 		a, ok := svc.Authenticate(r.Context(), tok)
-		if !ok || !a.Allows("*") {
+		if !ok {
 			return "", time.Time{}, false
 		}
 		return access.HashToken(tok), a.ExpiresAt, true
@@ -66,10 +117,10 @@ func authOnly(svc *access.Service, next http.Handler) http.Handler {
 				a, ok = svc.ByHash(r.Context(), ses.Subject)
 			}
 		}
-		if !ok || (!tenantRoute && !a.Allows("*")) {
+		if !ok || (!tenantRoute && !uiRoute(r) && !a.Allows("*")) {
 			deny(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(withAgent(r.Context(), a)))
 	})
 }

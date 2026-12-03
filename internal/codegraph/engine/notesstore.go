@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS vecs (
 // OpenSQLiteNotes opens (creating if needed) the database at path. WAL keeps
 // readers off the writer and a process killed after a commit loses nothing.
 func OpenSQLiteNotes(path string) (*SQLiteNotes, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := PrivateDBFile(path); err != nil {
 		return nil, err
 	}
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
@@ -98,6 +98,27 @@ func OpenSQLiteNotes(path string) (*SQLiteNotes, error) {
 }
 
 func (s *SQLiteNotes) Close() error { return s.db.Close() }
+
+// PrivateDBFile makes the database's folder (0700) and the file itself (0600)
+// private to the user before SQLite opens it; SQLite gives the -wal and -shm
+// files the database file's mode. The database holds every note's text, so an
+// existing file with wider bits is narrowed too.
+func PrivateDBFile(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
 
 func (s *SQLiteNotes) Labels(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT label FROM notes UNION SELECT DISTINCT label FROM vecs`)
