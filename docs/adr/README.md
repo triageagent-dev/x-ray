@@ -71,8 +71,8 @@
 | [066](066-access-grants.md) | Access Granted by the Deployment, Then by Identity-Provider Groups | Phase 1 implemented | — | `TestAccessGrants_*`, `TestGoogleCallback_*`, `TestMCPAuth_*`, `TestNewAccessGrants_*`, `TestPromptName_*`, `TestRequireSession_*`, `TestSessions_*`, `TestVoiceTools_*`, `TestVoiceWriters_*` |
 | [067](067-mcp-member-access.md) | MCP Member Access | Implemented | — | `TestMCPMember_*` |
 | [068](068-running-more-than-one-replica.md) | Running More Than One Replica | Phases 1-2 implemented | — | `TestSync_*`, `TestElector_*`, `TestMesh_*`, `TestCellSyncer_*`, `TestEpisodicReaper_RunsOnTheLeaderOnly`, `TestReplicas_*`, `TestFlushStats_*` |
-| [069](069-multitenancy.md) | Multitenancy | Phases 1-2 (local) | — | — |
-| [070](070-claude-code-memory-map.md) | Claude Code Memory as a Writable Map | Phases 1-2 (local) | — | — |
-| [071](071-one-store-two-backends.md) | One Store Interface, SQLite Locally and Objects in Kubernetes | Phase 1 (notes in SQLite) | — | — |
+| [069](069-multitenancy.md) | Multitenancy | Phases 1-2 (local and cluster) | — | — |
+| [070](070-claude-code-memory-map.md) | Claude Code Memory as a Writable Map | Phases 1-3 | — | — |
+| [071](071-one-store-two-backends.md) | One Store Interface, SQLite Locally and Objects in Kubernetes | Phases 1, 3 (SQLite, cells) | — | — |
 
 **Statuses:** `Implemented` = code merged; `Accepted` = decided, pending implementation; `Proposed` = written, not yet decided; `Reference` = living doc, not a decision.

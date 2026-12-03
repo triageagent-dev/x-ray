@@ -97,6 +97,31 @@ export XRAY_AUTH_TOKEN=$(cat ~/.config/xray/token)   # read by the hook and upda
 
 `update_code_graph` and `POST /update` index only files inside a served repository. A path that leaves one, through `../` or a symlinked directory the build did not follow, comes back in `unowned` and is never read.
 
+## Tenants and Claude Code memory
+
+`serve-snapshots` can keep notes, tenants and agents in a store and serve one memory per tenant (ADR-069, ADR-070, ADR-071). Nothing changes without `-store-path` or `-store`.
+
+| | Local | Cluster |
+|---|---|---|
+| Store | `-store-path ~/.xray/xray.db` (SQLite, `0600`) | `-store cells` (MemoryCells in the namespace) |
+| Who is the caller | The path: `/mcp/t/<tenant>`, no token (loopback, no `-require-token`) | An agent token, `-require-token` on every route but `/healthz` |
+| Tenant memory | Map `mem.<tenant>`, written to Claude Code's files with a flush directory | Map `mem.<tenant>` as `private` cells |
+| UI | Every map, tenant memory included | Sign in at `/login`; an agent sees the shared maps and its tenants' memory, an agent granted `*` sees all |
+| Maps | `-snapshot-dir` | `mental_map` cells, inline or a digest-pinned OCI `graphRef` |
+
+```bash
+# Local: Claude Code's memory as tenant cc, written to and read back from its files
+bin/xray-parser graph serve-snapshots -snapshot-dir ~/.xray-maps -addr 127.0.0.1:8084 -writable \
+  -store-path ~/.xray/xray.db -tenants cc -memory-flush-dir cc=$HOME/.claude/projects
+claude mcp add --transport http xray-memory http://127.0.0.1:8084/mcp/t/cc
+```
+
+Tenants and agents are records, changed while the server runs through the admin tools at `/mcp/admin` (an admin agent's token): `tenant_create`, `tenant_set_flush_dir`, `agent_create` (the token is shown once), `agent_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete`. Only a token's hash is stored, and tokens expire (`-agent-token-ttl`, default `90d`). A store with no working admin gets the agent `admin` at start, its token printed once to stderr. `xray graph agent-token -store-path ... -admin` makes one from the command line.
+
+On a tenant path `remember` with `project` and `name` saves a Claude Code memory and replaces it on a second save; with neither it saves a free note, as on the plain `/mcp`. Agents that share a tenant share its memory; an agent in another tenant cannot see it.
+
+In a cluster, `charts/xray/examples/values-snapshots-cells.yaml` runs this server in auth mode, internal only, with the embedder sidecar; read the first admin's token from the pod's log after the first start.
+
 ## Command line
 
 | Command | Does |

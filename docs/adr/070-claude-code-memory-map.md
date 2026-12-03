@@ -1,6 +1,6 @@
 # ADR-070: Claude Code Memory as a Writable Map
 
-**Status:** Phases 1-2 implemented for `serve-snapshots`; phase 3 (cluster) not built
+**Status:** Phases 1-3 implemented for `serve-snapshots`; a flush for another agent's file format not built
 
 ## Context
 
@@ -118,5 +118,10 @@ of a session) still works.
   keeps its whole text in the node's body. A save the embedder refuses leaves the map as it was.
 - Writing a memory in Claude Code's frontmatter drops the extra keys Claude Code adds (`node_type`,
   `originSessionId`, `modified`); `name`, `description` and `metadata.type` are kept.
-- **Not built:** a memory map per tenant bound by a sign-in credential (needs ADR-069's grants), a flush for
-  another agent's file format (Codex), and removal of the old `ccmem` document map, which still serves.
+- **The tenant is the deployment's choice.** A local server names the tenant Claude Code uses (for example `cc`,
+  so the map is `mem.cc` at `/mcp/t/cc`); a tenant created with a flush directory imports every file in it at
+  once (934 files, about 110 s). Two tenants must not share one flush directory.
+- **In a cluster** a tenant's memory is the same map in `MemoryCell` objects (ADR-071) with no flush directory,
+  reached with an agent token granted that tenant.
+- **Not built:** a flush for another agent's file format (Codex), and removal of the old `ccmem` document map,
+  which still serves.

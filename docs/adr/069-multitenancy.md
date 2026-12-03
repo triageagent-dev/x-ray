@@ -1,6 +1,6 @@
 # ADR-069: Multitenancy
 
-**Status:** Phases 1-2 implemented for `serve-snapshots` (local); the main memory server and Kubernetes grants not built
+**Status:** Phases 1-2 implemented for `serve-snapshots`, locally (SQLite) and in a cluster (MemoryCells, auth mode); the main memory server and grants by sign-in not built
 
 ## Context
 
@@ -150,7 +150,8 @@ must see exactly what the rule allows. A surface added later joins the table or 
   expiry is refused like an unknown one, and `agent_list` shows `expires_at` and `expired`. The check is a
   timestamp compared in memory. Tokens that existed before keep no expiry until it is set. `xray graph agent-token -store-path ... -admin` makes the first admin.
 - **Tenant endpoints.** `/mcp/t/<tenant>` is one route for every tenant. An unknown tenant is 404 whatever the
-  caller sent; a missing, wrong or ungranted token is 401. The memory of tenant `T` is the map `mem.T`
+  caller sent. On a loopback server with no auth mode a client picks its tenant by the path and sends no token,
+  as the local column above says; anywhere else a missing, wrong or ungranted token is 401. The memory of tenant `T` is the map `mem.T`
   (ADR-070), visible only to that tenant's endpoint through one rule (`engine.TenantVisibility`) that
   `Resolve`, `ResolveByQN` and `ResolveMap` apply, so a named map, a qualified name and semantic routing all
   honour it.
@@ -160,8 +161,11 @@ must see exactly what the rule allows. A surface added later joins the table or 
   plain endpoint, such as the always-on agent (`remember`, `recall`, `search_graph` with an `attr` filter),
   therefore runs against a tenant endpoint unchanged, with `--xray-memory-map mem.<tenant>`, the tenant URL and
   an `Authorization` header.
-- **Open endpoints.** With tenancy on, `/graph`, `/node`, `/search`, `/projects`, `/status` and `/metrics`
-  hide every `mem.*` map, and the live `/ws` feed drops frames about their nodes.
+- **The UI and the live feed.** `/graph`, `/node`, `/search`, `/projects`, `/status` and `/ws` show the shared
+  maps and the memory of each tenant the caller holds. In auth mode that is the signed-in agent's grants, and an
+  agent granted every tenant sees all of it; the feed cuts each frame per connection. A loopback server with no
+  auth mode shows every map (only its own machine reaches it). A server open to the network with no sign-in
+  shows no tenant's memory. The plain `/mcp` never shows a tenant's memory.
 - **Seeding.** `-tenants`, `-memory-flush-dir tenant=dir` and `-agent-grants-file` only add to the store at
   start (the grants file is an import of an earlier file's agents, skipping any that exist), so they may stay
   in a service definition; they are not how tenants are managed.
@@ -169,8 +173,9 @@ must see exactly what the rule allows. A surface added later joins the table or 
   A browser signs in with a form at `/login`: the token goes in a POST body, never in a URL, and the cookie
   (`xray_session`, HttpOnly, SameSite=Strict) holds a random session id. The server keeps the session in
   memory with the token's hash, looks the agent up by it on every request (a rotated, deleted or expired
-  token ends its sessions at once), and ends it after 12 hours, at `POST /logout` or at a restart. A session
-  opens the platform routes only, never `/mcp/t/<tenant>` or `/mcp/admin`, which take a header.
+  token ends its sessions at once), and ends it after 12 hours, at `POST /logout` or at a restart. Any agent may
+  sign in; what the UI shows follows its grants (above). The plain `/mcp`, `/metrics` and writes need an agent
+  granted every tenant, and a session never opens `/mcp/t/<tenant>` or `/mcp/admin`, which take a header.
 - **First admin.** A store with no working admin (a fresh one, or one whose every admin has expired) gets
   one at start: the agent `admin`, granted every tenant, with the default token lifetime. Its token is printed
   once to stderr (the pod's log in a cluster) and only its hash is stored. Every later start changes nothing
