@@ -1,0 +1,60 @@
+# The snapshot server in a cluster: `xray graph serve-snapshots` with its state in
+# MemoryCells (etcd), tenants and agents with tokens, and every route behind a
+# token. Internal only: a ClusterIP Service, no Ingress, no route.
+#
+#   kubectl create namespace xray
+#   # The first admin: give the server only the SHA-256 of a token you keep.
+#   printf %s "$TOKEN" | shasum -a 256 | cut -d' ' -f1 \
+#     | kubectl -n xray create secret generic xray-bootstrap --from-file=hash=/dev/stdin
+#   helm install xray ./charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml
+#
+# Maps arrive as mental_map cells in the same namespace: an inline graph
+# (data.graph) or a digest-pinned OCI reference (data.graphRef), read every
+# 30 s; the embedder below must match the label, dimensions and input cap the
+# maps were built with.
+namespace: xray
+
+image:
+  pullPolicy: IfNotPresent
+
+dev: false
+mcp:
+  enabled: false
+metrics:
+  enabled: false
+workloadIdentity:
+  gcpServiceAccount: ""
+
+args:
+  - graph
+  - serve-snapshots
+  - -addr=:80
+  - -store=cells
+  - -require-token
+  - -bootstrap-admin-hash-file=/etc/xray/bootstrap/hash
+  - -embedding-endpoint=http://localhost:8090
+  - -embedding-model=nomic
+  - -embedding-dims=256
+  - -embedding-max-input-chars=8192
+  - -route-fanout=3
+  - -log-level=info
+
+extraVolumes:
+  - name: bootstrap
+    secret:
+      secretName: xray-bootstrap
+      items:
+        - key: hash
+          path: hash
+extraVolumeMounts:
+  - name: bootstrap
+    mountPath: /etc/xray/bootstrap
+    readOnly: true
+
+strategy:
+  type: Recreate
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 80

@@ -1,5 +1,15 @@
 replicaCount: 1
 
+# Extra volumes and mounts for the xray container, rendered as given. They carry
+# a file the server reads, such as the hash of the first admin's token from a
+# Secret (see examples/values-snapshots-cells.yaml).
+# Deployment update strategy, rendered as given; empty = the Kubernetes default
+# (rolling). On a node with no room for a second pod, use {type: Recreate}.
+strategy: {}
+
+extraVolumes: []
+extraVolumeMounts: []
+
 # Elect one replica, with a Kubernetes Lease, for the work that must run once
 # (sweeps that delete expired memory, cell write-backs; ADR-068). On by itself
 # when replicaCount is above 1; set true to elect with a single replica.
