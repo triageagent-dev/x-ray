@@ -133,6 +133,11 @@ type tenantRouter struct {
 	skillsMap string
 	logger    zerolog.Logger
 
+	// open serves a tenant by its path alone, with no token: a local server
+	// on loopback with no auth mode, where any local process could read the
+	// store anyway (ADR-069, the local column).
+	open bool
+
 	mu       sync.Mutex
 	handlers map[string]cachedHandler
 }
@@ -190,6 +195,10 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		// An unknown tenant is 404 whatever the caller sent, so a probe learns nothing.
 		http.NotFound(w, r)
+		return
+	}
+	if t.open {
+		t.handlerFor(tenant).ServeHTTP(w, r)
 		return
 	}
 	auth := r.Header.Get("Authorization")

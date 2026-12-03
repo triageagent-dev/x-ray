@@ -308,6 +308,12 @@ func runServeSnapshots(argv []string) error {
 	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: memory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
 	if accessSvc != nil {
 		router := newTenantRouter(accessSvc, reg, memory, *skillsMap, logger)
+		// Local and open: no auth mode on a loopback address, so a client picks
+		// its tenant by path and needs no token. Anywhere else a token is checked.
+		router.open = !*requireToken && httpguard.IsLoopback(*addr)
+		if router.open {
+			logger.Info().Msg("tenancy: local and open, a tenant is chosen by its path with no token (loopback, no -require-token)")
+		}
 		var syncs *syncManager
 		if !*noImport {
 			syncs = &syncManager{reg: reg, svc: accessSvc, every: *syncEvery, logger: logger, running: map[string]*runningSync{}}

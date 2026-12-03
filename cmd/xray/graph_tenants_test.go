@@ -294,3 +294,38 @@ func TestAdminTokenTTL(t *testing.T) {
 		t.Fatal("a token inside its ttl was refused")
 	}
 }
+
+// A local open server serves a tenant by its path with no token; an unknown
+// tenant is still 404.
+func TestTenantRouter_OpenServesByPathWithNoToken(t *testing.T) {
+	ctx := context.Background()
+	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := access.NewService(st)
+	_ = svc.Load(ctx)
+	_, _ = svc.CreateTenant(ctx, "cc", "", "")
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	router := newTenantRouter(svc, reg, reg, "", zerolog.Nop())
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`
+	call := func(path string) int {
+		r := httptest.NewRequest("POST", path, strings.NewReader(init))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w.Code
+	}
+	if c := call("/mcp/t/cc"); c != 401 {
+		t.Fatalf("closed: no token must be 401, got %d", c)
+	}
+	router.open = true
+	if c := call("/mcp/t/cc"); c != 200 {
+		t.Fatalf("open: a tenant by its path with no token, got %d", c)
+	}
+	if c := call("/mcp/t/nobody"); c != 404 {
+		t.Fatalf("open: an unknown tenant, got %d", c)
+	}
+}
