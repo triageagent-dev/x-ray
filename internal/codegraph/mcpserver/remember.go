@@ -60,6 +60,10 @@ func registerRemember(s *server.MCPServer, d Deps) {
 	if d.Memory == nil || d.MemoryMap == "" {
 		return
 	}
+	if d.MemoryFiles != nil {
+		registerMemoryFileTools(s, d)
+		return
+	}
 	s.AddTool(mcp.NewTool("remember",
 		mcp.WithToolAnnotation(mcp.ToolAnnotation{
 			ReadOnlyHint:    boolPtr(false),

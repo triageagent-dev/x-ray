@@ -36,6 +36,11 @@ func (f *fakeMemory) Forget(_ context.Context, label, qn string) (Forgotten, err
 	return Forgotten{Map: label, QN: qn, Notes: 2}, nil
 }
 
+func (f *fakeMemory) ForgetKey(_ context.Context, label, key string) (Forgotten, error) {
+	f.label, f.forgot = label, key
+	return Forgotten{Map: label, QN: label + "//memory/" + key + ".md::x", Notes: 2}, nil
+}
+
 func TestRemember_WritesOnlyToTheNotesMap(t *testing.T) {
 	fm := &fakeMemory{}
 	d := Deps{Memory: fm, MemoryMap: "session"}

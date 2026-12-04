@@ -1,0 +1,50 @@
+# The snapshot server in a cluster: `xray graph serve-snapshots` with its state in
+# MemoryCells (etcd), tenants and agents with tokens, and every route behind a
+# token. Internal only: a ClusterIP Service, no Ingress, no route.
+#
+#   kubectl create namespace xray
+#   helm install xray ./charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml
+#   kubectl -n xray logs deploy/xray -c xray | grep -A4 'X-Ray: no working admin'
+#
+# On its first start (an empty store) the server creates the agent "admin" and
+# prints its token once to its log; only the token's hash is stored. Later
+# starts change nothing while an admin works. Sign in at /login with it, or use
+# it on /mcp/admin to create the agents you need.
+#
+# Maps arrive as mental_map cells in the same namespace: an inline graph
+# (data.graph) or a digest-pinned OCI reference (data.graphRef), read every
+# 30 s; the embedder below must match the label, dimensions and input cap the
+# maps were built with.
+namespace: xray
+
+image:
+  pullPolicy: IfNotPresent
+
+dev: false
+mcp:
+  enabled: false
+metrics:
+  enabled: false
+workloadIdentity:
+  gcpServiceAccount: ""
+
+args:
+  - graph
+  - serve-snapshots
+  - -addr=:80
+  - -store=cells
+  - -require-token
+  - -embedding-endpoint=http://localhost:8090
+  - -embedding-model=nomic
+  - -embedding-dims=256
+  - -embedding-max-input-chars=8192
+  - -route-fanout=3
+  - -log-level=info
+
+strategy:
+  type: Recreate
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 80

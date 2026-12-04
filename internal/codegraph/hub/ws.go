@@ -43,8 +43,16 @@ func sameOriginCheck(r *http.Request) bool {
 // until the client disconnects. Server -> client push only: the client is
 // never expected to send anything, so the read pump below exists solely to
 // notice a disconnect and answer pong frames.
-func ServeWS(logger zerolog.Logger) http.HandlerFunc {
+func ServeWS(logger zerolog.Logger) http.HandlerFunc { return ServeWSVisible(logger, nil) }
+
+// ServeWSVisible is ServeWS for a server whose subscribers may see only some
+// maps: visibleFor gives the rule for each connection (nil sees all).
+func ServeWSVisible(logger zerolog.Logger, visibleFor func(*http.Request) func(label string) bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var visible func(string) bool
+		if visibleFor != nil {
+			visible = visibleFor(r)
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			logger.Error().Err(err).Msg("hub: failed to upgrade WebSocket connection")
@@ -52,7 +60,7 @@ func ServeWS(logger zerolog.Logger) http.HandlerFunc {
 		}
 		defer conn.Close()
 
-		frames, unsub := Subscribe()
+		frames, unsub := SubscribeVisible(visible)
 		defer unsub()
 
 		done := make(chan struct{})

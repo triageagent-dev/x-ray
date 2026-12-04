@@ -28,8 +28,9 @@ func (ixr *Indexer) Put(ctx context.Context, rel string, res parser.Result) erro
 		return fmt.Errorf("put expects exactly one repo, have %d", len(ixr.repos))
 	}
 	rs := ixr.repos[0]
+	prev, had := rs.files[rel]
 	if len(res.Nodes) == 0 {
-		if _, had := rs.files[rel]; !had {
+		if !had {
 			return nil
 		}
 		delete(rs.files, rel)
@@ -41,6 +42,15 @@ func (ixr *Indexer) Put(ctx context.Context, rel string, res parser.Result) erro
 	// Unchanged nodes keep their cached embedding across the rebuild; only the
 	// new text reaches the embedder.
 	if err := ixr.ix.EmbedMissing(ctx); err != nil {
+		// Put the graph back as it was: a write that failed must not leave its
+		// node behind without a vector, for the next write to persist.
+		if had {
+			rs.files[rel] = prev
+		} else {
+			delete(rs.files, rel)
+		}
+		ixr.buildGraphLocked()
+		_ = ixr.ix.EmbedMissing(ctx) // every remaining text has a cached vector
 		return fmt.Errorf("re-embed: %w", err)
 	}
 	ixr.lastBuilt = time.Now()

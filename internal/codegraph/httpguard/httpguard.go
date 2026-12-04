@@ -18,9 +18,9 @@
 //   - Origin. A browser request from another origin is refused unless it is
 //     listed in -allowed-origins. Non-browser clients send no Origin and pass.
 //   - Token. With a token configured, every request needs
-//     "Authorization: Bearer <token>", or the cookie the UI gets from
-//     /ui?token=<token> — a browser cannot attach a header to a page load or
-//     a WebSocket.
+//     "Authorization: Bearer <token>", or a browser session from the /login
+//     form (login.go): the token goes in a POST body, never a URL, and the
+//     cookie holds a random session id, not the token.
 package httpguard
 
 import (
@@ -32,10 +32,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
-
-// CookieName carries the token for the browser UI.
-const CookieName = "xray_memory_token"
 
 // MinTokenLen refuses a token short enough to guess.
 const MinTokenLen = 16
@@ -98,6 +96,10 @@ func Wrap(next http.Handler, cfg Config) http.Handler {
 		origins[normalizeOrigin(o)] = true
 	}
 	want := sha256.Sum256([]byte(cfg.Token))
+	sessions := NewSessions(SessionTTL)
+	checkLogin := func(_ *http.Request, tok string) (string, time.Time, bool) {
+		return "token", time.Time{}, matches(tok, want)
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
@@ -113,11 +115,14 @@ func Wrap(next http.Handler, cfg Config) http.Handler {
 			return
 		}
 		if cfg.Token != "" {
-			if r.URL.Path == "/ui" && r.URL.Query().Has("token") {
-				exchangeToken(w, r, want)
+			if Login(w, r, sessions, checkLogin) {
 				return
 			}
-			if !authorized(r, want) {
+			if !authorized(r, want, sessions) {
+				if WantsPage(r) {
+					http.Redirect(w, r, "/login", http.StatusSeeOther)
+					return
+				}
 				w.Header().Set("WWW-Authenticate", `Bearer realm="xray-memory"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
@@ -127,35 +132,12 @@ func Wrap(next http.Handler, cfg Config) http.Handler {
 	})
 }
 
-// exchangeToken turns /ui?token=… into a cookie and redirects to the same page
-// without the token, so it does not stay in the address bar or history.
-func exchangeToken(w http.ResponseWriter, r *http.Request, want [32]byte) {
-	q := r.URL.Query()
-	if !matches(q.Get("token"), want) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieName,
-		Value:    q.Get("token"),
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-	})
-	q.Del("token")
-	u := url.URL{Path: r.URL.Path, RawQuery: q.Encode()}
-	http.Redirect(w, r, u.String(), http.StatusSeeOther)
-}
-
-func authorized(r *http.Request, want [32]byte) bool {
+func authorized(r *http.Request, want [32]byte, sessions *Sessions) bool {
 	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
 		return matches(strings.TrimSpace(h[7:]), want)
 	}
-	if c, err := r.Cookie(CookieName); err == nil {
-		return matches(c.Value, want)
-	}
-	return false
+	_, ok := sessions.Get(r)
+	return ok
 }
 
 // matches compares hashes so the comparison is constant-time in the token's

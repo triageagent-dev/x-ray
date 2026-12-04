@@ -1,0 +1,146 @@
+package memfiles
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func read(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestWrite_ClaudeCodeLayoutAndIndexLine(t *testing.T) {
+	dir := t.TempDir()
+	w := &Writer{Dir: dir}
+	err := w.Write(File{Project: "-Users-den-code-x", Name: "no-co-authored-by", Type: "feedback",
+		Description: `Never add a "Co-Authored-By" line`, Title: "No attribution", Body: "Rule.\n\n**Why:** Den said so.\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := read(t, filepath.Join(dir, "-Users-den-code-x", "memory", "no-co-authored-by.md"))
+	want := "---\nname: no-co-authored-by\ndescription: \"Never add a \\\"Co-Authored-By\\\" line\"\nmetadata:\n  type: feedback\n---\n\nRule.\n\n**Why:** Den said so.\n"
+	if got != want {
+		t.Fatalf("file:\n%q\nwant:\n%q", got, want)
+	}
+	idx := read(t, filepath.Join(dir, "-Users-den-code-x", "memory", "MEMORY.md"))
+	if idx != "- [No attribution](no-co-authored-by.md) — Never add a \"Co-Authored-By\" line\n" {
+		t.Fatalf("index: %q", idx)
+	}
+	st, _ := os.Stat(filepath.Join(dir, "-Users-den-code-x", "memory", "no-co-authored-by.md"))
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", st.Mode())
+	}
+}
+
+func TestIndex_KeepsEveryOtherLineAndOrder(t *testing.T) {
+	dir := t.TempDir()
+	mem := filepath.Join(dir, "p", "memory")
+	os.MkdirAll(mem, 0o755)
+	orig := "# Memory index\n\n- [First](a.md) — one\nfree text the user wrote\n- [Second](b.md) — two\n- [Third](c.md) — three\n"
+	os.WriteFile(filepath.Join(mem, "MEMORY.md"), []byte(orig), 0o644)
+	w := &Writer{Dir: dir}
+
+	// update b in place
+	if err := w.Write(File{Project: "p", Name: "b", Type: "project", Description: "two, edited", Body: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	got := read(t, filepath.Join(mem, "MEMORY.md"))
+	want := "# Memory index\n\n- [First](a.md) — one\nfree text the user wrote\n- [b](b.md) — two, edited\n- [Third](c.md) — three\n"
+	if got != want {
+		t.Fatalf("update:\n%q", got)
+	}
+	// add d at the end
+	w.Write(File{Project: "p", Name: "d", Type: "user", Description: "four", Body: "x"})
+	if !strings.HasSuffix(read(t, filepath.Join(mem, "MEMORY.md")), "- [Third](c.md) — three\n- [d](d.md) — four\n") {
+		t.Fatal("append")
+	}
+	// remove b: file and line go, nothing else
+	if err := w.Remove("p", "b"); err != nil {
+		t.Fatal(err)
+	}
+	got = read(t, filepath.Join(mem, "MEMORY.md"))
+	if strings.Contains(got, "b.md") || !strings.Contains(got, "free text the user wrote") || !strings.Contains(got, "- [First](a.md) — one") {
+		t.Fatalf("remove:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(mem, "b.md")); !os.IsNotExist(err) {
+		t.Fatal("file not removed")
+	}
+	if err := w.Remove("p", "b"); err != nil { // already gone
+		t.Fatalf("second remove: %v", err)
+	}
+}
+
+func TestWrite_RefusesAPathThatLeavesTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	w := &Writer{Dir: dir}
+	for _, bad := range []struct{ project, name string }{
+		{"..", "x"}, {"p", ".."}, {"p", "../x"}, {"p/q", "x"}, {"p", "a/b"}, {"/etc", "x"}, {"p", ".hidden"}, {"", "x"}, {"p", ""}, {"p", `a\b`},
+	} {
+		if err := w.Write(File{Project: bad.project, Name: bad.name, Type: "user", Description: "d", Body: "b"}); err == nil {
+			t.Errorf("project %q name %q was accepted", bad.project, bad.name)
+		}
+		if err := w.Remove(bad.project, bad.name); err == nil {
+			t.Errorf("remove of project %q name %q was accepted", bad.project, bad.name)
+		}
+	}
+	if err := w.Write(File{Project: "p", Name: "x", Type: "secret", Description: "d", Body: "b"}); err == nil {
+		t.Error("an unknown type was accepted")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("a refused write left %d entries behind", len(entries))
+	}
+}
+
+func TestWrite_SecondWriteReplacesTheFile(t *testing.T) {
+	dir := t.TempDir()
+	w := &Writer{Dir: dir}
+	for _, body := range []string{"one", "two"} {
+		if err := w.Write(File{Project: "p", Name: "n", Type: "user", Description: "d", Body: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mem := filepath.Join(dir, "p", "memory")
+	if !strings.HasSuffix(read(t, filepath.Join(mem, "n.md")), "\ntwo\n") {
+		t.Fatal("not replaced")
+	}
+	if strings.Count(read(t, filepath.Join(mem, "MEMORY.md")), "(n.md)") != 1 {
+		t.Fatal("index line duplicated")
+	}
+	ents, _ := os.ReadDir(mem)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".xray-") {
+			t.Fatalf("temp file left: %s", e.Name())
+		}
+	}
+}
+
+func TestParse_RoundTripsWhatRenderWrites(t *testing.T) {
+	f := File{Project: "p", Name: "n", Type: "feedback", Description: `has "quotes" and a \ slash`, Body: "Body line.\n\n**Why:** x"}
+	got := Parse(Render(f), "fallback")
+	if got.Name != "n" || got.Type != "feedback" || got.Description != f.Description || got.Body != f.Body {
+		t.Fatalf("round trip: %+v", got)
+	}
+}
+
+func TestParse_ClaudeCodesOwnFilesAndPlainOnes(t *testing.T) {
+	cc := "---\nname: local-xray\ndescription: \"Local X-Ray upgraded\"\nmetadata:\n  node_type: memory\n  type: project\n  originSessionId: abc\n  modified: 2026-12-01T16:43:36.924Z\n---\n\n2026-12-01: body here.\n\n**Why:** because.\n"
+	got := Parse(cc, "x")
+	if got.Name != "local-xray" || got.Type != "project" || got.Description != "Local X-Ray upgraded" || !strings.HasPrefix(got.Body, "2026-12-01: body here.") {
+		t.Fatalf("cc file: %+v", got)
+	}
+	plain := Parse("# A heading\n\nJust prose.\n", "plain-note")
+	if plain.Name != "plain-note" || plain.Type != "reference" || plain.Description != "A heading" || !strings.Contains(plain.Body, "Just prose.") {
+		t.Fatalf("plain file: %+v", plain)
+	}
+	if h1, h2 := Hash("a"), Hash("a"); h1 != h2 || h1 == Hash("b") {
+		t.Fatal("hash")
+	}
+}

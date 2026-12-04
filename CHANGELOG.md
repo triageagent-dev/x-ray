@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-03
+
+### Added
+- **Multitenancy, notes in a store, and Claude Code memory as a map in `xray graph serve-snapshots` (ADR-069, ADR-070, ADR-071).** Opt-in: with no `-store-path` and no `-store` nothing changes.
+  - **Store.** `-store-path` keeps notes maps, tenants and agents in one SQLite file (folder `0700`, file `0600`), one row per note, loaded at start without embedding again; `-store-import` copies an existing notes file in once. `-store cells` keeps the same records as `MemoryCell` objects in Kubernetes, notes as `private` cells.
+  - **Tenants and agents.** `/mcp/t/<tenant>` serves a tenant, whose memory is the map `mem.<tenant>`, hidden from every other tenant. `/mcp/admin` creates tenants and agents while the server runs (`tenant_create`, `agent_create`, `agent_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete` and more). Only token hashes are stored; tokens expire (`-agent-token-ttl`, default 90d). A store with no working admin gets one at start, its token printed once.
+  - **Claude Code memory.** On a tenant path `remember` with a project and a name saves a memory and replaces it on a second save; a tenant's flush directory gets Claude Code's Markdown file and its `MEMORY.md` line, and is read back every `-memory-sync-interval`. A free note (`title`, `attrs`, `ttl`) works on the same path, so agents written for the plain endpoint run unchanged.
+  - **Local and cluster.** On loopback with no auth mode a client picks its tenant by path and needs no token. `-require-token` puts every route behind an agent token except `/healthz`; a browser signs in with a form at `/login` (the token in a POST body, a session id in the cookie). The UI and its live feed show each agent the shared maps and its own tenants' memory, and everything to an agent granted every tenant.
+  - **Maps in a cluster.** With `-store cells`, `mental_map` cells add maps inline (`data.graph`) or by a digest-pinned OCI reference (`data.graphRef`), pulled with the workload's Google identity or `-registry-pull-secret`.
+  - **Chart.** `extraVolumes`, `extraVolumeMounts` and `strategy`; `charts/xray/examples/values-snapshots-cells.yaml` runs the snapshot server in auth mode, internal only, with the embedder sidecar.
+
+### Changed
+- `-auth-token-file`: a browser signs in at `/login` instead of `/ui?token=`, and the cookie holds a session id, not the token.
+
+## [2.11.0] - 2026-12-02
+
 ### Added
 - **The maps loaded by `--mental-maps-dir` have a graph page at `/v1/maps/`.** The server gave them to voice and MCP only, and its graph page lived in `xray graph serve-snapshots`, so a map loaded this way could not be looked at. `/v1/maps/` serves the same page, with the map selector, and its `projects`, `graph`, `node`, `search`, `version` and `metrics` endpoints, for every map in the registry, including maps carried in `MemoryCell`s. It sits under `/v1/` behind the same sign-in as the rest of the API (an unsigned browser is sent to sign in, a script gets 401), follows a path in `--public-url`, and is read-only. The About link and the live `/ws` stream are left out. Without `--mental-maps-dir` nothing changes.
 

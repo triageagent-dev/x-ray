@@ -11,6 +11,7 @@ package hub
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -68,7 +69,7 @@ type ChangeEvent struct {
 // implementation's own package-level singleton.
 var (
 	mu      sync.RWMutex
-	clients = map[chan Frame]struct{}{}
+	clients = map[chan Frame]func(label string) bool{} // value: what the subscriber may see; nil sees all
 
 	hitMu     sync.RWMutex
 	hitCounts = map[string]*atomic.Int64{}
@@ -84,12 +85,60 @@ var (
 // just means one search's highlight animation is missed, not a correctness
 // problem, and a publisher (every search request) must never be made to wait
 // on a WebSocket write.
-func Subscribe() (<-chan Frame, func()) {
+func Subscribe() (<-chan Frame, func()) { return SubscribeVisible(nil) }
+
+// SubscribeVisible is Subscribe for a subscriber that may see only some maps:
+// a frame is cut to the nodes whose map label visible accepts, and dropped
+// when none is left. nil sees everything.
+func SubscribeVisible(visible func(label string) bool) (<-chan Frame, func()) {
 	ch := make(chan Frame, 8)
 	mu.Lock()
-	clients[ch] = struct{}{}
+	clients[ch] = visible
 	mu.Unlock()
 	return ch, func() { unsubscribe(ch) }
+}
+
+// LabelOf is the map label of a qualified name or path ("label//rest").
+func LabelOf(qn string) string {
+	if i := strings.Index(qn, "//"); i >= 0 {
+		return qn[:i]
+	}
+	return qn
+}
+
+// visibleCopy cuts an event to what visible accepts; ok is false when nothing
+// of a non-empty event is left.
+func visibleCopy(v any, visible func(string) bool) (any, bool) {
+	switch e := v.(type) {
+	case HitEvent:
+		var out HitEvent
+		out.Query = e.Query
+		for i, qn := range e.QNs {
+			if !visible(LabelOf(qn)) {
+				continue
+			}
+			out.QNs = append(out.QNs, qn)
+			if i < len(e.Kinds) {
+				out.Kinds = append(out.Kinds, e.Kinds[i])
+			}
+		}
+		if len(out.QNs) == 0 && len(e.QNs) > 0 {
+			return nil, false
+		}
+		return out, true
+	case ChangeEvent:
+		out := ChangeEvent{Op: e.Op}
+		for _, p := range e.Paths {
+			if visible(LabelOf(p)) {
+				out.Paths = append(out.Paths, p)
+			}
+		}
+		if len(out.Paths) == 0 && len(e.Paths) > 0 {
+			return nil, false
+		}
+		return out, true
+	}
+	return v, true
 }
 
 func unsubscribe(ch chan Frame) {
@@ -108,11 +157,45 @@ func ClientCount() int {
 	return len(clients)
 }
 
+// hidePrefix, when set, keeps every frame about a node whose qualified name
+// starts with it off the stream: the live feed has no identity, so a tenant's
+// memory must not appear on it (ADR-069).
+var hidePrefix atomic.Value // string
+
+// HideNodesWithPrefix keeps frames about nodes whose qualified name starts with
+// prefix from reaching any subscriber. An empty prefix turns the filter off.
+func HideNodesWithPrefix(prefix string) { hidePrefix.Store(prefix) }
+
+func hidden(qn string) bool {
+	p, _ := hidePrefix.Load().(string)
+	return p != "" && strings.HasPrefix(qn, p)
+}
+
 // PublishHit broadcasts a hit event to all connected subscribers and
 // increments each QN's hit counter. A cheap no-op when there are no
 // subscribers AND evt carries no QNs (the common case for HitCount-only
 // callers is still cheap: the map lookups below are O(len(QNs))).
 func PublishHit(evt HitEvent) {
+	if p, _ := hidePrefix.Load().(string); p != "" {
+		qns := make([]string, 0, len(evt.QNs))
+		var kinds []string
+		for i, qn := range evt.QNs {
+			if hidden(qn) {
+				continue
+			}
+			qns = append(qns, qn)
+			if i < len(evt.Kinds) {
+				kinds = append(kinds, evt.Kinds[i])
+			}
+		}
+		if len(qns) == 0 && len(evt.QNs) > 0 {
+			return
+		}
+		evt.QNs = qns
+		if len(evt.Kinds) > 0 {
+			evt.Kinds = kinds
+		}
+	}
 	if len(evt.QNs) > 0 {
 		hitMu.Lock()
 		for _, qn := range evt.QNs {
@@ -141,6 +224,18 @@ func HitCount(qn string) int64 {
 
 // PublishChange broadcasts a graph-update event to all connected subscribers.
 func PublishChange(evt ChangeEvent) {
+	if p, _ := hidePrefix.Load().(string); p != "" && len(evt.Paths) > 0 {
+		paths := make([]string, 0, len(evt.Paths))
+		for _, pa := range evt.Paths {
+			if !hidden(pa) {
+				paths = append(paths, pa)
+			}
+		}
+		if len(paths) == 0 {
+			return
+		}
+		evt.Paths = paths
+	}
 	broadcast(FrameChange, evt)
 }
 
@@ -163,9 +258,21 @@ func broadcast(kind FrameType, v any) {
 		return
 	}
 	f := Frame{Type: kind, Data: b}
-	for ch := range clients {
+	for ch, visible := range clients {
+		out := f
+		if visible != nil {
+			cut, ok := visibleCopy(v, visible)
+			if !ok {
+				continue
+			}
+			cb, err := json.Marshal(cut)
+			if err != nil {
+				continue
+			}
+			out = Frame{Type: kind, Data: cb}
+		}
 		select {
-		case ch <- f:
+		case ch <- out:
 		default:
 		}
 	}
@@ -177,7 +284,7 @@ func broadcast(kind FrameType, v any) {
 // package-level singleton.
 func ResetForTest() {
 	mu.Lock()
-	clients = map[chan Frame]struct{}{}
+	clients = map[chan Frame]func(label string) bool{}
 	mu.Unlock()
 	hitMu.Lock()
 	hitCounts = map[string]*atomic.Int64{}

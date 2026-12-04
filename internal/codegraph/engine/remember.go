@@ -71,6 +71,11 @@ func noteResult(n Note, at, expires time.Time) (rel string, res parser.Result, n
 		name += "-" + s
 	}
 	rel = "memory/" + name + ".md"
+	if n.Key != "" {
+		// A named note: the same key is the same file, so a later write replaces it.
+		rel = "memory/" + n.Key + ".md"
+		name = n.Key[strings.LastIndex(n.Key, "/")+1:]
+	}
 	attrs := make(map[string]string, len(n.Attrs)+2)
 	for k, v := range n.Attrs {
 		attrs[k] = v
@@ -91,9 +96,12 @@ func noteResult(n Note, at, expires time.Time) (rel string, res parser.Result, n
 		Name:     name,
 		FilePath: rel,
 		Language: "memory",
-		Content:  n.Text,
-		Body:     n.Text,
-		Attrs:    attrs,
+		// Content is what is embedded and previewed. An embedder reads a fixed window
+		// (nomic: 512 tokens) and refuses a longer input, so a long memory is
+		// embedded by its opening; Body keeps all of it for get_graph_node.
+		Content: embedText(n.Text),
+		Body:    n.Text,
+		Attrs:   attrs,
 	}}}
 	return rel, res, name
 }
@@ -203,7 +211,7 @@ func (r *Registry) SetSnapshotDir(dir string) {
 // crash in between would lose every note since; a memory map is small, so the
 // write costs milliseconds.
 func (r *Registry) Remember(ctx context.Context, label string, n Note) (Remembered, error) {
-	if !r.writable {
+	if !r.writable && !r.HasNotesStore() {
 		return Remembered{}, fmt.Errorf("snapshot dir is read-only (served from an immutable OCI image); run with -writable on a writable dir to remember notes")
 	}
 	label = strings.TrimSpace(label)
@@ -223,6 +231,15 @@ func (r *Registry) Remember(ctx context.Context, label string, n Note) (Remember
 		e = created
 	} else if _, err := r.load(ctx, e); err != nil { // ensure resident before writing
 		return Remembered{}, err
+	}
+	e.mu.RLock()
+	stored := e.storeBacked
+	e.mu.RUnlock()
+	if !r.writable && !stored {
+		// A notes store makes the registry willing to remember, but only into maps the
+		// store holds: a map that lives in a read-only file would keep the note in
+		// memory and lose it at the next restart.
+		return Remembered{}, fmt.Errorf("map %q is in a read-only snapshot dir, not in the notes store; remember it into a map the store holds", label)
 	}
 	e.mu.Lock()
 	ixr := e.ixr
@@ -275,7 +292,7 @@ func (r *Registry) Remember(ctx context.Context, label string, n Note) (Remember
 // code or catalog node through it, and a qn from another map is refused by
 // name rather than silently not found.
 func (r *Registry) Forget(ctx context.Context, label, qn string) (Forgotten, error) {
-	if !r.writable {
+	if !r.writable && !r.HasNotesStore() {
 		return Forgotten{}, fmt.Errorf("snapshot dir is read-only (served from an immutable OCI image); run with -writable on a writable dir to forget notes")
 	}
 	label = strings.TrimSpace(label)
@@ -402,7 +419,7 @@ func expiredRels(g *graph.Graph, now time.Time) []string {
 // returns must wait, or RemoveAll deletes the file under os.Create and fails
 // with the directory not empty.
 func (r *Registry) StartMemorySweeper(ctx context.Context, every time.Duration) (wait func()) {
-	if every <= 0 || !r.writable {
+	if every <= 0 || (!r.writable && !r.HasNotesStore()) {
 		return func() {}
 	}
 	done := make(chan struct{})
@@ -470,8 +487,9 @@ func foreignKinds(g *graph.Graph) string {
 func (r *Registry) createMemoryMap(ctx context.Context, label string) (*projectEntry, error) {
 	r.mu.RLock()
 	dir := r.snapshotDir
+	hasStore := r.notesStore != nil
 	r.mu.RUnlock()
-	if dir == "" {
+	if dir == "" && !hasStore {
 		return nil, fmt.Errorf("no map named %q and no snapshot dir to create it in; registered maps: %s", label, strings.Join(r.Labels(), ", "))
 	}
 
@@ -495,17 +513,71 @@ func (r *Registry) createMemoryMap(ctx context.Context, label string) (*projectE
 	e := &projectEntry{
 		label:         label,
 		repoPath:      "memory://" + label,
-		snapshotPath:  filepath.Join(dir, label+".graph.gob.gz"),
+		snapshotPath:  snapshotPathFor(dir, label),
 		summary:       summary,
 		summarySource: "explicit",
 		summaryVec:    summaryVec,
 		ixr:           ixr,
 		loaded:        true,
 		notesOnly:     true, // created for notes; empty until the first lands
+		storeBacked:   r.notesStore != nil,
 		lastAccess:    time.Now(),
 	}
 	r.entries[label] = e
 	r.stats.recordLoad()
 	r.logger.Info().Str("map", label).Str("path", e.snapshotPath).Msg("created memory map")
 	return e, nil
+}
+
+// snapshotPathFor is where a runtime-created map would be written; empty when
+// there is no directory (the map then lives in the notes store).
+func snapshotPathFor(dir, label string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, label+".graph.gob.gz")
+}
+
+// ForgetKey removes the note Remember stored under key (a Note.Key). It finds
+// the node by its file and then takes the same path as Forget, so every
+// refusal there holds here too.
+func (r *Registry) ForgetKey(ctx context.Context, label, key string) (Forgotten, error) {
+	label = strings.TrimSpace(label)
+	key = strings.TrimSpace(key)
+	if label == "" || key == "" {
+		return Forgotten{}, fmt.Errorf("map label and key are required")
+	}
+	e := r.entry(label)
+	if e == nil {
+		return Forgotten{}, fmt.Errorf("no map named %q", label)
+	}
+	res, err := r.load(ctx, e)
+	if err != nil {
+		return Forgotten{}, err
+	}
+	rel := "memory/" + key + ".md"
+	for _, n := range res.Graph.Nodes() {
+		if n.Kind == memoryKind && n.FilePath == rel {
+			return r.Forget(ctx, label, repoRelPath(e.label, rel+"::"+n.Name))
+		}
+	}
+	return Forgotten{}, fmt.Errorf("no memory %q in map %q", key, e.label)
+}
+
+// memoryEmbedChars bounds the text of a note that is embedded: about 400 tokens
+// of ordinary prose or code, inside a 512-token window.
+const memoryEmbedChars = 1200
+
+// embedText is s cut to memoryEmbedChars, at a rune and (when there is one
+// nearby) a word boundary.
+func embedText(s string) string {
+	r := []rune(s)
+	if len(r) <= memoryEmbedChars {
+		return s
+	}
+	cut := string(r[:memoryEmbedChars])
+	if i := strings.LastIndexAny(cut, " \n\t"); i > memoryEmbedChars*3/4 {
+		cut = cut[:i]
+	}
+	return cut
 }

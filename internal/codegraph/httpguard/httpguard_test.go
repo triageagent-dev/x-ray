@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // token is a fixed test value, long enough for MinTokenLen and low-entropy on purpose
@@ -109,7 +110,7 @@ func TestToken(t *testing.T) {
 		{"prefix of the token", map[string]string{"Authorization": "Bearer " + token[:10]}, http.StatusUnauthorized},
 		{"bearer", map[string]string{"Authorization": "Bearer " + token}, http.StatusOK},
 		{"bearer, any case", map[string]string{"Authorization": "bearer " + token}, http.StatusOK},
-		{"cookie", map[string]string{"Cookie": CookieName + "=" + token}, http.StatusOK},
+		{"the token as a cookie", map[string]string{"Cookie": SessionCookie + "=" + token}, http.StatusUnauthorized},
 	}
 	for _, c := range cases {
 		rec := serve(cfg, http.MethodPost, "/mcp", c.hdr)
@@ -120,27 +121,90 @@ func TestToken(t *testing.T) {
 			t.Errorf("%s: 401 without a Bearer challenge", c.name)
 		}
 	}
-	// A token in the query authenticates nothing but the /ui exchange.
-	if rec := serve(cfg, http.MethodGet, "/graph?token="+token, nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("query token on /graph: got %d, want 401", rec.Code)
+	// A token in a URL authenticates nothing, anywhere, and sets no cookie.
+	for _, p := range []string{"/graph?token=" + token, "/ui?token=" + token} {
+		if rec := serve(cfg, http.MethodGet, p, nil); rec.Code != http.StatusUnauthorized || len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("query token on %s: got %d with cookies %v", p, rec.Code, rec.Result().Cookies())
+		}
 	}
 }
 
-func TestUITokenExchange(t *testing.T) {
-	cfg := Config{Addr: ":8085", Token: token}
-	rec := serve(cfg, http.MethodGet, "/ui?project=alpha&token="+token, nil)
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("got %d, want 303", rec.Code)
+func TestBrowserLogin(t *testing.T) {
+	h := Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }),
+		Config{Addr: ":8085", Token: token})
+	do := func(method, target, body string, hdr map[string]string, c *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		if c != nil {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
 	}
-	if loc := rec.Header().Get("Location"); loc != "/ui?project=alpha" {
-		t.Fatalf("redirect %q still carries the token or lost the project", loc)
+	html := map[string]string{"Accept": "text/html"}
+	if rec := do("GET", "/ui", "", html, nil); rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("a browser opening /ui signed out: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	c := rec.Result().Cookies()
-	if len(c) != 1 || c[0].Name != CookieName || c[0].Value != token || !c[0].HttpOnly || c[0].SameSite != http.SameSiteLaxMode {
-		t.Fatalf("cookie = %+v", c)
+	if rec := do("GET", "/login", "", html, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), `type="password"`) ||
+		rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("login page: %d %q", rec.Code, rec.Header().Get("Cache-Control"))
 	}
-	if rec := serve(cfg, http.MethodGet, "/ui?token=wrong-wrong-wrong-wrong", nil); rec.Code != http.StatusUnauthorized || len(rec.Result().Cookies()) != 0 {
-		t.Fatalf("wrong token: got %d with cookies %v", rec.Code, rec.Result().Cookies())
+	if rec := do("POST", "/login", "token=wrong-wrong-wrong-wrong", nil, nil); rec.Code != http.StatusUnauthorized || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("wrong token: %d %v", rec.Code, rec.Result().Cookies())
+	}
+	if rec := do("GET", "/login", "", html, nil); rec.Header().Get("Referrer-Policy") == "no-referrer" {
+		t.Fatal("no-referrer makes the browser post the form with Origin: null, which is refused")
+	}
+	// A browser posts the form with its own origin; that must pass the origin check.
+	rec := do("POST", "/login", "token="+token, map[string]string{"Origin": "http://example.com"}, nil)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/ui" {
+		t.Fatalf("sign in: %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	cs := rec.Result().Cookies()
+	if len(cs) != 1 || cs[0].Name != SessionCookie || cs[0].Value == token || strings.Contains(cs[0].Value, token) ||
+		!cs[0].HttpOnly || cs[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie must hold a session id, not the token: %+v", cs)
+	}
+	ses := cs[0]
+	if rec := do("GET", "/graph", "", nil, ses); rec.Code != 200 {
+		t.Fatalf("the session must open the JSON the UI reads: %d", rec.Code)
+	}
+	if rec := do("GET", "/graph", "", nil, &http.Cookie{Name: SessionCookie, Value: "forged"}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged session: %d", rec.Code)
+	}
+	if rec := do("GET", "/logout", "", nil, ses); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("logout must be a POST: %d", rec.Code)
+	}
+	if rec := do("POST", "/logout", "", nil, ses); rec.Code != http.StatusSeeOther {
+		t.Fatalf("logout: %d", rec.Code)
+	}
+	if rec := do("GET", "/graph", "", nil, ses); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a session after logout: %d", rec.Code)
+	}
+}
+
+func TestSessionsExpire(t *testing.T) {
+	s := NewSessions(time.Hour)
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	id, ses, err := s.New("x", now.Add(10*time.Minute))
+	if err != nil || !ses.Expires.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("a token expiring sooner must cap the session: %v %v", ses.Expires, err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: id})
+	if _, ok := s.Get(r); !ok {
+		t.Fatal("live session not found")
+	}
+	now = now.Add(11 * time.Minute)
+	if _, ok := s.Get(r); ok {
+		t.Fatal("expired session still served")
 	}
 }
 
