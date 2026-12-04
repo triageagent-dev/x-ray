@@ -518,7 +518,7 @@ Flags set the baseline. The configuration cell and the chart's `values.yaml` ove
 
 | Value | Effect |
 |---|---|
-| replicaCount | 1. Above 1 the chart adds `--leader-elect` and the mesh (a generated certificate Secret, a headless Service, the `leases` permission) |
+| replicaCount | 1. Above 1 the chart adds `--leader-elect` and the mesh (a generated certificate Secret, a headless Service, the `leases` permission); not when `args` run `serve-snapshots`, which has neither |
 | leaderElect, mesh.enabled, mesh.port | Turn the leader election or the mesh on with one replica; the mesh port (8085) |
 | namespace | A namespace dedicated to X-Ray: the server may list and watch every Secret in it |
 | publicURL | Passed as `--public-url` |

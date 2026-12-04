@@ -8,6 +8,9 @@
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
 
+### Fixed
+- The chart with `replicaCount` above 1 no longer adds `--leader-elect`, the `--mesh-*` flags, the mesh Secret, the headless Service and the `leases` permission when it runs `xray graph serve-snapshots`, which defines none of those flags and crash-looped on `flag provided but not defined: -leader-elect`. The memory server is unchanged.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added

@@ -166,3 +166,19 @@ jobs:
         fi
         helm template xray charts/xray -n xray --set dev=true | grep -q -- '- --dev'
         helm template xray charts/xray -n xray --set github.secretName=github-oauth | grep -q GITHUB_CLIENT_ID
+
+    # Replicas of the memory server get the leader election and the mesh; the
+    # snapshot server defines neither flag, so its replicas must not.
+    - name: Render the replicated charts
+      run: |
+        set -euo pipefail
+        helm template xray charts/xray -n xray --set replicaCount=2 > /tmp/memory-ha.yaml
+        grep -q -- '- --leader-elect' /tmp/memory-ha.yaml
+        grep -q -- '- --mesh-tls-dir=' /tmp/memory-ha.yaml
+        grep -q 'name: xray-mesh-tls' /tmp/memory-ha.yaml
+        helm template xray charts/xray -n xray --set replicaCount=2 \
+          -f charts/xray/examples/values-snapshots-cells.yaml > /tmp/snapshots-ha.yaml
+        if grep -q -e '- --leader-elect' -e '- --mesh-' -e 'xray-mesh' -e 'coordination.k8s.io' /tmp/snapshots-ha.yaml; then
+          echo 'the snapshot server render carries a flag or object only the memory server has' >&2
+          exit 1
+        fi
