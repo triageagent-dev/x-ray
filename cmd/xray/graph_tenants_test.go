@@ -329,3 +329,40 @@ func TestTenantRouter_OpenServesByPathWithNoToken(t *testing.T) {
 		t.Fatalf("open: an unknown tenant, got %d", c)
 	}
 }
+
+// A tenant's view names only its own memory map: the tool descriptions, the
+// metrics, an error and the default map of /graph never name another tenant's.
+func TestScopedResolver_NamesOnlyVisibleMaps(t *testing.T) {
+	ctx := context.Background()
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	notes, err := engine.OpenSQLiteNotes(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notes.Close()
+	reg.SetNotesStore(notes)
+	for _, l := range []string{"mem.aa", "mem.bb"} {
+		if _, err := reg.Remember(ctx, l, mcpserver.Note{Text: "note in " + l}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := scopedResolver{Registry: reg, visible: engine.TenantVisibility("aa")}
+	for _, l := range a.Labels() {
+		if l == "mem.bb" {
+			t.Fatal("Labels names another tenant's memory map")
+		}
+	}
+	if b, _ := json.Marshal(a.Metrics()); strings.Contains(string(b), "mem.bb") {
+		t.Fatalf("Metrics names another tenant's memory map: %s", b)
+	}
+	if _, err := reg.Forget(engine.WithLabelFilter(ctx, a.visible), "mem.zz", "mem.zz//x"); err == nil || strings.Contains(err.Error(), "mem.bb") {
+		t.Fatalf("forget error names another tenant's map: %v", err)
+	}
+	res, err := reg.ResolveMap(engine.WithLabelFilter(ctx, engine.TenantVisibility("zz")), "")
+	if err == nil && strings.HasPrefix(res.Label, "mem.") {
+		t.Fatalf("/graph default map is a tenant's memory: %s", res.Label)
+	}
+	if err != nil && strings.Contains(err.Error(), "mem.") {
+		t.Fatalf("/graph default map error names a tenant's memory: %v", err)
+	}
+}

@@ -111,8 +111,9 @@ func LabelOf(qn string) string {
 func visibleCopy(v any, visible func(string) bool) (any, bool) {
 	switch e := v.(type) {
 	case HitEvent:
+		// The query text stays off a filtered subscriber's feed: the search may
+		// have come from another tenant, even when it hit a shared map.
 		var out HitEvent
-		out.Query = e.Query
 		for i, qn := range e.QNs {
 			if !visible(LabelOf(qn)) {
 				continue

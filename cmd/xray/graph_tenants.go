@@ -41,6 +41,17 @@ func (s scopedResolver) ResolveByQN(ctx context.Context, qn string) (mcpserver.R
 	return s.Registry.ResolveByQN(engine.WithLabelFilter(ctx, s.visible), qn)
 }
 
+// Labels names only the maps this caller may see: the tool descriptions list
+// them, so another tenant's memory map must not appear there.
+func (s scopedResolver) Labels() []string {
+	return s.Registry.LabelsVisible(engine.WithLabelFilter(context.Background(), s.visible))
+}
+
+// Metrics drops the per-map counters of maps this caller may not see.
+func (s scopedResolver) Metrics() map[string]any {
+	return scrubMetrics(s.Registry.Metrics(), s.visible)
+}
+
 // parseTenants reads -tenants: a comma list of tenant keys.
 func parseTenants(s string) ([]string, error) {
 	seen := map[string]bool{}

@@ -654,7 +654,7 @@ func hasEntry(es []routedEntry, e *projectEntry) bool {
 // sorted order — so /ui has something to show without an explicit selector.
 func (r *Registry) ResolveMap(ctx context.Context, label string) (mcpserver.Resolved, error) {
 	if label == "" {
-		if labels := r.Labels(); len(labels) > 0 {
+		if labels := r.LabelsVisible(ctx); len(labels) > 0 {
 			label = labels[0]
 		}
 	}

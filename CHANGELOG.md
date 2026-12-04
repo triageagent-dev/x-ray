@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [2.12.1] - 2026-12-04
+
+### Changed
+- On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
+- The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
