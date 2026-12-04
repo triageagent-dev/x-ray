@@ -506,7 +506,7 @@ func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, e
 		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
 	}
 	if !a.Admin {
-		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -admin`", FirstAdminName)
+		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -store-path <file> -name <other-name> -tenants '*' -admin` (SQLite store only)", FirstAdminName)
 	}
 	return s.RotateAgent(ctx, FirstAdminName, ttl)
 }

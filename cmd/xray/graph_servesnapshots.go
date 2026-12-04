@@ -351,7 +351,7 @@ func runServeSnapshots(argv []string) error {
 		as, _ := accessSvc.Agents(ctx)
 		logger.Info().Int("tenants", len(ts)).Int("agents", len(as)).Msg("tenancy: tenant endpoints at /mcp/t/<tenant>, admin tools at /mcp/admin")
 		if len(as) == 0 {
-			logger.Warn().Msg("tenancy: no agents yet, so no token opens a tenant or the admin endpoint; create the first admin with `xray graph agent-token -admin`")
+			logger.Warn().Msg("tenancy: no agents yet, so no token opens a tenant or the admin endpoint; create the first admin with `xray graph agent-token -store-path <file> -name <name> -tenants '*' -admin` (SQLite store only)")
 		}
 	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {

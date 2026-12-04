@@ -130,6 +130,8 @@ must see exactly what the rule allows. A surface added later joins the table or 
 
 ## Built so far (2026-12-03, `xray graph serve-snapshots`)
 
+> The decisions above were written before the build and name `--tenant-grants-file`, the `tenantGrants` entry, `--mcp-agent-tokens-secret` and the notes map `notes.<key>`; none exists. As built, tenants, agents and their grants are records in the store (below), seeded by `-tenants` and `-agent-grants-file`, agent tokens are created by the admin tools, and a tenant's notes are in `mem.<tenant>`. Grants by principal, role and sign-in (decision 4) are not built.
+
 - **Checks run from memory.** The records are loaded once and kept in process; an admin change updates memory
   and is then written through to the store. A request never reads the store. A change another process makes to
   the file (the admin command) is picked up by a poll every 3 seconds, the only path with a delay.
@@ -148,7 +150,7 @@ must see exactly what the rule allows. A surface added later joins the table or 
   take a `ttl` (`30d`, `24h`, `90m` or `never`); with none the server's `-agent-token-ttl` (default `90d`)
   applies. `agent_set_ttl` moves the expiry of the current token without changing the token. A token past its
   expiry is refused like an unknown one, and `agent_list` shows `expires_at` and `expired`. The check is a
-  timestamp compared in memory. Tokens that existed before keep no expiry until it is set. `xray graph agent-token -store-path ... -admin` makes the first admin.
+  timestamp compared in memory. Tokens that existed before keep no expiry until it is set. `xray graph agent-token -store-path ... -admin` makes the first admin (SQLite only; with `-store cells` the server creates one at start).
 - **Tenant endpoints.** `/mcp/t/<tenant>` is one route for every tenant. An unknown tenant is 404 whatever the
   caller sent. On a loopback server with no auth mode a client picks its tenant by the path and sends no token,
   as the local column above says; anywhere else a missing, wrong or ungranted token is 401. The memory of tenant `T` is the map `mem.T`

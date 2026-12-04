@@ -8,6 +8,9 @@
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
 
+### Fixed
+- **ADR-069 and ADR-071 name what was built.** ADR-069 says that `--tenant-grants-file`, `tenantGrants`, `--mcp-agent-tokens-secret` and `notes.<key>` do not exist, and ADR-071 no longer says the `sqlite` backend refuses `--leader-elect` (that flag and the replica mesh exist only in `xray serve`). The first-admin messages say `xray graph agent-token` needs `-store-path`, `-name` and `-tenants`, and works on a SQLite store only.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
