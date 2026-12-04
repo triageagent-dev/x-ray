@@ -8,6 +8,9 @@
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
 
+### Fixed
+- `tenant_delete` removes the tenant's stored notes even when the serving pod never loaded its map. Before, notes written through another replica stayed in the store and came back to a tenant created again under the same key after a restart.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
