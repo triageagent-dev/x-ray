@@ -435,6 +435,37 @@ func (a *Access) PutAgent(ctx context.Context, g access.Agent) error {
 	return a.put(ctx, agentCell(g.Name), "agent", g.Name, agentJSON{Name: g.Name, Hash: g.Hash, Tenants: g.Tenants, Admin: g.Admin, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt})
 }
 
+// UpdateAgent reads the agent's cell and writes it back with the resource
+// version it read, so a write that raced it makes the update conflict; it then
+// reads again and applies f to the newer record.
+func (a *Access) UpdateAgent(ctx context.Context, name string, f func(*access.Agent)) error {
+	for range 5 {
+		var cell mcell.MemoryCell
+		if err := a.c.Get(ctx, client.ObjectKey{Namespace: a.ns, Name: agentCell(name)}, &cell); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("no agent %q", name)
+			}
+			return err
+		}
+		var j agentJSON
+		if err := decode(cell, &j); err != nil {
+			return err
+		}
+		g := access.Agent{Name: j.Name, Hash: j.Hash, Tenants: j.Tenants, Admin: j.Admin, CreatedAt: j.CreatedAt, ExpiresAt: j.ExpiresAt}
+		f(&g)
+		b, err := json.Marshal(agentJSON{Name: g.Name, Hash: g.Hash, Tenants: g.Tenants, Admin: g.Admin, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt})
+		if err != nil {
+			return err
+		}
+		cell.Spec.Data = map[string]mcell.DataEntry{"record": {Bytes: b64(b), Mime: "application/json"}}
+		cell.Spec.UpdatedAt = now()
+		if err := a.c.Update(ctx, &cell); !apierrors.IsConflict(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("agent %q changed too often to update it; try again", name)
+}
+
 func (a *Access) del(ctx context.Context, name string) error {
 	err := a.c.Delete(ctx, &mcell.MemoryCell{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: a.ns}})
 	if err != nil && !apierrors.IsNotFound(err) {

@@ -8,6 +8,9 @@
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
 
+### Fixed
+- With more than one replica, `agent_rotate`, `agent_set_ttl` and `agent_grant` no longer write back a replica's stale copy of the agent record. A grant or an expiry change on one replica within the poll interval of a rotation on another used to restore the old token hash: the rotated-away token worked again and the new one stopped. The store now reads the record and writes it back in one step (a transaction in SQLite, the resource version in cells) and a change to an agent that no longer exists fails instead of creating it.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
