@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **The search docs and comments match the code.** The spec and the Graphiti plan no longer describe the removed cross-encoder reranker, and the search comments no longer say lexical-first (the default fuses both channels).
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
