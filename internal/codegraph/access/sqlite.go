@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS access_agents (
 	hash       TEXT NOT NULL UNIQUE,
 	admin      INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
-	expires_at INTEGER NOT NULL DEFAULT 0
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	retired    TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS access_grants (
 	agent  TEXT NOT NULL,
@@ -59,18 +61,23 @@ func OpenSQLite(path string) (*SQLite, error) {
 		db.Close()
 		return nil, err
 	}
-	has := false
+	have := map[string]bool{}
 	for rows.Next() {
 		var n string
-		if rows.Scan(&n) == nil && n == "expires_at" {
-			has = true
+		if rows.Scan(&n) == nil {
+			have[n] = true
 		}
 	}
 	rows.Close()
-	if !has {
-		if _, err := db.Exec(`ALTER TABLE access_agents ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("access schema: %w", err)
+	for col, ddl := range map[string]string{
+		"expires_at": "INTEGER NOT NULL DEFAULT 0",
+		"retired":    "TEXT NOT NULL DEFAULT ''", // hashes of tokens rotated away, comma-joined
+	} {
+		if !have[col] {
+			if _, err := db.Exec(`ALTER TABLE access_agents ADD COLUMN ` + col + ` ` + ddl); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("access schema: %w", err)
+			}
 		}
 	}
 	return &SQLite{db: db}, nil
@@ -124,7 +131,7 @@ func (s *SQLite) DeleteTenant(ctx context.Context, key string) error {
 }
 
 func (s *SQLite) Agents(ctx context.Context) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, hash, admin, created_at, expires_at FROM access_agents ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, hash, admin, created_at, expires_at, retired FROM access_agents ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -132,11 +139,15 @@ func (s *SQLite) Agents(ctx context.Context) ([]Agent, error) {
 	for rows.Next() {
 		var a Agent
 		var admin, at, exp int64
-		if err := rows.Scan(&a.Name, &a.Hash, &admin, &at, &exp); err != nil {
+		var retired string
+		if err := rows.Scan(&a.Name, &a.Hash, &admin, &at, &exp, &retired); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		a.Admin, a.CreatedAt = admin != 0, time.Unix(at, 0).UTC()
+		if retired != "" {
+			a.Retired = strings.Split(retired, ",")
+		}
 		if exp != 0 {
 			a.ExpiresAt = time.Unix(exp, 0).UTC()
 		}
@@ -173,9 +184,9 @@ func (s *SQLite) PutAgent(ctx context.Context, a Agent) error {
 			admin = 1
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO access_agents (name, hash, admin, created_at, expires_at) VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(name) DO UPDATE SET hash = excluded.hash, admin = excluded.admin, expires_at = excluded.expires_at`,
-			a.Name, a.Hash, admin, createdUnix(a.CreatedAt), expiresUnix(a.ExpiresAt)); err != nil {
+			`INSERT INTO access_agents (name, hash, admin, created_at, expires_at, retired) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(name) DO UPDATE SET hash = excluded.hash, admin = excluded.admin, expires_at = excluded.expires_at, retired = excluded.retired`,
+			a.Name, a.Hash, admin, createdUnix(a.CreatedAt), expiresUnix(a.ExpiresAt), strings.Join(a.Retired, ",")); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM access_grants WHERE agent = ?`, a.Name); err != nil {

@@ -180,6 +180,15 @@ must see exactly what the rule allows. A surface added later joins the table or 
   one at start: the agent `admin`, granted every tenant, with the default token lifetime. Its token is printed
   once to stderr (the pod's log in a cluster) and only its hash is stored. Every later start changes nothing
   while an admin works, so a token rotated or expired through the tools stays that way.
+  With `-first-admin-token-file` (the chart's generated Secret `<release>-first-admin`, kept across upgrades
+  with `lookup`) the admin takes that token instead and nothing is printed; the file is used only in the same
+  condition, so it never undoes a rotation. Each agent keeps the hashes of the tokens rotated away (the last
+  32). After every admin has expired and the pod restarts, a file token the admin never left is renewed; one
+  that was rotated away is refused and the server does not start (it never falls back to a printed token):
+  delete the Secret so the chart generates a new token, or extend or rotate the admin through the tools.
+  The chart's Secret carries `helm.sh/resource-policy: keep`, so a reinstall fails on the leftover Secret until
+  it is deleted or adopted. The token is also in the Helm release record (`helm get manifest`), readable by
+  whoever can read Secrets in the namespace.
 - **Notes in a cluster are private cells.** Each note of `mem.<tenant>` is a `MemoryCell` with `scope:
   private`. Whoever can read MemoryCells in the namespace can still read them; that is the cluster's RBAC.
 - **Not built:** the main memory server (it does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant

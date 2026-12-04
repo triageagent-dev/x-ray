@@ -4,12 +4,13 @@
 #
 #   kubectl create namespace xray
 #   helm install xray ./charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml
-#   kubectl -n xray logs deploy/xray -c xray | grep -A4 'X-Ray: no working admin'
+#   kubectl -n xray get secret xray-first-admin -o jsonpath='{.data.token}' | base64 -d
 #
-# On its first start (an empty store) the server creates the agent "admin" and
-# prints its token once to its log; only the token's hash is stored. Later
-# starts change nothing while an admin works. Sign in at /login with it, or use
-# it on /mcp/admin to create the agents you need.
+# The chart generates a random token in the Secret xray-first-admin (kept across
+# upgrades). On the first start (an empty store) the agent "admin" takes it; only
+# its hash is stored and nothing is logged. Later starts change nothing while an
+# admin works, so a token rotated with agent_rotate stays. Sign in at /login with
+# it, or use it on /mcp/admin to create the agents you need.
 #
 # Maps arrive as mental_map cells in the same namespace: an inline graph
 # (data.graph) or a digest-pinned OCI reference (data.graphRef), read every
@@ -27,6 +28,9 @@ metrics:
   enabled: false
 workloadIdentity:
   gcpServiceAccount: ""
+
+firstAdmin:
+  enabled: true
 
 args:
   - graph

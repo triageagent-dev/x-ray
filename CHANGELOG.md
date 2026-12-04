@@ -4,6 +4,9 @@
 
 ## [2.12.1] - 2026-12-04
 
+### Added
+- **The first admin's token no longer goes to the log.** `xray graph serve-snapshots -first-admin-token-file` (or `$XRAY_FIRST_ADMIN_TOKEN_FILE`) names a file whose token the agent `admin` takes when the store has no working admin, and nothing is printed; while an admin works the file is ignored, so `agent_rotate` holds. The chart generates that token once as the Secret `<release>-first-admin` (`firstAdmin.enabled`, kept across upgrades; `firstAdmin.existingSecret` to bring your own). A token that was rotated away is never taken back: the server refuses to start instead. Without the flag the token is still printed once, as before.
+
 ### Changed
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.

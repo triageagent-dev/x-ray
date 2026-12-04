@@ -166,3 +166,28 @@ jobs:
         fi
         helm template xray charts/xray -n xray --set dev=true | grep -q -- '- --dev'
         helm template xray charts/xray -n xray --set github.secretName=github-oauth | grep -q GITHUB_CLIENT_ID
+        # The first admin's token: a 48-character Secret, mounted and passed to the server when
+        # firstAdmin.enabled; none by default; with your own Secret the chart renders none of its own.
+        # Captured to files first (no pipe into grep -q under pipefail); the token is never printed.
+        helm template xray charts/xray -n xray --set firstAdmin.enabled=true > /tmp/fa-on.yaml
+        helm template xray charts/xray -n xray --set firstAdmin.existingSecret=mine > /tmp/fa-own.yaml
+        if ! grep -qE '^  token: [A-Za-z0-9+/=]{64}$' /tmp/fa-on.yaml; then
+          echo 'firstAdmin.enabled did not render a 48-character token' >&2
+          exit 1
+        fi
+        if ! grep -q 'first-admin-token-file=' /tmp/fa-on.yaml || ! grep -q 'secretName: xray-first-admin' /tmp/fa-on.yaml; then
+          echo 'firstAdmin.enabled did not mount the Secret and pass the flag' >&2
+          exit 1
+        fi
+        if grep -q first-admin /tmp/default.yaml; then
+          echo 'the default render mentions the first admin' >&2
+          exit 1
+        fi
+        if grep -q 'kind: Secret' /tmp/fa-own.yaml && grep -q 'component: first-admin' /tmp/fa-own.yaml; then
+          echo 'firstAdmin.existingSecret still rendered a Secret' >&2
+          exit 1
+        fi
+        if ! grep -q 'secretName: mine' /tmp/fa-own.yaml; then
+          echo 'firstAdmin.existingSecret was not mounted' >&2
+          exit 1
+        fi

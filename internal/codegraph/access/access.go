@@ -11,9 +11,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +40,9 @@ type Agent struct {
 	CreatedAt time.Time `json:"created_at"`
 	// ExpiresAt is when the token stops working; the zero time means it does not expire.
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Retired holds the hashes of tokens rotated away, newest last, so an operator-
+	// supplied token that was retired cannot become the admin's again.
+	Retired []string `json:"-"`
 }
 
 // Expired reports whether the token is past its expiry at now.
@@ -258,6 +263,14 @@ func newToken() (token, hash string, err error) {
 	return token, hex.EncodeToString(sum[:]), nil
 }
 
+// tokenFor is the given token with its hash, or a new random one when none is given.
+func tokenFor(given string) (token, hash string, err error) {
+	if given == "" {
+		return newToken()
+	}
+	return given, HashToken(given), nil
+}
+
 // HashToken is the stored form of a token.
 func HashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
@@ -364,6 +377,12 @@ func (s *Service) checkTenants(tenants []string) error {
 // tenants must exist ("*" is all of them). A ttl above zero makes the token
 // expire that long from now; zero means it does not expire.
 func (s *Service) CreateAgent(ctx context.Context, name string, tenants []string, admin bool, ttl time.Duration) (string, error) {
+	return s.createAgent(ctx, name, tenants, admin, ttl, "")
+}
+
+// createAgent is CreateAgent with an optional token the caller already holds;
+// empty means a random one.
+func (s *Service) createAgent(ctx context.Context, name string, tenants []string, admin bool, ttl time.Duration, given string) (string, error) {
 	if !agentRE.MatchString(name) {
 		return "", fmt.Errorf("agent %q is not a name: letters, digits, '.', '_' and '-'", name)
 	}
@@ -376,7 +395,7 @@ func (s *Service) CreateAgent(ctx context.Context, name string, tenants []string
 	if err := s.checkTenants(tenants); err != nil {
 		return "", err
 	}
-	tok, h, err := newToken()
+	tok, h, err := tokenFor(given)
 	if err != nil {
 		return "", err
 	}
@@ -390,6 +409,11 @@ func (s *Service) CreateAgent(ctx context.Context, name string, tenants []string
 // RotateAgent gives the agent a new token and invalidates the old one. The new
 // token expires after ttl, or never when ttl is zero.
 func (s *Service) RotateAgent(ctx context.Context, name string, ttl time.Duration) (string, error) {
+	return s.rotateAgent(ctx, name, ttl, "")
+}
+
+// rotateAgent is RotateAgent with an optional token the caller already holds.
+func (s *Service) rotateAgent(ctx context.Context, name string, ttl time.Duration, given string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
@@ -397,9 +421,13 @@ func (s *Service) RotateAgent(ctx context.Context, name string, ttl time.Duratio
 	if !ok {
 		return "", fmt.Errorf("no agent %q", name)
 	}
-	tok, h, err := newToken()
+	tok, h, err := tokenFor(given)
 	if err != nil {
 		return "", err
+	}
+	a.Retired = append(a.Retired, a.Hash)
+	if len(a.Retired) > maxRetired {
+		a.Retired = a.Retired[len(a.Retired)-maxRetired:]
 	}
 	a.Hash = h
 	a.ExpiresAt = s.expiry(ttl)
@@ -483,6 +511,12 @@ func (s *Service) DeleteAgent(ctx context.Context, name string) error {
 	return s.store.DeleteAgent(ctx, name)
 }
 
+// maxRetired bounds the token hashes kept per agent.
+const maxRetired = 32
+
+// ErrRetiredToken is returned when the supplied first-admin token was rotated away.
+var ErrRetiredToken = errors.New("the first-admin token was rotated away from agent admin and will not become its token again; delete the Secret holding it so a new one is generated, or extend or rotate the admin through the admin tools")
+
 // FirstAdminName is the agent a fresh store's admin is created as.
 const FirstAdminName = "admin"
 
@@ -492,6 +526,14 @@ const FirstAdminName = "admin"
 // every tenant and the given token lifetime, and returns the token: the
 // caller shows it once. Only its hash is kept, here as everywhere.
 func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, error) {
+	return s.EnsureAdminWithToken(ctx, ttl, "")
+}
+
+// EnsureAdminWithToken is EnsureAdmin for an operator-supplied token (a mounted
+// Secret) instead of a random one: it takes effect only when the store has no
+// working admin, so a token rotated through the tools is never undone by a
+// restart. It returns the token when it gave one, "" when it changed nothing.
+func (s *Service) EnsureAdminWithToken(ctx context.Context, ttl time.Duration, given string) (string, error) {
 	s.mu.Lock()
 	now := s.now()
 	for _, a := range s.agents {
@@ -503,12 +545,25 @@ func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, e
 	a, exists := s.agents[FirstAdminName]
 	s.mu.Unlock()
 	if !exists {
-		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
+		return s.createAgent(ctx, FirstAdminName, []string{"*"}, true, ttl, given)
 	}
 	if !a.Admin {
 		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -admin`", FirstAdminName)
 	}
-	return s.RotateAgent(ctx, FirstAdminName, ttl)
+	if given != "" {
+		h := HashToken(given)
+		if slices.Contains(a.Retired, h) {
+			return "", ErrRetiredToken
+		}
+		if h == a.Hash {
+			// The same credential, expired and never rotated away: renew it.
+			if _, err := s.SetExpiry(ctx, FirstAdminName, ttl); err != nil {
+				return "", err
+			}
+			return given, nil
+		}
+	}
+	return s.rotateAgent(ctx, FirstAdminName, ttl, given)
 }
 
 // ImportAgent adds an agent that already has a token hash, unless one of that

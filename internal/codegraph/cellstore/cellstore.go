@@ -336,6 +336,7 @@ type agentJSON struct {
 	Admin     bool      `json:"admin"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	Retired   []string  `json:"retired,omitempty"`
 }
 
 func (a *Access) list(ctx context.Context, kind string) ([]mcell.MemoryCell, error) {
@@ -393,7 +394,7 @@ func (a *Access) Agents(ctx context.Context) ([]access.Agent, error) {
 		if err := decode(c, &j); err != nil {
 			return nil, err
 		}
-		out = append(out, access.Agent{Name: j.Name, Hash: j.Hash, Tenants: j.Tenants, Admin: j.Admin, CreatedAt: j.CreatedAt, ExpiresAt: j.ExpiresAt})
+		out = append(out, access.Agent{Name: j.Name, Hash: j.Hash, Tenants: j.Tenants, Admin: j.Admin, CreatedAt: j.CreatedAt, ExpiresAt: j.ExpiresAt, Retired: j.Retired})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -432,7 +433,7 @@ func (a *Access) PutTenant(ctx context.Context, t access.Tenant) error {
 }
 
 func (a *Access) PutAgent(ctx context.Context, g access.Agent) error {
-	return a.put(ctx, agentCell(g.Name), "agent", g.Name, agentJSON{Name: g.Name, Hash: g.Hash, Tenants: g.Tenants, Admin: g.Admin, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt})
+	return a.put(ctx, agentCell(g.Name), "agent", g.Name, agentJSON{Name: g.Name, Hash: g.Hash, Tenants: g.Tenants, Admin: g.Admin, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt, Retired: g.Retired})
 }
 
 func (a *Access) del(ctx context.Context, name string) error {

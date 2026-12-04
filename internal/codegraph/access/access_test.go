@@ -2,6 +2,7 @@ package access
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -377,4 +378,146 @@ func TestFirstAdmin_ExpiredAdminIsReissued(t *testing.T) {
 	if _, ok := s.Authenticate(ctx, tok); !ok {
 		t.Fatal("reissued token does not work")
 	}
+}
+
+const suppliedToken = "xat_supplied-by-a-mounted-secret-0123456789"
+
+func TestFirstAdmin_SuppliedTokenOnAFreshStore(t *testing.T) {
+	ctx := context.Background()
+	s, path := newSvc(t)
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if err != nil || tok != suppliedToken {
+		t.Fatalf("a fresh store must take the supplied token: %q %v", tok, err)
+	}
+	a, ok := s.Authenticate(ctx, suppliedToken)
+	if !ok || !a.Admin || !a.Allows("anything") || a.Name != FirstAdminName || a.Hash != HashToken(suppliedToken) {
+		t.Fatalf("first admin: %+v %v", a, ok)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), suppliedToken) {
+		t.Fatal("the token is stored in the file")
+	}
+}
+
+func TestFirstAdmin_SuppliedTokenNeverUndoesARotation(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	if _, err := s.EnsureAdminWithToken(ctx, 0, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := s.RotateAgent(ctx, FirstAdminName, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A restart with the same file while the admin works.
+	if again, err := s.EnsureAdminWithToken(ctx, 0, suppliedToken); err != nil || again != "" {
+		t.Fatalf("a start with a working admin used the file: %q %v", again, err)
+	}
+	if _, ok := s.Authenticate(ctx, rotated); !ok {
+		t.Fatal("the rotated token stopped working after a start")
+	}
+	if _, ok := s.Authenticate(ctx, suppliedToken); ok {
+		t.Fatal("the file's token came back after a rotation")
+	}
+}
+
+func TestFirstAdmin_SuppliedTokenRetakenWhenEveryAdminExpired(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if _, err := s.EnsureAdmin(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if err != nil || tok != suppliedToken {
+		t.Fatalf("an expired admin must take the supplied token: %q %v", tok, err)
+	}
+	if a, ok := s.Authenticate(ctx, suppliedToken); !ok || !a.Admin {
+		t.Fatal("the supplied token does not work after the re-take")
+	}
+}
+
+func TestFirstAdmin_SuppliedTokenRotatedAwayIsRefusedAfterExpiry(t *testing.T) {
+	ctx := context.Background()
+	s, path := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if _, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateAgent(ctx, FirstAdminName, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour) // every admin has expired; the pod restarts
+	s2 := NewService(mustOpen(t, path))
+	s2.now = func() time.Time { return now }
+	if err := s2.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := s2.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if !errors.Is(err, ErrRetiredToken) || tok != "" {
+		t.Fatalf("a rotated-away token must be refused: %q %v", tok, err)
+	}
+	if _, ok := s2.Authenticate(ctx, suppliedToken); ok {
+		t.Fatal("the retired token works again")
+	}
+}
+
+func TestFirstAdmin_SuppliedTokenNeverRotatedIsRenewedAfterExpiry(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if _, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if err != nil || tok != suppliedToken {
+		t.Fatalf("the same unrevoked token must be renewed: %q %v", tok, err)
+	}
+	if _, ok := s.Authenticate(ctx, suppliedToken); !ok {
+		t.Fatal("the renewed token does not work")
+	}
+	// Renewing is not a rotation: it can be renewed again at the next restart.
+	now = now.Add(2 * time.Hour)
+	if tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil || tok != suppliedToken {
+		t.Fatalf("a second renewal was refused: %q %v", tok, err)
+	}
+}
+
+func TestFirstAdmin_NewSuppliedTokenAfterARotationIsAccepted(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if _, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateAgent(ctx, FirstAdminName, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	const fresh = "xat_a-new-secret-after-the-rotation-0123456789"
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, fresh)
+	if err != nil || tok != fresh {
+		t.Fatalf("a new token must be accepted: %q %v", tok, err)
+	}
+	if _, ok := s.Authenticate(ctx, fresh); !ok {
+		t.Fatal("the new token does not work")
+	}
+	if _, ok := s.Authenticate(ctx, suppliedToken); ok {
+		t.Fatal("the old token works")
+	}
+}
+
+func mustOpen(t *testing.T, path string) *SQLite {
+	t.Helper()
+	st, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
 }
