@@ -63,7 +63,7 @@
 | Embedding model (flag default) | gemini-embedding-001 via Vertex AI, 128 dims | Used when `--gcp-project` is set without an endpoint |
 | LLM auth (Vertex) | Workload Identity / application default credentials | Chart annotates the ServiceAccount with `iam.gke.io/gcp-service-account` |
 | LLM auth (Google AI) | API key from `--gemini-api-key` | Chart value `voice.geminiApiKey` exists and is not rendered into the Deployment |
-| Voice tools | get_memory, list_memory, search_memory, save_memory, end_session; fetch_memory, recent_memory, delete_memory (signed-in users); upsert_memory (users in `writeAllowedUsers`); search_graph tools when a mental map is loaded; tools of remote MCP servers listed in `system_configuration` | Allowlist from `voiceConfig.enabledTools` |
+| Voice tools | get_memory, list_memory, search_memory, get_memory_context, save_memory, end_session; fetch_memory, recent_memory, delete_memory (signed-in users); upsert_memory (users in `writeAllowedUsers`); search_graph tools when a mental map is loaded; tools of remote MCP servers listed in `system_configuration` | Allowlist from `voiceConfig.enabledTools` |
 | Per-answer / per-session tool-call bound | 6 / 40 (`end_session` and `save_memory` excluded) | internal/xray/voice.go |
 | Per-turn output token cap | `--voice-max-output-tokens`, default 8192 | 0 = unlimited |
 | Per-user daily audio-token cap | `--user-daily-audio-token-limit` default 500000 (0 = unlimited); `system_configuration.maxUserDailyAudioTokens` overrides when non-zero | Chart default for the CR value: 0 |

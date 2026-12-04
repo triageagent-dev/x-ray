@@ -26,6 +26,12 @@ import (
 // candidates for the model to disambiguate against.
 const voiceSearchMinLimit = 3
 
+// voiceContextMaxRows caps the cells get_memory_context returns to a voice
+// session (anchors plus activated), the same size as list_memory's default. An
+// anchor that matches many cells (a subject shared by a whole document) would
+// otherwise return every body.
+const voiceContextMaxRows = 20
+
 // nativeKindGloss describes the raw ADR-020 memory kinds by their intrinsic
 // meaning — deployment-agnostic, with NO per-deployment category names (a
 // deployment may relabel a kind, e.g. stable_fact→"Blog"; that mapping belongs
@@ -51,6 +57,7 @@ func buildVoiceTools(memory *MemoryStore, syncer *CellSyncer, namespace, usernam
 		defGetMemory(memory, categories),
 		defListMemory(memory, userHash),
 		defSearchMemory(memory, userHash, headroomLimit, logger),
+		defMemoryContext(memory, headroomLimit, logger),
 		defSaveMemory(memory, syncer, namespace, userHash),
 		defEndSession(pendingHangup, hangup),
 	}
@@ -373,6 +380,62 @@ func defSearchMemory(memory *MemoryStore, userHash string, headroomLimit int, lo
 			// No row dropping — every search candidate reaches the model (voice
 			// mishears need them for disambiguation).
 			return compressItemRows("search_memory", map[string]any{"query": query}, hrRows, headroomLimit, logger), nil
+		},
+	}
+}
+
+// defMemoryContext is the voice side of the MCP get_memory_context tool: the
+// cells an anchor reaches over ThoughtLinks, by spreading activation, so the
+// model can follow a link (a document's next section) instead of guessing ids.
+// It calls the same store method with the same defaults and caps, so only
+// shared, active cells take part and a private cell is never returned.
+// Bodies are headroom-compressed like search_memory's; full content stays
+// retrievable by id.
+func defMemoryContext(memory *MemoryStore, headroomLimit int, logger zerolog.Logger) voiceToolDef {
+	return voiceToolDef{
+		decl: &genai.FunctionDeclaration{
+			Name:        "get_memory_context",
+			Description: "Follow the links from a memory cell to the cells around it, e.g. the next section of a document or the items a cell relates to. Returns the anchor and the linked cells by relevance. Pass the id of a cell you already found with search_memory or list_memory as the anchor: a subject or a title fragment can match many cells. Only shared cells take part.",
+			Parameters: &genai.Schema{
+				Type:     genai.TypeObject,
+				Required: []string{"anchor"},
+				Properties: map[string]*genai.Schema{
+					"anchor":    {Type: genai.TypeString, Description: "The id of a cell from a previous search (a subject or part of a title also works but can match many cells)"},
+					"max_depth": {Type: genai.TypeInteger, Description: "Link hops to follow (default 3, at most 8)"},
+				},
+			},
+		},
+		handler: func(_ context.Context, args map[string]any) (string, error) {
+			anchor, _ := args["anchor"].(string)
+			depth := 3
+			if d, ok := args["max_depth"].(float64); ok && d > 0 {
+				depth = int(d)
+			}
+			anchors, activated := memory.Context(anchor, depth)
+			if len(anchors) == 0 {
+				b, _ := json.Marshal(map[string]any{"anchor": anchor, "items": []any{}, "message": "no cells matched anchor"})
+				return string(b), nil
+			}
+			rows, ids, kinds := contextRows(anchors, activated)
+			total := len(rows)
+			if total > voiceContextMaxRows {
+				rows, ids, kinds = rows[:voiceContextMaxRows], ids[:voiceContextMaxRows], kinds[:voiceContextMaxRows]
+			}
+			if headroomLimit > 0 {
+				for i := range rows {
+					rows[i].Content, rows[i].Truncated = headroom.LossyCompress(rows[i].Content, headroomLimit)
+				}
+			}
+			memory.PublishHit(ids, "", kinds)
+			logger.Debug().Str("anchor", anchor).Int("items", len(rows)).Msg("voice get_memory_context")
+			res := map[string]any{"anchor": anchor, "count": len(rows), "items": rows}
+			if total > len(rows) {
+				res["truncated"] = true
+				res["total"] = total
+				res["message"] = "result cut to the first rows; pass the id of one cell as the anchor to follow its links"
+			}
+			b, _ := json.Marshal(res)
+			return string(b), nil
 		},
 	}
 }
