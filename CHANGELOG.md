@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **ADR-016, ADR-019 and ADR-020 point to ADR-037** for the retired `agent_note` kind and for `scope`, which is `public` or `private`, not `global|domain|service`.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
