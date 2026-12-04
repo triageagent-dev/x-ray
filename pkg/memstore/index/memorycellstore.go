@@ -681,11 +681,18 @@ func capEmbedText(s string) string {
 	if len(s) <= maxCellEmbedChars {
 		return s
 	}
-	cut := maxCellEmbedChars
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	return cutOnRune(s, maxCellEmbedChars)
+}
+
+// cutOnRune cuts s to at most n bytes, on the last complete rune.
+func cutOnRune(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return s[:cut]
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // SearchExhaustive ranks every entry the caller may see by exact cosine, with no

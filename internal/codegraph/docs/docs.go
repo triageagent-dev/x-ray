@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
@@ -116,7 +117,7 @@ type section struct {
 	body      string
 }
 
-// maxSectionBodyChars caps section prose fed to the embedder; the nomic context
+// maxSectionBodyChars caps, in bytes, section prose fed to the embedder; the nomic context
 // window is finite and the heading + opening paragraphs carry most of the signal.
 const maxSectionBodyChars = 2000
 
@@ -191,9 +192,13 @@ func hasProse(text string) bool {
 	return false
 }
 
+// capChars cuts s to at most n bytes, on the last complete UTF-8 character.
 func capChars(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n]
 }

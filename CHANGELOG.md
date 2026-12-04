@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- Text cut for the embedder (the input cap, the query-cache key, and a code-graph doc section body) now ends on a whole UTF-8 character, so Ukrainian or emoji text is no longer left with a broken last character. The limits and the ASCII result are unchanged.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
