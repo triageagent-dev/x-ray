@@ -257,6 +257,8 @@ func runServeSnapshots(argv []string) error {
 		if err := reg.LoadStoredNotes(ctx); err != nil {
 			return err
 		}
+		// Notes another replica writes reach this one; a no-op for a store with no version (SQLite).
+		go reg.WatchStoredNotes(ctx, 3*time.Second)
 		imports := splitList(*storeImport)
 		if len(imports) == 0 && *memoryMap != "" {
 			imports = []string{*memoryMap}

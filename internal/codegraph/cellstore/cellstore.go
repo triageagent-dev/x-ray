@@ -64,11 +64,12 @@ type Notes struct {
 
 	mu    sync.Mutex
 	known map[string]map[string]string // map label → cell name → hash
+	rvs   map[string]map[string]string // map label → cell name → resource version this process last read or wrote
 }
 
 // NewNotes returns a notes store in namespace ns.
 func NewNotes(c client.Client, ns string) *Notes {
-	return &Notes{c: c, ns: ns, known: map[string]map[string]string{}}
+	return &Notes{c: c, ns: ns, known: map[string]map[string]string{}, rvs: map[string]map[string]string{}}
 }
 
 func (n *Notes) Close() error { return nil }
@@ -99,19 +100,53 @@ func (n *Notes) list(ctx context.Context, sel client.ListOption) ([]mcell.Memory
 	}
 }
 
+// Versions hashes, per map, the names and resource versions of its note cells:
+// a write by any process moves its map's hash. It reads metadata only, so the
+// poll does not pull every note's text and vector.
+func (n *Notes) Versions(ctx context.Context) (map[string]string, error) {
+	parts := map[string][]string{}
+	cont := ""
+	for {
+		var l metav1.PartialObjectMetadataList
+		l.SetGroupVersionKind(mcell.GroupVersion.WithKind("MemoryCellList"))
+		opts := []client.ListOption{client.InNamespace(n.ns), client.MatchingLabels{labelKind: "notes"}, client.Limit(500)}
+		if cont != "" {
+			opts = append(opts, client.Continue(cont))
+		}
+		if err := n.c.List(ctx, &l, opts...); err != nil {
+			return nil, err
+		}
+		for _, c := range l.Items {
+			if m := c.Annotations[annMap]; m != "" {
+				parts[m] = append(parts[m], c.Name+"@"+c.ResourceVersion)
+			}
+		}
+		if cont = l.Continue; cont == "" {
+			break
+		}
+	}
+	out := make(map[string]string, len(parts))
+	for m, p := range parts {
+		out[m] = fmt.Sprintf("%x", hashParts(p))
+	}
+	return out, nil
+}
+
+// hashParts is an order-free hash of names and resource versions.
+func hashParts(parts []string) uint64 {
+	sort.Strings(parts)
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.Join(parts, "|")))
+	return h.Sum64()
+}
+
 func (n *Notes) Labels(ctx context.Context) ([]string, error) {
-	cells, err := n.list(ctx, client.MatchingLabels{labelKind: "notes"})
+	v, err := n.Versions(ctx)
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	for _, c := range cells {
-		if l := c.Annotations[annMap]; l != "" {
-			seen[l] = true
-		}
-	}
-	out := make([]string, 0, len(seen))
-	for l := range seen {
+	out := make([]string, 0, len(v))
+	for l := range v {
 		out = append(out, l)
 	}
 	sort.Strings(out)
@@ -124,7 +159,7 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		return nil, err
 	}
 	d := &engine.NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}}
-	known := map[string]string{}
+	known, rvs := map[string]string{}, map[string]string{}
 	for _, c := range cells {
 		raw, ok := c.Spec.Data["result"]
 		if !ok {
@@ -141,6 +176,7 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		rel := c.Annotations[annRel]
 		d.Files[rel] = res
 		known[c.Name] = c.Annotations[annHash]
+		rvs[c.Name] = c.ResourceVersion
 		if v, ok := c.Spec.Data["vec"]; ok {
 			vb, err := base64.StdEncoding.DecodeString(v.Bytes)
 			if err != nil {
@@ -152,7 +188,7 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		}
 	}
 	n.mu.Lock()
-	n.known[label] = known
+	n.known[label], n.rvs[label] = known, rvs
 	n.mu.Unlock()
 	if len(d.Files) == 0 {
 		return nil, nil
@@ -184,6 +220,12 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		n.mu.Unlock()
 	}
 	next := make(map[string]string, len(d.Files))
+	n.mu.Lock()
+	nextRV := make(map[string]string, len(d.Files))
+	for name, rv := range n.rvs[label] {
+		nextRV[name] = rv
+	}
+	n.mu.Unlock()
 	for rel, res := range d.Files {
 		blob, err := json.Marshal(res)
 		if err != nil {
@@ -215,18 +257,36 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		if err := n.upsert(ctx, cell); err != nil {
 			return err
 		}
+		nextRV[name] = cell.ResourceVersion
 	}
 	for name := range known {
 		if _, ok := next[name]; !ok {
 			if err := n.c.Delete(ctx, &mcell.MemoryCell{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: n.ns}}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
+			delete(nextRV, name)
 		}
 	}
 	n.mu.Lock()
-	n.known[label] = next
+	n.known[label], n.rvs[label] = next, nextRV
 	n.mu.Unlock()
 	return nil
+}
+
+// OwnVersion is the version Versions reports for label if no other process
+// wrote it since this one last loaded or synced it: the hash of the cell names
+// and the resource versions this process holds.
+func (n *Notes) OwnVersion(label string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.rvs[label]) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(n.rvs[label]))
+	for name, rv := range n.rvs[label] {
+		parts = append(parts, name+"@"+rv)
+	}
+	return fmt.Sprintf("%x", hashParts(parts))
 }
 
 func (n *Notes) Delete(ctx context.Context, label string) error {
@@ -241,6 +301,7 @@ func (n *Notes) Delete(ctx context.Context, label string) error {
 	}
 	n.mu.Lock()
 	delete(n.known, label)
+	delete(n.rvs, label)
 	n.mu.Unlock()
 	return nil
 }
@@ -263,7 +324,11 @@ func upsertCell(ctx context.Context, c client.Client, cell *mcell.MemoryCell) er
 	created := cur.Spec.CreatedAt
 	cur.Spec = cell.Spec
 	cur.Spec.CreatedAt = created
-	return c.Update(ctx, &cur)
+	if err := c.Update(ctx, &cur); err != nil {
+		return err
+	}
+	cell.ResourceVersion = cur.ResourceVersion
+	return nil
 }
 
 func titleOf(r parser.Result, rel string) string {
@@ -359,10 +424,7 @@ func (a *Access) Version(ctx context.Context) (int64, error) {
 			parts = append(parts, c.Name+"@"+c.ResourceVersion)
 		}
 	}
-	sort.Strings(parts)
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(strings.Join(parts, "|")))
-	return int64(h.Sum64() >> 1), nil
+	return int64(hashParts(parts) >> 1), nil
 }
 
 func (a *Access) Tenants(ctx context.Context) ([]access.Tenant, error) {

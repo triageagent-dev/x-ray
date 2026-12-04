@@ -70,8 +70,13 @@ type Registry struct {
 	keys        SnapshotKeys  // opens encrypted snapshots, keeps them encrypted on flush; a recipient encrypts all writes (SetSnapshotKeys)
 	memoryTTL   time.Duration // lifetime of a note that names none; mcpserver.DefaultMemoryTTL unless SetMemoryTTL says otherwise, negative = never
 	notesStore  NotesStore    // when set, notes maps persist as rows here instead of in files (ADR-071)
+	notesMu     sync.RWMutex  // Remember and Forget hold it shared; a reload from the notes store and RemoveNotesMap hold it exclusively
 	sweepMu     sync.Mutex    // serializes expiry sweeps so two searches finding the same dead note rebuild once, not twice
 	logger      zerolog.Logger
+
+	// notesSeen is each notes map's store version as last loaded or written by this process; guarded by seenMu.
+	seenMu    sync.Mutex
+	notesSeen map[string]string
 
 	// stats and searchStats are the registry's own two metrics surfaces (see
 	// stats.go and index/stats.go): routing/map-lifecycle counters owned

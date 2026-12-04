@@ -8,6 +8,9 @@
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
 
+### Fixed
+- **`xray graph serve-snapshots -store cells`: a replica now sees notes another replica wrote, replaced or forgot (ADR-071).** Each replica loaded the notes maps once at start and served its own copy, so a second replica missed every change until it restarted. It now polls a per-map version of the note cells every 3 s, as the access records already do, and reloads only the maps that moved, changing only the notes that differ, from the stored vectors. A map that fails to load is logged and retried; the others still reload. A replica does not reload its own write (the version is computed from the resource versions its own writes returned). Reloads are ordered with `remember`, `forget`, a TTL sweep and a map removal, so none of them is undone or brought back. The SQLite store (one replica) and a server with no store are unchanged.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added
