@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A GitOps restore of a retired `MemoryCell` reaches the running replicas.** `Store.Mirror` dropped any incoming cell stamped older than the in-memory item, to protect a local change not yet written back. A cell retired by `supersede_memory`, `expire_memory` or `consolidate_memory apply=true`, then restored by Flux to its manifest (`active`, the manifest's older `updatedAt`), stayed retired in every running replica until it restarted. An item that holds no change of its own (its content is the last the cluster said) now takes a cell with a new `resourceVersion` whatever its stamp; a local change not yet written back stays protected. A caller of `Mirror` that sets no `Item.ResourceVersion` sees no change.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added

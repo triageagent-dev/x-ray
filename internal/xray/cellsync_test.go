@@ -629,3 +629,117 @@ func TestCellToItem_ReadsProvenance(t *testing.T) {
 	cell.Spec.Origin = OriginVerified
 	assert.Equal(t, OriginVerified, viewOf(itemOfCell(cell)).Origin)
 }
+
+// TestMirrorCell_TakesGitOpsRestoreOfRetiredCell: a retired cell that a GitOps
+// controller restores to its manifest (active, the manifest's older updatedAt,
+// a new resourceVersion) is active again in the running store.
+func TestMirrorCell_TakesGitOpsRestoreOfRetiredCell(t *testing.T) {
+	mem := NewMemoryStore()
+	manifest := func(rv string) *mcell.MemoryCell {
+		c := privateCell("doc-1", "", "policy text")
+		c.Spec.Scope = "public"
+		c.Spec.Kind = "stable_fact"
+		c.Spec.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+		c.ResourceVersion = rv
+		return c
+	}
+	require.True(t, mem.MirrorCell(manifest("1")))
+	require.NotNil(t, mem.Expire("doc-1"))
+	retired := manifest("2")
+	retired.Spec.Status = "stale"
+	assert.False(t, mem.MirrorCell(retired), "the write of the retire coming back")
+
+	assert.True(t, mem.MirrorCell(manifest("3")), "the restore must reach the store")
+	require.NotNil(t, mem.GetItem("doc-1"))
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
+}
+
+// retireThenGitOpsRestore drives the real path: manifest cells reach the store
+// and the cluster, retire retires them in the store, every changed cell is
+// written by Persist and read back by the watch, then Flux restores each
+// manifest (active, its original updatedAt, a new resourceVersion).
+func retireThenGitOpsRestore(t *testing.T, retire func(*MemoryStore) []*MemoryItem, ids ...string) (*MemoryStore, *mcell.MemoryCell) {
+	t.Helper()
+	// Persist stamps whole seconds, so keep the retire and its write in one
+	// second: the written cell is then stamped before the in-memory item.
+	for time.Now().Nanosecond() > 300_000_000 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	mem := NewMemoryStore()
+	syncer := NewCellSyncer(c, mem, zerolog.Nop())
+
+	manifest := func(id string) mcell.MemoryCellSpec {
+		return mcell.MemoryCellSpec{
+			ID: id, Kind: "stable_fact", Scope: "public", Subject: "policy", Title: "Access policy",
+			Content: "Access to production requires a ticket, an approver and a time limit.",
+			Status:  "active", UpdatedAt: metav1.NewTime(time.Now().Add(-time.Hour)),
+		}
+	}
+	get := func(id string) *mcell.MemoryCell {
+		cell := &mcell.MemoryCell{}
+		require.NoError(t, c.Get(ctx, k8stypes.NamespacedName{Namespace: "ns", Name: cellResourceName(id)}, cell))
+		return cell
+	}
+	for _, id := range ids {
+		cell := &mcell.MemoryCell{Spec: manifest(id)}
+		cell.Name, cell.Namespace = cellResourceName(id), "ns"
+		require.NoError(t, c.Create(ctx, cell))
+		mem.MirrorCell(get(id))
+	}
+
+	for _, it := range retire(mem) {
+		require.NoError(t, syncer.Persist(ctx, it, "ns"))
+		mem.MirrorCell(get(it.ID))
+	}
+
+	var last *mcell.MemoryCell
+	restored := 0
+	for _, id := range ids {
+		it := mem.GetItem(id)
+		require.NotNil(t, it)
+		if it.Status == "active" {
+			continue // a keeper stays active
+		}
+		restored++
+		cell := get(id)
+		cell.Spec = manifest(id)
+		require.NoError(t, c.Update(ctx, cell))
+		last = get(id)
+		assert.True(t, mem.MirrorCell(last), "the restore of %s must reach the store", id)
+		assert.Equal(t, "active", mem.GetItem(id).Status, id)
+	}
+	require.NotZero(t, restored, "the scenario must retire a cell")
+	return mem, last
+}
+
+// TestMirrorCell_TakesGitOpsRestoreOfSupersededCell: supersede_memory retires
+// the old cell and writes a new one; Flux restores the old manifest.
+func TestMirrorCell_TakesGitOpsRestoreOfSupersededCell(t *testing.T) {
+	mem, restored := retireThenGitOpsRestore(t, func(m *MemoryStore) []*MemoryItem {
+		changed, msg := m.Supersede(context.Background(), "doc-1", "doc-2", "stable_fact", "public",
+			"Access policy v2", "Access to production requires two approvers.", "policy", "high", nil)
+		require.Empty(t, msg)
+		return changed
+	}, "doc-1")
+
+	// A restart: a fresh store mirroring the restored cell serves it too.
+	fresh := NewMemoryStore()
+	require.True(t, fresh.MirrorCell(restored))
+	assert.Equal(t, "active", fresh.GetItem("doc-1").Status)
+	_ = mem
+}
+
+// TestMirrorCell_TakesGitOpsRestoreOfConsolidatedCell: consolidate_memory
+// apply=true retires the duplicates; Flux restores their manifests.
+func TestMirrorCell_TakesGitOpsRestoreOfConsolidatedCell(t *testing.T) {
+	mem, _ := retireThenGitOpsRestore(t, func(m *MemoryStore) []*MemoryItem {
+		report, changed := m.ConsolidateMemory("policy", true)
+		require.Equal(t, 1, report.Superseded)
+		return changed
+	}, "doc-1", "doc-2")
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
+}

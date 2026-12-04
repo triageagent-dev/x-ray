@@ -87,6 +87,10 @@ type Store struct {
 	mu    Locker
 	cfg   Config
 	cells map[string]Item
+	// seen is the last cell version Mirror took or confirmed per id: its
+	// resourceVersion and a hash of its content. It tells a cell that is only a
+	// mirror of the cluster from one with a local change not yet written back.
+	seen  map[string]seenCell
 	kw    *trigramIndex
 	vocab *vocabIndex
 
@@ -105,7 +109,7 @@ func WithConfig(cfg Config) StoreOption { return func(s *Store) { s.cfg = cfg } 
 
 // NewStore builds an empty store.
 func NewStore(opts ...StoreOption) *Store {
-	s := &Store{cells: make(map[string]Item), kw: NewTrigramIndex(), vocab: newVocabIndex()}
+	s := &Store{cells: make(map[string]Item), seen: make(map[string]seenCell), kw: NewTrigramIndex(), vocab: newVocabIndex()}
 	for _, o := range opts {
 		o(s)
 	}
@@ -570,7 +574,9 @@ func memorySpecsEqualIgnoringEmbedding(a, b memoryv1.MemoryCellSpec) bool {
 // acting as a mutation: no UpdatedAt stamp, and no notification when nothing
 // changed. Routing cell reconciles through Upsert would feed the mutation-watch
 // sync loop its own writes. A cell older than the in-memory item never
-// clobbers it, since that is a pending local change. It returns true when
+// clobbers it while that item holds a local change not yet written back. An
+// item that only mirrors the cluster takes a new cell version whatever its
+// stamp, so a GitOps restore of a retired cell reaches it. It returns true when
 // in-memory state changed (a real external edit).
 func (s *Store) Mirror(item Item) bool {
 	if strings.TrimSpace(item.ID) == "" {
@@ -589,14 +595,16 @@ func (s *Store) Mirror(item Item) bool {
 	}
 	if existing, ok := s.cells[item.ID]; ok {
 		if memorySpecsEqualIgnoringEmbedding(existing.MemoryCellSpec, item.MemoryCellSpec) {
+			s.noteSeen(item)
 			s.mu.Unlock()
 			return false
 		}
-		if existing.UpdatedAt.Time.After(item.UpdatedAt.Time) {
+		if existing.UpdatedAt.Time.After(item.UpdatedAt.Time) && !s.takesOlderStamp(existing, item) {
 			s.mu.Unlock()
 			return false
 		}
 	}
+	s.noteSeen(item)
 	s.buildCache(&item) // real external edit (checked above) — Title/Content/ID may have changed
 	s.cells[item.ID] = item.Clone()
 	s.dirty()
@@ -604,6 +612,53 @@ func (s *Store) Mirror(item Item) bool {
 	s.signal()
 	s.mu.Unlock()
 	s.notifyChange("upsert", &item, "", item.Kind)
+	return true
+}
+
+// seenCell is the cell version Mirror last took or confirmed for one id. spec
+// shares its Data map with the stored item, which is replaced whole and never
+// edited in place, so keeping it costs no copy of a large blob.
+type seenCell struct {
+	rv   string
+	spec memoryv1.MemoryCellSpec
+}
+
+// sameContent reports whether two specs say the same, leaving out the embedding
+// and the stamps, which differ between the in-memory item and the cell it was
+// written to, and reading an empty origin as the derived one it stands for.
+func sameContent(a, b memoryv1.MemoryCellSpec) bool {
+	a.CreatedAt, a.UpdatedAt, a.Origin = metav1.Time{}, metav1.Time{}, effectiveOrigin(a.Origin)
+	b.CreatedAt, b.UpdatedAt, b.Origin = metav1.Time{}, metav1.Time{}, effectiveOrigin(b.Origin)
+	return memorySpecsEqualIgnoringEmbedding(a, b)
+}
+
+// noteSeen records item as the version of its cell Mirror has now taken. Called
+// with the lock held.
+func (s *Store) noteSeen(item Item) {
+	if item.ResourceVersion == "" || s.seen[item.ID].rv == item.ResourceVersion {
+		return
+	}
+	s.seen[item.ID] = seenCell{rv: item.ResourceVersion, spec: item.Clone().MemoryCellSpec}
+}
+
+// takesOlderStamp reports whether an incoming cell stamped older than existing
+// is still a new cell version to take. That holds when the cell carries a
+// resourceVersion Mirror has not seen and existing says what the cluster last
+// said, so there is no local change to protect: a GitOps controller restored a
+// manifest with its original stamp. A cell whose content is existing's own is
+// our write coming back, which ends the pending change but changes nothing.
+// Called with the lock held.
+func (s *Store) takesOlderStamp(existing, item Item) bool {
+	seen, ok := s.seen[item.ID]
+	if !ok || item.ResourceVersion == "" || item.ResourceVersion == seen.rv {
+		return false
+	}
+	if !sameContent(existing.MemoryCellSpec, seen.spec) {
+		if sameContent(item.MemoryCellSpec, existing.MemoryCellSpec) {
+			s.noteSeen(item)
+		}
+		return false
+	}
 	return true
 }
 
@@ -736,6 +791,7 @@ func (s *Store) Delete(id string) bool {
 		return false
 	}
 	delete(s.cells, id)
+	delete(s.seen, id)
 	s.dirty()
 	if s.kw != nil {
 		s.kw.Remove(id)
@@ -899,6 +955,7 @@ func (s *Store) PruneExcept(keep map[string]struct{}) int {
 			continue
 		}
 		delete(s.cells, id)
+		delete(s.seen, id)
 		if s.kw != nil {
 			s.kw.Remove(id)
 		}
@@ -1170,6 +1227,7 @@ const recentCandidateCap = 500
 func (s *Store) Restore(items []Item) {
 	s.mu.Lock()
 	s.cells = make(map[string]Item, len(items))
+	s.seen = make(map[string]seenCell)
 	s.kw = NewTrigramIndex()
 	s.vocab = newVocabIndex()
 	for _, item := range items {
@@ -1715,6 +1773,7 @@ func (s *Store) ForgetLocked(match func(Item) bool) []Removed {
 			continue
 		}
 		delete(s.cells, id)
+		delete(s.seen, id)
 		s.kw.Remove(id)
 		s.vocab.Remove(id)
 		gone = append(gone, Removed{ID: id, Kind: it.Kind})
