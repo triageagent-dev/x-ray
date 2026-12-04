@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -657,5 +658,64 @@ func TestDocumentTitle(t *testing.T) {
 		{[]string{"Doc: Scope", "Doc: Scope"}, "Doc: Scope"},
 	} {
 		assert.Equal(t, c.want, documentTitle(c.titles, "doc:x"), c.titles)
+	}
+}
+
+// ── model-visible tool names ──────────────────────────────────────────────────
+
+// TestVoiceModelText_NamesOnlyRegisteredTools guards the text the voice model
+// reads (system-prompt additions and every tool and parameter description)
+// against naming a tool the session does not register. ADR-051 folded
+// get_pinned_items and get_agent_notes into fetch_memory and list_memory; a
+// model told to call a tool that is gone gets "unknown tool" back.
+func TestVoiceModelText_NamesOnlyRegisteredTools(t *testing.T) {
+	s := newTestStore()
+	userHash := stableUserID("azure:user-a")
+	var ph atomic.Bool
+	tools := buildVoiceTools(s, nil, "", "user-a", userHash, []string{userHash}, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{}))
+	registered := map[string]bool{}
+	for _, n := range toolNames(tools) {
+		registered[n] = true
+	}
+
+	var texts []string
+	texts = append(texts, pinnedItemsPrompt("The user"), defaultVoiceSystemPrompt())
+	_, errMsg := s.Upsert(context.Background(), "", "note", "private", "a note", "body", userHash, "", "", nil, nil)
+	require.Empty(t, errMsg)
+	texts = append(texts, (&VoiceManager{memory: s}).userRecall(userHash))
+	var addSchema func(sc *genai.Schema)
+	addSchema = func(sc *genai.Schema) {
+		if sc == nil {
+			return
+		}
+		texts = append(texts, sc.Description)
+		for _, p := range sc.Properties {
+			addSchema(p)
+		}
+		addSchema(sc.Items)
+	}
+	for _, tl := range tools {
+		texts = append(texts, tl.decl.Description)
+		addSchema(tl.decl.Parameters)
+	}
+
+	// Rule: in any sentence that tells the model to call or use something
+	// (call, calling, use, using, tool, invoke, "come from", "get it from"),
+	// every snake_case token (lowercase words joined by underscores) must be a
+	// registered tool. Sentences without such a verb are not checked, so memory
+	// kinds in a list ("One of: stable_fact, ...") and argument names do not
+	// match. A bare word like "goodbye" has no underscore and never matches.
+	sentenceRe := regexp.MustCompile(`[^.]+`)
+	callRe := regexp.MustCompile(`(?i)\b(call|calling|use|using|tool|invoke|come from|get it from)\b`)
+	nameRe := regexp.MustCompile(`\b[a-z]+(?:_[a-z]+)+\b`)
+	for _, text := range texts {
+		for _, sentence := range sentenceRe.FindAllString(text, -1) {
+			if !callRe.MatchString(sentence) {
+				continue
+			}
+			for _, name := range nameRe.FindAllString(sentence, -1) {
+				assert.True(t, registered[name], "model-visible text names %q, which is not a registered voice tool: %q", name, sentence)
+			}
+		}
 	}
 }

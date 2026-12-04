@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **The voice model is no longer told to call tools that do not exist.** After ADR-051 folded `get_pinned_items` and `get_agent_notes` into `fetch_memory` and `list_memory`, the pinned-items system-prompt line and the `upsert_memory` and `delete_memory` descriptions still named the old tools, so the model got `unknown tool` or guessed; the default voice system prompt named `get_memory_items`. They now name `fetch_memory` (no ids returns the pinned items) and `list_memory(kind="note")`. A test checks every tool name in the default prompt, prompt additions and tool descriptions is registered.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added

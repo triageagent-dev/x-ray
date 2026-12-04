@@ -98,6 +98,13 @@ func (m *VoiceManager) userRecall(userHash string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// pinnedItemsPrompt is the system-prompt addition for a session opened with
+// pinned items. It names fetch_memory, which returns the pinned items when
+// called with no ids.
+func pinnedItemsPrompt(who string) string {
+	return who + " is currently focusing on specific items pinned in their X-Ray view. Call fetch_memory with no ids to retrieve exactly those items when they ask about what they are looking at, their pinned items, or related topics."
+}
+
 // newWSUpgrader returns an upgrader whose CheckOrigin validates the request
 // Origin against allowedOrigin. An empty allowedOrigin disables the check
 // (dev mode only) — in production the configured public URL is always passed,
@@ -430,7 +437,7 @@ func (m *VoiceManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		systemPrompt += "\n\n" + recall
 	}
 
-	// Parse pinned item IDs from query param — passed to get_pinned_items tool.
+	// Parse pinned item IDs from query param — passed to fetch_memory (called with no ids).
 	var pinnedIDs []string
 	if pinnedParam := r.URL.Query().Get("pinned"); pinnedParam != "" {
 		for _, id := range strings.Split(pinnedParam, ",") {
@@ -442,7 +449,7 @@ func (m *VoiceManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if name := promptName(rawUserID, ghUser); name != "" {
 			who = name
 		}
-		systemPrompt += "\n\n" + who + " is currently focusing on specific items pinned in their X-Ray view. Call get_pinned_items to retrieve exactly those items when they ask about what they are looking at, their pinned items, or related topics."
+		systemPrompt += "\n\n" + pinnedItemsPrompt(who)
 	}
 
 	// Cap simultaneous sessions to bound goroutines, memory, and Gemini spend. The
@@ -1979,7 +1986,7 @@ func newVoiceGenaiClient(_ context.Context, project, location, apiKey string) (*
 func defaultVoiceSystemPrompt() string {
 	return `You are X-Ray, a voice assistant for exploring a shared knowledge graph.
 You have access to memory tools: use get_memory for an overview, search_memory to find specific items,
-get_memory_items to browse by category, and save_memory to record new information.
+list_memory to browse by category, and save_memory to record new information.
 Keep responses concise and conversational — this is a voice interface.
 IMPORTANT: Only call end_session when the user explicitly says goodbye, thank you and ends the conversation, or asks to stop or hang up. Never call end_session on your own initiative. ALWAYS say a brief, warm spoken goodbye out loud BEFORE calling end_session — never end the session silently.`
 }
