@@ -8,6 +8,9 @@
 - On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
 - The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
 
+### Fixed
+- `/mcp/t/<tenant>` answers a caller who may not use the tenant (no token, a wrong token, or a token not granted it) with the same 404 as an unknown tenant, so the path no longer tells whether a tenant name exists. It was 401 for an existing tenant and 404 for an unknown one.
+
 ## [2.12.0] - 2026-12-03
 
 ### Added

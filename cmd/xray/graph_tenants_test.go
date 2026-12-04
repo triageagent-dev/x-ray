@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -179,7 +180,7 @@ func TestAdminCreatesTenantsAndAgentsWhileRunning(t *testing.T) {
 	if _, isErr := root.call("tenant_create", map[string]any{"tenant": "beta"}); isErr {
 		t.Fatal("create beta")
 	}
-	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 401 {
+	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 404 {
 		t.Fatal("a token opened a tenant it was not granted")
 	}
 	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/admin", token: made.Token}); c.init() != 401 {
@@ -192,13 +193,13 @@ func TestAdminCreatesTenantsAndAgentsWhileRunning(t *testing.T) {
 		t.Fatal("grant not live")
 	}
 	root.call("agent_revoke_grant", map[string]any{"agent": "acme-bot", "tenant": "beta"})
-	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 401 {
+	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 404 {
 		t.Fatal("revoke not live")
 	}
 	out, _ = root.call("agent_rotate", map[string]any{"agent": "acme-bot"})
 	var rot struct{ Token string }
 	json.Unmarshal([]byte(out), &rot)
-	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/acme", token: made.Token}); c.init() != 401 {
+	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/acme", token: made.Token}); c.init() != 404 {
 		t.Fatal("the old token still works after a rotation")
 	}
 	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/acme", token: rot.Token}); c.init() != 200 {
@@ -296,7 +297,7 @@ func TestAdminTokenTTL(t *testing.T) {
 }
 
 // A local open server serves a tenant by its path with no token; an unknown
-// tenant is still 404.
+// tenant is 404, and so is a closed server's answer to a caller with no token.
 func TestTenantRouter_OpenServesByPathWithNoToken(t *testing.T) {
 	ctx := context.Background()
 	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "x.db"))
@@ -318,8 +319,8 @@ func TestTenantRouter_OpenServesByPathWithNoToken(t *testing.T) {
 		router.ServeHTTP(w, r)
 		return w.Code
 	}
-	if c := call("/mcp/t/cc"); c != 401 {
-		t.Fatalf("closed: no token must be 401, got %d", c)
+	if c := call("/mcp/t/cc"); c != 404 {
+		t.Fatalf("closed: no token must be 404, got %d", c)
 	}
 	router.open = true
 	if c := call("/mcp/t/cc"); c != 200 {
@@ -364,5 +365,67 @@ func TestScopedResolver_NamesOnlyVisibleMaps(t *testing.T) {
 	}
 	if err != nil && strings.Contains(err.Error(), "mem.") {
 		t.Fatalf("/graph default map error names a tenant's memory: %v", err)
+	}
+}
+
+// A caller who may not use a tenant gets the answer an unknown tenant gets:
+// the same status, headers and body, whether it sent no token, a wrong token
+// or a token granted another tenant. A granted token still works.
+func TestTenantRouter_UngrantedLooksLikeUnknown(t *testing.T) {
+	ctx := context.Background()
+	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := access.NewService(st)
+	_ = svc.Load(ctx)
+	_, _ = svc.CreateTenant(ctx, "alpha", "", "")
+	_, _ = svc.CreateTenant(ctx, "secret", "", "")
+	tokA, err := svc.CreateAgent(ctx, "agent-a", []string{"alpha"}, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokAll, err := svc.CreateAgent(ctx, "root", []string{"*"}, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	router := newTenantRouter(svc, reg, reg, "", zerolog.Nop())
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`
+	call := func(path, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", path, strings.NewReader(init))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w
+	}
+	want := call("/mcp/t/no-such-tenant", tokA)
+	if want.Code != 404 {
+		t.Fatalf("an unknown tenant must be 404, got %d", want.Code)
+	}
+	for name, got := range map[string]*httptest.ResponseRecorder{
+		"ungranted token": call("/mcp/t/secret", tokA),
+		"no token":        call("/mcp/t/secret", ""),
+		"wrong token":     call("/mcp/t/secret", "xat_not-a-real-token"),
+		"unknown, none":   call("/mcp/t/no-such-tenant", ""),
+		"unknown, wrong":  call("/mcp/t/no-such-tenant", "xat_not-a-real-token"),
+	} {
+		if got.Code != want.Code || got.Body.String() != want.Body.String() || !reflect.DeepEqual(got.Header(), want.Header()) {
+			t.Errorf("%s: %d %v %q, unknown tenant: %d %v %q", name, got.Code, got.Header(), got.Body.String(), want.Code, want.Header(), want.Body.String())
+		}
+	}
+	if c := call("/mcp/t/alpha", tokA).Code; c != 200 {
+		t.Fatalf("a granted token must reach its tenant, got %d", c)
+	}
+	if c := call("/mcp/t/secret", tokAll).Code; c != 200 {
+		t.Fatalf("a token granted every tenant must reach it, got %d", c)
+	}
+	if c := call("/mcp/t/NOT_VALID!", tokAll).Code; c != 404 {
+		t.Fatalf("an invalid tenant key must be 404, got %d", c)
 	}
 }

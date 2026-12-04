@@ -151,7 +151,7 @@ must see exactly what the rule allows. A surface added later joins the table or 
   timestamp compared in memory. Tokens that existed before keep no expiry until it is set. `xray graph agent-token -store-path ... -admin` makes the first admin.
 - **Tenant endpoints.** `/mcp/t/<tenant>` is one route for every tenant. An unknown tenant is 404 whatever the
   caller sent. On a loopback server with no auth mode a client picks its tenant by the path and sends no token,
-  as the local column above says; anywhere else a missing, wrong or ungranted token is 401. The memory of tenant `T` is the map `mem.T`
+  as the local column above says; anywhere else a missing, wrong or ungranted token gets the same 404 as an unknown tenant, so a probe learns no tenant name. The memory of tenant `T` is the map `mem.T`
   (ADR-070), visible only to that tenant's endpoint through one rule (`engine.TenantVisibility`) that
   `Resolve`, `ResolveByQN` and `ResolveMap` apply, so a named map, a qualified name and semantic routing all
   honour it.
