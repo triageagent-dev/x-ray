@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/rs/zerolog"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -116,6 +117,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
 	keyPath := snapshotKeyFlag(fs)
 	recipient := snapshotRecipientFlag(fs)
+	firstAdminTokenFile := fs.String("first-admin-token-file", os.Getenv(envFirstAdminTokenFile), "file holding the token (16+ characters, e.g. a mounted Secret) the agent \"admin\" gets when the store has no working admin; nothing is printed. Ignored while an admin works, so a token rotated through the tools stays. Empty = a random token, printed once to stderr. Default $"+envFirstAdminTokenFile)
 	access := registerAccessFlags(fs)
 	_ = fs.Parse(argv)
 
@@ -231,8 +233,8 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	if err != nil {
 		return nil, err
 	}
-	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken) {
-		return nil, fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, and -require-token need a store (-store-path or -store cells): tenants and agents live in the store")
+	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken || *firstAdminTokenFile != "") {
+		return nil, fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, -first-admin-token-file, and -require-token need a store (-store-path or -store cells): tenants and agents live in the store")
 	}
 	var hideTenants func(string) bool
 	if accessBackend != nil {
@@ -249,16 +251,8 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		if err != nil {
 			return nil, fmt.Errorf("-agent-token-ttl: %w", err)
 		}
-		tok, err := accessSvc.EnsureAdmin(ctx, firstTTL)
-		if err != nil {
-			return nil, fmt.Errorf("first admin: %w", err)
-		}
-		if tok != "" {
-			fmt.Fprintf(os.Stderr, "\nX-Ray: no working admin agent, so agent %q was given a new token.\n"+
-				"It is shown this once and is not stored anywhere (only its hash is):\n\n    %s\n\n"+
-				"Use it on /mcp/admin or to sign in at /login, then create named agents with agent_create.\n\n",
-				tenantacc.FirstAdminName, tok)
-			logger.Warn().Str("agent", tenantacc.FirstAdminName).Msg("first admin created; its token was printed once on stderr")
+		if err := ensureFirstAdmin(ctx, accessSvc, firstTTL, *firstAdminTokenFile, os.Stderr, logger); err != nil {
+			return nil, err
 		}
 		// The UI's pages and live feed: in auth mode each request shows what its
 		// agent's grants allow (pageVisibility). Without auth, a loopback server
@@ -536,4 +530,38 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
 	return &snapshotServer{handler: httpguard.Wrap(root, accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
+}
+
+const envFirstAdminTokenFile = "XRAY_FIRST_ADMIN_TOKEN_FILE"
+
+// ensureFirstAdmin gives a store with no working admin one. With a token file
+// the admin takes that token and nothing is printed; without it the token is
+// random and printed once to out. The file is read, and checked like
+// -auth-token-file, even when an admin works, so a bad path fails the start.
+func ensureFirstAdmin(ctx context.Context, svc *tenantacc.Service, ttl time.Duration, tokenFile string, out io.Writer, logger zerolog.Logger) error {
+	given := ""
+	if tokenFile != "" {
+		tok, err := httpguard.LoadToken(tokenFile)
+		if err != nil {
+			return fmt.Errorf("-first-admin-token-file: %w", err)
+		}
+		given = tok
+	}
+	tok, err := svc.EnsureAdminWithToken(ctx, ttl, given)
+	if err != nil {
+		return fmt.Errorf("first admin: %w", err)
+	}
+	switch {
+	case tok == "" && given != "":
+		logger.Info().Str("tokenFile", tokenFile).Msg("first admin: an admin works, so the token file is ignored")
+	case tok != "" && given != "":
+		logger.Info().Str("agent", tenantacc.FirstAdminName).Str("tokenFile", tokenFile).Msg("first admin: no working admin, so agent admin took the token in the file")
+	case tok != "":
+		fmt.Fprintf(out, "\nX-Ray: no working admin agent, so agent %q was given a new token.\n"+
+			"It is shown this once and is not stored anywhere (only its hash is):\n\n    %s\n\n"+
+			"Use it on /mcp/admin or to sign in at /login, then create named agents with agent_create.\n\n",
+			tenantacc.FirstAdminName, tok)
+		logger.Warn().Str("agent", tenantacc.FirstAdminName).Msg("first admin created; its token was printed once on stderr")
+	}
+	return nil
 }

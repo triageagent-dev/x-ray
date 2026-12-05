@@ -322,6 +322,8 @@ func (a *Access) Close() error { return nil }
 func tenantCell(key string) string { return "t-" + sum("tenant\x00" + key)[:30] }
 func agentCell(name string) string { return "a-" + sum("agent\x00" + name)[:30] }
 
+func firstAdminCell(hash string) string { return "f-" + sum("first-admin\x00" + hash)[:30] }
+
 type tenantJSON struct {
 	Key       string    `json:"key"`
 	Name      string    `json:"name,omitempty"`
@@ -433,6 +435,30 @@ func (a *Access) PutTenant(ctx context.Context, t access.Tenant) error {
 
 func (a *Access) PutAgent(ctx context.Context, g access.Agent) error {
 	return a.put(ctx, agentCell(g.Name), "agent", g.Name, agentJSON{Name: g.Name, Hash: g.Hash, Tenants: g.Tenants, Admin: g.Admin, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt})
+}
+
+type firstAdminJSON struct {
+	Hash   string    `json:"hash"`
+	UsedAt time.Time `json:"used_at"`
+}
+
+// FirstAdminTokenUsed and MarkFirstAdminToken keep a cell per first-admin token
+// given out, named by its hash (access.Service reads them at start).
+func (a *Access) FirstAdminTokenUsed(ctx context.Context, hash string) (bool, error) {
+	var c mcell.MemoryCell
+	err := a.c.Get(ctx, client.ObjectKey{Namespace: a.ns, Name: firstAdminCell(hash)}, &c)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (a *Access) MarkFirstAdminToken(ctx context.Context, hash string) error {
+	err := a.put(ctx, firstAdminCell(hash), "first-admin", "first-admin token given out", firstAdminJSON{Hash: hash, UsedAt: time.Now().UTC()})
+	if apierrors.IsAlreadyExists(err) {
+		return nil // another replica recorded the same token first
+	}
+	return err
 }
 
 func (a *Access) del(ctx context.Context, name string) error {

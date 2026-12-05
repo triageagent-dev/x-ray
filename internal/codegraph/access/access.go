@@ -82,6 +82,16 @@ type Store interface {
 	Close() error
 }
 
+// firstAdminTokens is a Store that remembers the first-admin tokens it gave
+// out. A store several replicas share (cells) needs it: each replica's
+// last-admin guard counts its own copy, so two replicas can each delete one of
+// the last two admins. FirstAdminTokenUsed reports whether a token with this
+// hash was given out; MarkFirstAdminToken records that it was.
+type firstAdminTokens interface {
+	FirstAdminTokenUsed(ctx context.Context, hash string) (bool, error)
+	MarkFirstAdminToken(ctx context.Context, hash string) error
+}
+
 var (
 	tenantRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	agentRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
@@ -258,6 +268,14 @@ func newToken() (token, hash string, err error) {
 	return token, hex.EncodeToString(sum[:]), nil
 }
 
+// tokenFor is the given token with its hash, or a new random one when none is given.
+func tokenFor(given string) (token, hash string, err error) {
+	if given == "" {
+		return newToken()
+	}
+	return given, HashToken(given), nil
+}
+
 // HashToken is the stored form of a token.
 func HashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
@@ -364,6 +382,12 @@ func (s *Service) checkTenants(tenants []string) error {
 // tenants must exist ("*" is all of them). A ttl above zero makes the token
 // expire that long from now; zero means it does not expire.
 func (s *Service) CreateAgent(ctx context.Context, name string, tenants []string, admin bool, ttl time.Duration) (string, error) {
+	return s.createAgent(ctx, name, tenants, admin, ttl, "")
+}
+
+// createAgent is CreateAgent with an optional token the caller already holds;
+// empty means a random one.
+func (s *Service) createAgent(ctx context.Context, name string, tenants []string, admin bool, ttl time.Duration, given string) (string, error) {
 	if !agentRE.MatchString(name) {
 		return "", fmt.Errorf("agent %q is not a name: letters, digits, '.', '_' and '-'", name)
 	}
@@ -376,7 +400,7 @@ func (s *Service) CreateAgent(ctx context.Context, name string, tenants []string
 	if err := s.checkTenants(tenants); err != nil {
 		return "", err
 	}
-	tok, h, err := newToken()
+	tok, h, err := tokenFor(given)
 	if err != nil {
 		return "", err
 	}
@@ -492,6 +516,40 @@ const FirstAdminName = "admin"
 // every tenant and the given token lifetime, and returns the token: the
 // caller shows it once. Only its hash is kept, here as everywhere.
 func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, error) {
+	return s.EnsureAdminWithToken(ctx, ttl, "")
+}
+
+// EnsureAdminWithToken is EnsureAdmin for an operator-supplied token (a mounted
+// Secret) instead of a random one, and returns the token when it gave one, ""
+// when it changed nothing. It acts only when the store has no working admin, so
+// a token rotated through the tools is never undone by a restart. It fails
+// closed: when agent admin exists and its token is not the supplied one (it was
+// rotated away), the supplied token is not put back and an error is returned.
+// A store shared by replicas remembers every supplied token it gave out, so one
+// is never given out again once rotated or deleted away, even when no admin
+// record is left (see firstAdminTokens).
+func (s *Service) EnsureAdminWithToken(ctx context.Context, ttl time.Duration, given string) (string, error) {
+	tok, err := s.ensureAdminWithToken(ctx, ttl, given)
+	if err == nil || given == "" {
+		return tok, err
+	}
+	// Replicas of a fresh install start from the same file at once, so another
+	// one may have created admin from it after this one loaded the store. Read
+	// the store again and decide once more: an admin holding the file's token is
+	// then a working admin, and a token rotated away is still refused.
+	if rerr := s.Load(ctx); rerr != nil {
+		return tok, err
+	}
+	return s.ensureAdminWithToken(ctx, ttl, given)
+}
+
+func (s *Service) ensureAdminWithToken(ctx context.Context, ttl time.Duration, given string) (string, error) {
+	rec, _ := s.store.(firstAdminTokens)
+	if given != "" && rec != nil {
+		if err := s.markFirstAdminTokenIfHeld(ctx, rec, HashToken(given)); err != nil {
+			return "", fmt.Errorf("first-admin token: %w", err)
+		}
+	}
 	s.mu.Lock()
 	now := s.now()
 	for _, a := range s.agents {
@@ -501,14 +559,65 @@ func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, e
 		}
 	}
 	a, exists := s.agents[FirstAdminName]
+	anyAdmin := false
+	for _, o := range s.agents {
+		anyAdmin = anyAdmin || o.Admin
+	}
 	s.mu.Unlock()
+	// With a file, admin is created or renewed only from it: from an empty store
+	// (no admin record at all) with a token never given out before, or while
+	// admin still holds the file's token. Any other store without a working
+	// admin had its admin rotated or deleted away.
+	if given != "" && !(exists && a.Admin && HashToken(given) == a.Hash) {
+		used := false
+		if !anyAdmin && rec != nil {
+			var err error
+			if used, err = rec.FirstAdminTokenUsed(ctx, HashToken(given)); err != nil {
+				return "", fmt.Errorf("first-admin token: %w", err)
+			}
+		}
+		if anyAdmin || used {
+			return "", fmt.Errorf("no working admin, and agent %q does not hold the first-admin token any more (rotated or deleted away): as cluster admin, delete the agent records of the admins from the store (cells: label xray.triageagent.dev/store=agent; SQLite: the admin=1 rows of access_agents) and replace the Secret with a new token, then restart", FirstAdminName)
+		}
+	}
 	if !exists {
-		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
+		tok, err := s.createAgent(ctx, FirstAdminName, []string{"*"}, true, ttl, given)
+		if err != nil || given == "" || rec == nil {
+			return tok, err
+		}
+		if err := rec.MarkFirstAdminToken(ctx, HashToken(given)); err != nil {
+			return "", fmt.Errorf("first admin: record the token as given out: %w", err)
+		}
+		return tok, nil
 	}
 	if !a.Admin {
 		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -admin`", FirstAdminName)
 	}
-	return s.RotateAgent(ctx, FirstAdminName, ttl)
+	if given == "" {
+		return s.RotateAgent(ctx, FirstAdminName, ttl)
+	}
+	// The same credential, expired and never rotated away: renew it.
+	if _, err := s.SetExpiry(ctx, FirstAdminName, ttl); err != nil {
+		return "", err
+	}
+	return given, nil
+}
+
+// markFirstAdminTokenIfHeld records a supplied token as given out while an
+// agent holds it, which covers a start that created the admin but failed to
+// record the token.
+func (s *Service) markFirstAdminTokenIfHeld(ctx context.Context, rec firstAdminTokens, hash string) error {
+	s.mu.RLock()
+	_, held := s.byHash[hash]
+	s.mu.RUnlock()
+	if !held {
+		return nil
+	}
+	used, err := rec.FirstAdminTokenUsed(ctx, hash)
+	if err != nil || used {
+		return err
+	}
+	return rec.MarkFirstAdminToken(ctx, hash)
 }
 
 // ImportAgent adds an agent that already has a token hash, unless one of that

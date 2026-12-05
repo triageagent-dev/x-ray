@@ -378,3 +378,165 @@ func TestFirstAdmin_ExpiredAdminIsReissued(t *testing.T) {
 		t.Fatal("reissued token does not work")
 	}
 }
+
+const suppliedToken = "xat_supplied-by-a-mounted-secret-0123456789"
+
+func TestFirstAdmin_SuppliedTokenOnAFreshStore(t *testing.T) {
+	ctx := context.Background()
+	s, path := newSvc(t)
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if err != nil || tok != suppliedToken {
+		t.Fatalf("a fresh store must take the supplied token: %q %v", tok, err)
+	}
+	a, ok := s.Authenticate(ctx, suppliedToken)
+	if !ok || !a.Admin || !a.Allows("anything") || a.Name != FirstAdminName || a.Hash != HashToken(suppliedToken) {
+		t.Fatalf("first admin: %+v %v", a, ok)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), suppliedToken) {
+		t.Fatal("the token is stored in the file")
+	}
+}
+
+func TestFirstAdmin_WorkingAdminIgnoresTheSuppliedToken(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	if _, err := s.EnsureAdminWithToken(ctx, 0, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := s.RotateAgent(ctx, FirstAdminName, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A restart with the same file while the admin works.
+	if again, err := s.EnsureAdminWithToken(ctx, 0, suppliedToken); err != nil || again != "" {
+		t.Fatalf("a start with a working admin used the file: %q %v", again, err)
+	}
+	if _, ok := s.Authenticate(ctx, rotated); !ok {
+		t.Fatal("the rotated token stopped working after a start")
+	}
+	if _, ok := s.Authenticate(ctx, suppliedToken); ok {
+		t.Fatal("the file's token came back after a rotation")
+	}
+}
+
+func TestFirstAdmin_NeverRotatedAdminIsRenewedAfterExpiry(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if _, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if err != nil || tok != suppliedToken {
+		t.Fatalf("the same unrevoked token must be renewed: %q %v", tok, err)
+	}
+	if _, ok := s.Authenticate(ctx, suppliedToken); !ok {
+		t.Fatal("the renewed token does not work")
+	}
+}
+
+// rotatedAwayAndExpired leaves the store as a restart finds it after an operator
+// rotated agent admin away from the supplied token and every admin expired.
+func rotatedAwayAndExpired(t *testing.T) (*Service, string, func()) {
+	t.Helper()
+	ctx := context.Background()
+	s, path := newSvc(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if _, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateAgent(ctx, FirstAdminName, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	return s, path, func() { now = now.Add(time.Minute) }
+}
+
+func TestFirstAdmin_RotatedAwayAndExpiredFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	s, _, _ := rotatedAwayAndExpired(t)
+	tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+	if err == nil || tok != "" || !strings.Contains(err.Error(), "delete the agent") {
+		t.Fatalf("a rotated-away admin must refuse the start with the break-glass path: %q %v", tok, err)
+	}
+	if _, ok := s.Authenticate(ctx, suppliedToken); ok {
+		t.Fatal("the rotated-away token works again")
+	}
+}
+
+func TestFirstAdmin_DeletedAdminTakesANewSuppliedToken(t *testing.T) {
+	ctx := context.Background()
+	s, path, _ := rotatedAwayAndExpired(t)
+	// Break-glass: the cluster admin deletes the agent record (the last-admin
+	// guard is for the tools) and replaces the Secret; the pod restarts.
+	st := mustOpen(t, path)
+	if err := st.DeleteAgent(ctx, FirstAdminName); err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewService(st)
+	s2.now = s.now
+	if err := s2.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const fresh = "xat_a-new-secret-after-the-break-glass-0123456789"
+	tok, err := s2.EnsureAdminWithToken(ctx, time.Hour, fresh)
+	if err != nil || tok != fresh {
+		t.Fatalf("a new token must be accepted once the admin record is gone: %q %v", tok, err)
+	}
+	if a, ok := s2.Authenticate(ctx, fresh); !ok || !a.Admin {
+		t.Fatal("the new token does not work")
+	}
+	if _, ok := s2.Authenticate(ctx, suppliedToken); ok {
+		t.Fatal("the old token works")
+	}
+}
+
+func mustOpen(t *testing.T, path string) *SQLite {
+	t.Helper()
+	st, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+// A rotated-away admin, a second admin and then the deletion of agent admin
+// leave admin records that are all expired and none named admin: a restart must
+// not hand the file's token an all-tenant admin again.
+func TestFirstAdmin_DeletedAdminDoesNotReviveTheFileToken(t *testing.T) {
+	for _, rotate := range []bool{true, false} {
+		ctx := context.Background()
+		s, _ := newSvc(t)
+		now := time.Now()
+		s.now = func() time.Time { return now }
+		if _, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken); err != nil {
+			t.Fatal(err)
+		}
+		if rotate {
+			if _, err := s.RotateAgent(ctx, FirstAdminName, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.CreateAgent(ctx, "ops", []string{"*"}, true, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteAgent(ctx, FirstAdminName); err != nil {
+			t.Fatalf("a second admin exists, so the guard lets admin go: %v", err)
+		}
+		if err := s.DeleteAgent(ctx, "ops"); err == nil {
+			t.Fatal("the last admin record must stay, whatever its expiry: zero admin records is break-glass only")
+		}
+		now = now.Add(2 * time.Hour) // every admin has expired
+		tok, err := s.EnsureAdminWithToken(ctx, time.Hour, suppliedToken)
+		if err == nil || tok != "" || !strings.Contains(err.Error(), "delete the agent") {
+			t.Fatalf("rotate=%v: a deleted admin must refuse the start: %q %v", rotate, tok, err)
+		}
+		if _, ok := s.Authenticate(ctx, suppliedToken); ok {
+			t.Fatalf("rotate=%v: the file token is an admin again", rotate)
+		}
+	}
+}

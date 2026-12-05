@@ -1,7 +1,7 @@
 replicaCount: 1
 
 # Extra volumes and mounts for the xray container, rendered as given. They carry
-# a file the server reads, such as the hash of the first admin's token from a
+# a file the server reads, such as the first admin's token from a
 # Secret (see examples/values-snapshots-cells.yaml).
 # Deployment update strategy, rendered as given; empty = the Kubernetes default
 # (rolling). On a node with no room for a second pod, use {type: Recreate}.
@@ -14,6 +14,21 @@ extraVolumeMounts: []
 # (sweeps that delete expired memory, cell write-backs; ADR-068). On by itself
 # when replicaCount is above 1; set true to elect with a single replica.
 leaderElect: false
+
+# The first admin's token of `xray graph serve-snapshots` (ADR-069): the chart
+# generates a random Secret "<release>-first-admin" (key "token") once and keeps it
+# across upgrades, mounts it and passes --first-admin-token-file (see
+# examples/values-snapshots-cells.yaml). The server uses it only while the store
+# has no working admin; if `admin` was rotated or deleted away from it and every admin expired, the server
+# refuses to start (it prints nothing). Break-glass (ADR-069): delete the admin agent records
+# (cells: `kubectl get memorycells -l xray.triageagent.dev/store=agent`) and replace the Secret. existingSecret names a Secret of yours (key "token")
+# instead; the chart then renders no Secret but mounts yours. Only for
+# `xray graph serve-snapshots`; the Secret is kept on uninstall, so a reinstall
+# fails on it until it is deleted or adopted, and the token is also in the Helm
+# release record (helm get manifest).
+firstAdmin:
+  enabled: false
+  existingSecret: ""
 
 # The replica mesh (ADR-068): replicas share their counters, daily token spend,
 # logins, OAuth client registrations and authorization codes over mutual TLS, with

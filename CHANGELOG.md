@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **The first admin's token no longer goes to the log.** `xray graph serve-snapshots -first-admin-token-file` (or `$XRAY_FIRST_ADMIN_TOKEN_FILE`) names a file whose token the agent `admin` takes when the store has no working admin, and nothing is printed; while an admin works the file is ignored, so `agent_rotate` holds. The chart generates that token once as the Secret `<release>-first-admin` (`firstAdmin.enabled`, kept across upgrades; `firstAdmin.existingSecret` to bring your own). When no admin works and `admin` was rotated away from that token, the server refuses to start (it never falls back to a printed token); with no working admin the only way back is the break-glass path of ADR-069 (a cluster admin deletes the admin agent records and replaces the Secret). `admin` is created from the file only when the store holds no admin record at all and, on cells, has never given that token out, so a token rotated away stays dead even when two replicas delete the last two admins at once. Without the flag the token is still printed once, as before.
+
 ### Documentation
 - The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.
 

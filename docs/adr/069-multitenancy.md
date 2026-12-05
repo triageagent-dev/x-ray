@@ -180,6 +180,28 @@ must see exactly what the rule allows. A surface added later joins the table or 
   one at start: the agent `admin`, granted every tenant, with the default token lifetime. Its token is printed
   once to stderr (the pod's log in a cluster) and only its hash is stored. Every later start changes nothing
   while an admin works, so a token rotated or expired through the tools stays that way.
+  With `-first-admin-token-file` (the chart's generated Secret `<release>-first-admin`, kept across upgrades
+  with `lookup`) the admin takes that token instead and nothing is printed; the file is used only in the same
+  condition, so it never undoes a rotation. It fails closed: `admin` is created from the file only when the
+  store holds no agent with the admin flag at all (expired ones count) and, on cells, has never given that token
+  out, and renewed only while `admin` exists and still holds the file's token (the same credential). Every
+  other store with no working admin (`admin` rotated away, or deleted after a second admin was made) makes the
+  server refuse to start, printing nothing. On cells zero admin records can still happen: the last-admin guard
+  counts admins in each replica's copy, refreshed every 3 s, so two replicas can each delete one of the last two
+  admins. So the cells store keeps a MemoryCell per file token it gave out (label
+  `xray.triageagent.dev/store=first-admin`, outside `Version`, holding the token's SHA-256 like an agent cell),
+  and a token given out once is never given out again. A token rotated away before this record existed has none.
+  SQLite has one server per file, so it keeps no such record. Replicas of a fresh install start from the same file
+  at once: a start that fails reads the store again and decides once more, so an `admin` another replica has just
+  created from that file counts as a working admin, and a rotated-away token is still refused. Recovery: as
+  cluster admin, delete the agent records
+  of the admins and replace the Secret with a new token, then restart. On cells an agent is a MemoryCell named
+  `a-<sha256 prefix>`, found with `kubectl get memorycells -n <ns> -l xray.triageagent.dev/store=agent`
+  (the record is in `spec.data`); on SQLite, `xray graph agent-token -delete` honours the last-admin guard, so with the server stopped delete the
+  `admin=1` rows of `access_agents` (and their `access_grants`) directly.
+  The chart's Secret carries `helm.sh/resource-policy: keep`, so a reinstall fails on the leftover Secret until
+  it is deleted or adopted. The token is also in the Helm release record (`helm get manifest`), readable by
+  whoever can read Secrets in the namespace.
 - **Notes in a cluster are private cells.** Each note of `mem.<tenant>` is a `MemoryCell` with `scope:
   private`. Whoever can read MemoryCells in the namespace can still read them; that is the cluster's RBAC.
 - **Not built:** the main memory server (it does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant

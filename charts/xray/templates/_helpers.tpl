@@ -10,6 +10,12 @@ voice.contextTargetTokens), each appending one flag.
 {{- if or $mesh.enabled (gt (int (.Values.replicaCount | default 1)) 1) }}true{{- end -}}
 {{- end -}}
 
+{{/* The Secret holding the first admin's token, or empty when firstAdmin is off: the existing one, else the generated <release>-first-admin. */}}
+{{- define "xray.firstAdminSecret" -}}
+{{- $fa := .Values.firstAdmin | default dict -}}
+{{- if $fa.existingSecret }}{{ $fa.existingSecret }}{{- else if $fa.enabled }}{{ .Release.Name }}-first-admin{{- end -}}
+{{- end -}}
+
 {{- define "xray.containerArgs" -}}
 {{- toYaml .Values.args }}
 {{- if .Values.dev }}
@@ -24,6 +30,9 @@ voice.contextTargetTokens), each appending one flag.
 - --mesh-address=:{{ $mesh.port | default 8085 }}
 - --mesh-port={{ $mesh.port | default 8085 }}
 - --mesh-service={{ .Release.Name }}-mesh.{{ .Values.namespace }}.svc
+{{- end }}
+{{- if include "xray.firstAdminSecret" . }}
+- --first-admin-token-file=/etc/xray/first-admin/token
 {{- end }}
 {{- if .Values.voice.sessionResumption }}
 - --voice-session-resumption

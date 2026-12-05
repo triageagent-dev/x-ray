@@ -166,3 +166,15 @@ jobs:
         fi
         helm template xray charts/xray -n xray --set dev=true | grep -q -- '- --dev'
         helm template xray charts/xray -n xray --set github.secretName=github-oauth | grep -q GITHUB_CLIENT_ID
+        # The first admin's token (never printed): firstAdmin.enabled renders a 48-character
+        # Secret, mounts it and passes the flag; the default render has none of it.
+        # The render goes to a file, then grep reads the file: no pipe into grep -q.
+        helm template xray charts/xray -n xray --set firstAdmin.enabled=true > /tmp/fa-on.yaml
+        if ! grep -qE '^  token: [A-Za-z0-9+/=]{64}$' /tmp/fa-on.yaml; then
+          echo 'firstAdmin.enabled did not render a 48-character token' >&2
+          exit 1
+        fi
+        if ! grep -q 'first-admin-token-file=' /tmp/fa-on.yaml || ! grep -q 'secretName: xray-first-admin' /tmp/fa-on.yaml || grep -q first-admin /tmp/default.yaml; then
+          echo 'the first admin flag and mount must be wired when enabled, and absent by default' >&2
+          exit 1
+        fi

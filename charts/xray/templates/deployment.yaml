@@ -34,12 +34,17 @@ spec:
       # delivered in-band via MemoryCells (Data["graph"] → CellSyncer.AddSnapshotBytes),
       # so no /snapshots mount is needed. The server still builds the map registry
       # from --mental-maps-dir (empty dir is fine) and populates it from cells.
-      {{- if or (include "xray.mesh" .) .Values.extraVolumes }}
+      {{- if or (include "xray.mesh" .) (include "xray.firstAdminSecret" .) .Values.extraVolumes }}
       volumes:
         {{- if include "xray.mesh" . }}
         - name: mesh-tls
           secret:
             secretName: {{ .Release.Name }}-mesh-tls
+        {{- end }}
+        {{- if include "xray.firstAdminSecret" . }}
+        - name: first-admin
+          secret:
+            secretName: {{ include "xray.firstAdminSecret" . }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
@@ -56,11 +61,16 @@ spec:
           ports:
             {{- include "xray.containerPorts" . | nindent 12 }}
           # volumeMounts for OCI map image-volumes removed — see note above.
-          {{- if or (include "xray.mesh" .) .Values.extraVolumeMounts }}
+          {{- if or (include "xray.mesh" .) (include "xray.firstAdminSecret" .) .Values.extraVolumeMounts }}
           volumeMounts:
             {{- if include "xray.mesh" . }}
             - name: mesh-tls
               mountPath: /etc/xray/mesh-tls
+              readOnly: true
+            {{- end }}
+            {{- if include "xray.firstAdminSecret" . }}
+            - name: first-admin
+              mountPath: /etc/xray/first-admin
               readOnly: true
             {{- end }}
             {{- with .Values.extraVolumeMounts }}

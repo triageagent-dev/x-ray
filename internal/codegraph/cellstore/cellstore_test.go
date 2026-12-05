@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -253,5 +255,216 @@ func TestAccessOnCells_TheSameFlowsAsSQLite(t *testing.T) {
 	}
 	if a, ok := svc.Authenticate(ctx, tok); !ok || !a.Admin {
 		t.Fatal("first admin on cells does not authenticate")
+	}
+}
+
+func TestFirstAdminOnCells_FailsClosedWhenRotatedAwayAndTakesANewTokenAfterBreakGlass(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	open := func() *access.Service {
+		svc := access.NewService(NewAccess(c, "xray"))
+		if err := svc.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	const first, fresh = "xat_first-from-the-secret-0123456789", "xat_new-secret-after-break-glass-0123456789"
+	svc := open()
+	if tok, err := svc.EnsureAdminWithToken(ctx, time.Millisecond, first); err != nil || tok != first {
+		t.Fatalf("fresh cells: %q %v", tok, err)
+	}
+	if _, err := svc.RotateAgent(ctx, access.FirstAdminName, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // every admin has expired
+	// A restart: the rotated-away admin is expired, the file still holds the first token.
+	if tok, err := open().EnsureAdminWithToken(ctx, time.Hour, first); err == nil || tok != "" {
+		t.Fatalf("a rotated-away admin on cells must refuse the start: %q %v", tok, err)
+	}
+	// Break-glass: the cluster admin deletes the agent cell and replaces the Secret.
+	if err := NewAccess(c, "xray").DeleteAgent(ctx, access.FirstAdminName); err != nil {
+		t.Fatal(err)
+	}
+	svc = open()
+	if tok, err := svc.EnsureAdminWithToken(ctx, time.Hour, fresh); err != nil || tok != fresh {
+		t.Fatalf("a new token after the break-glass: %q %v", tok, err)
+	}
+	if a, ok := svc.Authenticate(ctx, fresh); !ok || !a.Admin {
+		t.Fatal("the new token does not work on cells")
+	}
+}
+
+func TestFirstAdminOnCells_DeletedAdminDoesNotReviveTheFileToken(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	open := func() *access.Service {
+		svc := access.NewService(NewAccess(c, "xray"))
+		if err := svc.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	const first = "xat_first-from-the-secret-0123456789"
+	svc := open()
+	if _, err := svc.EnsureAdminWithToken(ctx, time.Millisecond, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RotateAgent(ctx, access.FirstAdminName, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateAgent(ctx, "ops", []string{"*"}, true, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteAgent(ctx, access.FirstAdminName); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // every admin has expired
+	if tok, err := open().EnsureAdminWithToken(ctx, time.Hour, first); err == nil || tok != "" {
+		t.Fatalf("a deleted admin on cells must refuse the start: %q %v", tok, err)
+	}
+	if _, ok := open().Authenticate(ctx, first); ok {
+		t.Fatal("the file token is an admin again on cells")
+	}
+}
+
+// The cross-replica race on cells: two Services each delete one of two admins
+// before seeing the other's delete, so no admin cell is left; a restart must
+// not make the file's token an admin again.
+func TestFirstAdminOnCells_TwoReplicasDeletingBothAdminsDoNotReviveTheFileToken(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	open := func() *access.Service {
+		svc := access.NewService(NewAccess(c, "xray"))
+		if err := svc.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	const first = "xat_first-from-the-secret-0123456789"
+	a := open()
+	if _, err := a.EnsureAdminWithToken(ctx, time.Hour, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RotateAgent(ctx, access.FirstAdminName, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CreateAgent(ctx, "ops", []string{"*"}, true, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	b := open()
+	if err := a.DeleteAgent(ctx, access.FirstAdminName); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DeleteAgent(ctx, "ops"); err != nil {
+		t.Fatalf("replica b has not seen a's delete, so its guard passes: %v", err)
+	}
+	if as, _ := NewAccess(c, "xray").Agents(ctx); len(as) != 0 {
+		t.Fatalf("the race must leave no agent cell: %+v", as)
+	}
+	restart := open()
+	if tok, err := restart.EnsureAdminWithToken(ctx, time.Hour, first); err == nil || tok != "" {
+		t.Fatalf("the file's token was given out before and must not come back: %q %v", tok, err)
+	}
+	if _, ok := restart.Authenticate(ctx, first); ok {
+		t.Fatal("the file token is an admin again on cells")
+	}
+}
+
+// fakeClusterWith is a fake cluster whose calls go through funcs first.
+func fakeClusterWith(t *testing.T, funcs interceptor.Funcs) client.Client {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := mcell.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).Build(), funcs)
+}
+
+// Two replicas recording the same token at once: both read no cell, the second
+// create finds the first one's. Both must succeed, or a replica fails its start.
+func TestFirstAdminOnCells_TwoReplicasRecordingTheSameTokenBothSucceed(t *testing.T) {
+	ctx := context.Background()
+	c := fakeClusterWith(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if strings.HasPrefix(key.Name, "f-") {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "xray.triageagent.dev", Resource: "memorycells"}, key.Name)
+			}
+			return cl.Get(ctx, key, o, opts...)
+		},
+	})
+	h := access.HashToken("xat_first-from-the-secret-0123456789")
+	for i, replica := range []*Access{NewAccess(c, "xray"), NewAccess(c, "xray")} {
+		if err := replica.MarkFirstAdminToken(ctx, h); err != nil {
+			t.Fatalf("replica %d: %v", i, err)
+		}
+	}
+}
+
+// Two replicas of a fresh install create admin from the same file at once: both
+// read no agent cell, and the second create finds the first one's. The second
+// must start too, or a fresh install crash-loops a pod once.
+func TestFirstAdminOnCells_TwoReplicasCreatingAdminFromTheSameFileBothStart(t *testing.T) {
+	ctx := context.Background()
+	const first = "xat_first-from-the-secret-0123456789"
+	c := fakeClusterWith(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if strings.HasPrefix(key.Name, "a-") {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "xray.triageagent.dev", Resource: "memorycells"}, key.Name)
+			}
+			return cl.Get(ctx, key, o, opts...)
+		},
+	})
+	var replicas []*access.Service
+	for range 2 {
+		svc := access.NewService(NewAccess(c, "xray"))
+		if err := svc.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		replicas = append(replicas, svc)
+	}
+	for i, svc := range replicas {
+		if _, err := svc.EnsureAdminWithToken(ctx, time.Hour, first); err != nil {
+			t.Fatalf("replica %d: %v", i, err)
+		}
+		if a, ok := svc.Authenticate(ctx, first); !ok || !a.Admin {
+			t.Fatalf("replica %d: the file token does not open admin", i)
+		}
+	}
+}
+
+// A start that created admin but could not record its token (both of its tries)
+// fails, and the next start, which finds admin working with that token, records it.
+func TestFirstAdminOnCells_AFailedRecordIsMadeUpAtTheNextStart(t *testing.T) {
+	ctx := context.Background()
+	failures := 0
+	c := fakeClusterWith(t, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			if strings.HasPrefix(o.GetName(), "f-") && failures < 2 {
+				failures++
+				return apierrors.NewServiceUnavailable("etcd is away")
+			}
+			return cl.Create(ctx, o, opts...)
+		},
+	})
+	open := func() *access.Service {
+		svc := access.NewService(NewAccess(c, "xray"))
+		if err := svc.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	const first = "xat_first-from-the-secret-0123456789"
+	if tok, err := open().EnsureAdminWithToken(ctx, time.Hour, first); err == nil || tok != "" {
+		t.Fatalf("a start that could not record the token must fail: %q %v", tok, err)
+	}
+	st := NewAccess(c, "xray")
+	if used, _ := st.FirstAdminTokenUsed(ctx, access.HashToken(first)); used {
+		t.Fatal("precondition: the token is not recorded yet")
+	}
+	if tok, err := open().EnsureAdminWithToken(ctx, time.Hour, first); err != nil || tok != "" {
+		t.Fatalf("the restart finds admin working: %q %v", tok, err)
+	}
+	if used, err := st.FirstAdminTokenUsed(ctx, access.HashToken(first)); err != nil || !used {
+		t.Fatalf("the restart must record the token admin holds: %v %v", used, err)
 	}
 }
