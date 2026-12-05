@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-05
+
 ### Added
 - **A voice session can follow links between memory cells.** The voice tool `get_memory_context` is the MCP tool of the same name: from an anchor cell it returns the cells it reaches over links (same `anchor` and `max_depth`, 3 hops by default and 8 at most, shared cells only, bodies compressed like `search_memory`'s, at most 20 cells per answer with a `truncated` flag when more matched). A document assistant whose sections link to the next one (`precedes`) no longer has to guess neighbour ids. It follows `voiceConfig.enabledTools` like the other read tools.
 
