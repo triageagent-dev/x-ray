@@ -448,3 +448,26 @@ func TestRemoveNotesMap_RemovesRowsOfAMapThisProcessNeverLoaded(t *testing.T) {
 		t.Fatal("the deleted tenant's notes came back after a restart")
 	}
 }
+
+// A sweep that picked up the map before tenant_delete removed it must not
+// write the map's rows back when it flushes afterwards.
+func TestRemoveNotesMap_ASweepInFlightDoesNotBringTheRowsBack(t *testing.T) {
+	ctx := context.Background()
+	r, st, _ := storeRegistry(t, filepath.Join(t.TempDir(), "x.db"))
+	if _, err := r.Remember(ctx, "mem.acme", Note{Text: "alpha short-lived", Key: "short", TTL: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Remember(ctx, "mem.acme", Note{Text: "alpha kept", Key: "kept"}); err != nil {
+		t.Fatal(err)
+	}
+	e := r.entry("mem.acme") // the sweep holds this entry when the removal runs
+	if ok, err := r.RemoveNotesMap(ctx, "mem.acme"); err != nil || !ok {
+		t.Fatalf("remove: %v %v", ok, err)
+	}
+	if _, err := r.sweepExpired(ctx, e, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := st.Load(ctx, "mem.acme"); d != nil {
+		t.Fatalf("the sweep wrote a removed map back: %d files", len(d.Files))
+	}
+}

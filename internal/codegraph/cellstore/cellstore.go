@@ -100,6 +100,46 @@ func (n *Notes) list(ctx context.Context, sel client.ListOption) ([]mcell.Memory
 	}
 }
 
+// Versions hashes, per map, the names and resource versions of its note cells:
+// a write by any process moves its map's hash. It reads metadata only, so the
+// poll does not pull every note's text and vector.
+func (n *Notes) Versions(ctx context.Context) (map[string]string, error) {
+	parts := map[string][]string{}
+	cont := ""
+	for {
+		l := &metav1.PartialObjectMetadataList{}
+		l.SetGroupVersionKind(mcell.GroupVersion.WithKind("MemoryCellList"))
+		opts := []client.ListOption{client.InNamespace(n.ns), client.MatchingLabels{labelKind: "notes"}, client.Limit(500)}
+		if cont != "" {
+			opts = append(opts, client.Continue(cont))
+		}
+		if err := n.c.List(ctx, l, opts...); err != nil {
+			return nil, err
+		}
+		for _, c := range l.Items {
+			if m := c.Annotations[annMap]; m != "" {
+				parts[m] = append(parts[m], c.Name+"@"+c.ResourceVersion)
+			}
+		}
+		if cont = l.Continue; cont == "" {
+			break
+		}
+	}
+	out := make(map[string]string, len(parts))
+	for m, p := range parts {
+		out[m] = fmt.Sprintf("%x", hashParts(p))
+	}
+	return out, nil
+}
+
+// hashParts is an order-free hash of names and resource versions.
+func hashParts(parts []string) uint64 {
+	sort.Strings(parts)
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.Join(parts, "|")))
+	return h.Sum64()
+}
+
 func (n *Notes) Labels(ctx context.Context) ([]string, error) {
 	cells, err := n.list(ctx, client.MatchingLabels{labelKind: "notes"})
 	if err != nil {

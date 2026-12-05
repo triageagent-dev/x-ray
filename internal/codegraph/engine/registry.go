@@ -60,19 +60,26 @@ type projectEntry struct {
 // Registry holds every registered project and routes resolves to the right one.
 // It implements mcpserver.Resolver.
 type Registry struct {
-	mu          sync.RWMutex
-	entries     map[string]*projectEntry
-	embedder    index.Embedder
-	fingerprint EmbedFingerprint
-	fanout      int
-	ttl         time.Duration
-	writable    bool          // snapshot-dir is read-write: worked-copy edits flush to disk
-	snapshotDir string        // where a map created at runtime (Remember) is written; set by SetSnapshotDir
-	keys        SnapshotKeys  // opens encrypted snapshots, keeps them encrypted on flush; a recipient encrypts all writes (SetSnapshotKeys)
-	memoryTTL   time.Duration // lifetime of a note that names none; mcpserver.DefaultMemoryTTL unless SetMemoryTTL says otherwise, negative = never
-	notesStore  NotesStore    // when set, notes maps persist as rows here instead of in files (ADR-071)
-	sweepMu     sync.Mutex    // serializes expiry sweeps so two searches finding the same dead note rebuild once, not twice
-	logger      zerolog.Logger
+	mu           sync.RWMutex
+	entries      map[string]*projectEntry
+	embedder     index.Embedder
+	fingerprint  EmbedFingerprint
+	fanout       int
+	ttl          time.Duration
+	writable     bool                                         // snapshot-dir is read-write: worked-copy edits flush to disk
+	snapshotDir  string                                       // where a map created at runtime (Remember) is written; set by SetSnapshotDir
+	keys         SnapshotKeys                                 // opens encrypted snapshots, keeps them encrypted on flush; a recipient encrypts all writes (SetSnapshotKeys)
+	memoryTTL    time.Duration                                // lifetime of a note that names none; mcpserver.DefaultMemoryTTL unless SetMemoryTTL says otherwise, negative = never
+	notesStore   NotesStore                                   // when set, notes maps persist as rows here instead of in files (ADR-071)
+	notesLive    func(ctx context.Context, label string) bool // when set, a reload registers a map it does not hold only if this says its tenant is live (SetNotesLive)
+	notesLocksMu sync.Mutex
+	notesLocks   map[string]*sync.RWMutex // one per notes map (notesLock): Remember and Forget hold it shared; a reload from the notes store and RemoveNotesMap hold it exclusively
+	sweepMu      sync.Mutex               // serializes expiry sweeps so two searches finding the same dead note rebuild once, not twice
+	logger       zerolog.Logger
+
+	// notesSeen is each notes map's store version as last loaded by this process; guarded by seenMu.
+	seenMu    sync.Mutex
+	notesSeen map[string]string
 
 	// stats and searchStats are the registry's own two metrics surfaces (see
 	// stats.go and index/stats.go): routing/map-lifecycle counters owned

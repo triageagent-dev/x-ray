@@ -33,11 +33,14 @@ type repoState struct {
 // and NewIndexerFromSnapshot (parse-free load from a pre-built snapshot, pure Go).
 // The CGO-free static build uses only the snapshot path.
 type Indexer struct {
-	mu     sync.Mutex
-	repos  []*repoState
-	g      *graph.Graph
-	ix     *index.Index
-	logger zerolog.Logger
+	mu    sync.Mutex
+	repos []*repoState
+	// embedPending is set when a notes reload applied rows but its embed
+	// failed, so the next reload embeds even though the rows no longer differ.
+	embedPending bool
+	g            *graph.Graph
+	ix           *index.Index
+	logger       zerolog.Logger
 
 	// followSymlinks is the walk option NewIndexer was built with — carried on
 	// the Indexer (not just a NewIndexer-local var) so a later Reindex walks
