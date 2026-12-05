@@ -527,7 +527,7 @@ func compressToolResult(text, toolName string, limit int, logger zerolog.Logger)
 
 // compressItemRows is the shared {count, items:[{id,kind?,title,content,truncated?}],
 // common?} result builder for the memory-cell list tools (search_memory,
-// get_pinned_items, get_agent_notes). It lossy-compresses each row's content to
+// fetch_memory). It lossy-compresses each row's content to
 // the budget and factors uniform fields (ADR-038) — NO row dropping, every item
 // reaches the model; full content stays retrievable by id. extra is merged into
 // the top-level object (e.g. {"query": q} for search). It returns the serialized
@@ -634,12 +634,12 @@ func defUpsertMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHas
 	return voiceToolDef{
 		decl: &genai.FunctionDeclaration{
 			Name:        "upsert_memory",
-			Description: "Create or update a memory item. To update an existing private note, call get_agent_notes first to obtain the id, then pass it here. Omit id only when creating new. Only available to authorised users.",
+			Description: "Create or update a memory item. To update an existing private note, call list_memory(kind=\"note\") first to obtain the id, then pass it here. Omit id only when creating new. Only available to authorised users.",
 			Parameters: &genai.Schema{
 				Type:     genai.TypeObject,
 				Required: []string{"kind", "scope", "title", "content"},
 				Properties: map[string]*genai.Schema{
-					"id":         {Type: genai.TypeString, Description: "ID of the item to update. Must come from get_pinned_items or get_agent_notes — never from search_memory (search results may not contain the target item). Omit only when creating a brand new item."},
+					"id":         {Type: genai.TypeString, Description: "ID of the item to update. Must come from fetch_memory or list_memory — never from search_memory (search results may not contain the target item). Omit only when creating a brand new item."},
 					"kind":       {Type: genai.TypeString, Description: "One of: active_concern, operational_pattern, stable_fact, system_identity, event, note, recent_change, watch_item, hypothesis"},
 					"scope":      {Type: genai.TypeString, Description: "Scope: 'private' (personal note for this user) or 'public' (shared knowledge)"},
 					"title":      {Type: genai.TypeString, Description: "Short title for the item"},
@@ -692,7 +692,7 @@ func defDeleteMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHas
 				Type:     genai.TypeObject,
 				Required: []string{"id"},
 				Properties: map[string]*genai.Schema{
-					"id": {Type: genai.TypeString, Description: "ID of the note to delete (get it from get_agent_notes)"},
+					"id": {Type: genai.TypeString, Description: "ID of the note to delete (get it from list_memory with kind=\"note\")"},
 				},
 			},
 		},
