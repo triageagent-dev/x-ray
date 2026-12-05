@@ -39,7 +39,7 @@ rules:
   - apiGroups: ["xray.triageagent.dev"]
     resources: ["memorycells/status"]
     verbs: ["get", "update", "patch"]
-  {{- if or .Values.leaderElect (gt (int .Values.replicaCount) 1) }}
+  {{- if or .Values.leaderElect (include "xray.replicated" .) }}
   # --leader-elect (ADR-068): the Lease the replicas campaign for.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]

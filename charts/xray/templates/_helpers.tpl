@@ -4,10 +4,15 @@ flags by editing values.yaml. The only conditionals are the switches below
 (dev, voice.sessionResumption, voice.contextTriggerTokens and
 voice.contextTargetTokens), each appending one flag.
 */}}
+{{/* More than one replica of the memory server, the only one with --leader-elect and the mesh (ADR-068); `xray graph …` (serve, serve-snapshots) defines neither, so `args` must not contain the element `graph`. */}}
+{{- define "xray.replicated" -}}
+{{- if and (gt (int (.Values.replicaCount | default 1)) 1) (not (has "graph" .Values.args)) }}true{{- end -}}
+{{- end -}}
+
 {{/* The replica mesh (ADR-068): on by itself above one replica, or with mesh.enabled. dig-safe: an upgrade with --reuse-values may carry values that predate the key. */}}
 {{- define "xray.mesh" -}}
 {{- $mesh := .Values.mesh | default dict -}}
-{{- if or $mesh.enabled (gt (int (.Values.replicaCount | default 1)) 1) }}true{{- end -}}
+{{- if or $mesh.enabled (include "xray.replicated" .) }}true{{- end -}}
 {{- end -}}
 
 {{- define "xray.containerArgs" -}}
@@ -15,7 +20,7 @@ voice.contextTargetTokens), each appending one flag.
 {{- if .Values.dev }}
 - --dev
 {{- end }}
-{{- if or .Values.leaderElect (gt (int .Values.replicaCount) 1) }}
+{{- if or .Values.leaderElect (include "xray.replicated" .) }}
 - --leader-elect
 {{- end }}
 {{- if include "xray.mesh" . }}
