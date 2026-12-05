@@ -98,7 +98,7 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 		t.Fatal(err)
 	}
 	tok := map[string]string{"none": ""}
-	for _, k := range []string{"aa", "bb"} {
+	for _, k := range []string{"aa", "bb", "cc"} {
 		if _, err := svc.CreateTenant(ctx, k, "", ""); err != nil {
 			t.Fatal(err)
 		}
@@ -114,6 +114,7 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	mk("star", []string{"*"}, false)
 	mk("a", []string{"aa"}, false)
 	mk("b", []string{"bb"}, false)
+	mk("c", []string{"cc"}, false) // cc never writes: its memory map does not exist
 	st.Close()
 
 	args := []string{
@@ -494,4 +495,44 @@ func (l *feedLog) all() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return strings.Join(l.msgs, "\n")
+}
+
+// TestIsolation_FreshTenantErrors: on a tenant that has written nothing, its
+// memory map does not exist, so forget answers "no map named …" with the maps
+// it knows. That list is the caller's, never another tenant's memory; the same
+// holds for the plain /mcp before its notes map exists.
+func TestIsolation_FreshTenantErrors(t *testing.T) {
+	for _, requireToken := range []bool{true, false} {
+		e := isolationServer(t, requireToken)
+		seed(t, e)
+		tok := func(p string) string {
+			if requireToken {
+				return e.tok[p]
+			}
+			return ""
+		}
+		c, code := isoDial(t, e.url, "/mcp/t/cc", tok("c"))
+		if c == nil {
+			t.Fatalf("auth=%v: c on its own tenant: %d", requireToken, code)
+		}
+		for name, args := range map[string]map[string]any{
+			"forget qn":     {"qn": "mem.cc//note.md::x"},
+			"forget memory": {"project": "p", "name": "nothing"},
+		} {
+			out, _ := c.call("forget", args)
+			if strings.Contains(out, "mem.aa") || strings.Contains(out, "mem.bb") {
+				t.Errorf("auth=%v: %s on a fresh tenant names another tenant's map: %.300s", requireToken, name, out)
+			}
+		}
+		if requireToken {
+			continue // the plain /mcp is for an agent granted every tenant
+		}
+		p, code := isoDial(t, e.url, "/mcp", "")
+		if p == nil {
+			t.Fatalf("plain /mcp on a local open server: %d", code)
+		}
+		if out, _ := p.call("forget", map[string]any{"qn": "session//note.md::x"}); strings.Contains(out, "mem.") {
+			t.Errorf("plain /mcp forget names a tenant's memory map: %.300s", out)
+		}
+	}
 }

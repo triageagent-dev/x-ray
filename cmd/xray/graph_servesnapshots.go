@@ -353,10 +353,12 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	mux := http.NewServeMux()
 	// With tenancy on, the plain endpoint sees no tenant's memory.
 	var plain mcpserver.Resolver = reg
+	plainMemory := memory
 	if accessSvc != nil {
 		plain = scopedResolver{Registry: reg, visible: engine.TenantVisibility("")}
+		plainMemory = scopeMemory(memory, engine.TenantVisibility(""))
 	}
-	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: memory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
+	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: plainMemory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
 	if accessSvc != nil {
 		router := newTenantRouter(accessSvc, reg, memory, *skillsMap, logger)
 		// Local and open: no auth mode on a loopback address, so a client picks

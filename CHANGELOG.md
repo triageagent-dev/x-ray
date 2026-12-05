@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`forget` on a tenant with no notes yet no longer names other tenants' memory maps.** Its "no map named …; registered maps: …" error listed every map, `mem.<other>` included, because `remember` and `forget` ran without the caller's visibility rule (`cmd/xray/graph_tenants.go`). The same held for the plain `/mcp` before its notes map existed. The note store is now scoped per caller like the resolver, and the isolation suite probes a tenant that has written nothing.
+
 ### Documentation
 - The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.
 

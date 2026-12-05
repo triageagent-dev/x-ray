@@ -52,6 +52,36 @@ func (s scopedResolver) Metrics() map[string]any {
 	return scrubMetrics(s.Registry.Metrics(), s.visible)
 }
 
+// scopedMemory is the note store as one caller sees it. Remember and forget
+// name a map in their errors ("no map named …; registered maps: …"), so the
+// caller's visibility rule rides in the context there too, or a tenant whose
+// memory map does not exist yet would be told every other tenant's map.
+type scopedMemory struct {
+	mcpserver.Rememberer
+	visible func(label string) bool
+}
+
+func (s scopedMemory) Remember(ctx context.Context, label string, n mcpserver.Note) (mcpserver.Remembered, error) {
+	return s.Rememberer.Remember(engine.WithLabelFilter(ctx, s.visible), label, n)
+}
+
+func (s scopedMemory) Forget(ctx context.Context, label, qn string) (mcpserver.Forgotten, error) {
+	return s.Rememberer.Forget(engine.WithLabelFilter(ctx, s.visible), label, qn)
+}
+
+func (s scopedMemory) ForgetKey(ctx context.Context, label, key string) (mcpserver.Forgotten, error) {
+	return s.Rememberer.ForgetKey(engine.WithLabelFilter(ctx, s.visible), label, key)
+}
+
+// scopeMemory wraps m in visible; a nil store stays nil, so "memory is not
+// enabled" still answers when there is none.
+func scopeMemory(m mcpserver.Rememberer, visible func(string) bool) mcpserver.Rememberer {
+	if m == nil || visible == nil {
+		return m
+	}
+	return scopedMemory{Rememberer: m, visible: visible}
+}
+
 // parseTenants reads -tenants: a comma list of tenant keys.
 func parseTenants(s string) ([]string, error) {
 	seen := map[string]bool{}
@@ -188,7 +218,7 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key)},
 		Logger:      t.logger,
 		SkillsMap:   t.skillsMap,
-		Memory:      t.memory,
+		Memory:      scopeMemory(t.memory, engine.TenantVisibility(tenant.Key)),
 		MemoryMap:   engine.TenantMapLabel(tenant.Key),
 		MemoryFiles: &mcpserver.MemoryFiles{Sink: sink},
 	})
