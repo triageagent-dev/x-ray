@@ -581,27 +581,7 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 			b, _ := json.Marshal(map[string]any{"anchor": anchor, "items": []any{}, "message": "no cells matched anchor"})
 			return mcp.NewToolResultText(string(b)), nil
 		}
-		type row struct {
-			ID         string  `json:"id"`
-			Kind       string  `json:"kind"`
-			Subject    string  `json:"subject,omitempty"`
-			Title      string  `json:"title"`
-			Content    string  `json:"content"`
-			Confidence string  `json:"confidence,omitempty"`
-			IsAnchor   bool    `json:"is_anchor,omitempty"`
-			Score      float32 `json:"score,omitempty"`
-		}
-		var rows []row
-		var ids, kinds []string
-		for _, it := range anchors {
-			rows = append(rows, row{it.ID, it.Kind, it.Subject, it.Title, it.Content, it.Confidence, true, 0})
-			ids, kinds = append(ids, it.ID), append(kinds, it.Kind)
-		}
-		for _, a := range activated {
-			it := a.Item
-			rows = append(rows, row{it.ID, it.Kind, it.Subject, it.Title, it.Content, it.Confidence, false, a.Score})
-			ids, kinds = append(ids, it.ID), append(kinds, it.Kind)
-		}
+		rows, ids, kinds := contextRows(anchors, activated)
 		memory.PublishHit(ids, "", kinds)
 		logger.Debug().Str("anchor", anchor).Int("anchors", len(anchors)).Int("activated", len(activated)).Msg("mcp get_memory_context")
 		b, _ := json.MarshalIndent(map[string]any{"anchor": anchor, "count": len(rows), "items": rows}, "", "  ")
@@ -812,4 +792,33 @@ func stringList(v any) []string {
 func errJSON(msg string) string {
 	b, _ := json.Marshal(map[string]string{"error": msg})
 	return string(b)
+}
+
+// contextRow is one cell of a get_memory_context answer, shared by the MCP tool
+// and the voice tool of the same name.
+type contextRow struct {
+	ID         string  `json:"id"`
+	Kind       string  `json:"kind"`
+	Subject    string  `json:"subject,omitempty"`
+	Title      string  `json:"title"`
+	Content    string  `json:"content"`
+	Confidence string  `json:"confidence,omitempty"`
+	IsAnchor   bool    `json:"is_anchor,omitempty"`
+	Score      float32 `json:"score,omitempty"`
+	Truncated  bool    `json:"truncated,omitempty"`
+}
+
+// contextRows lists the anchor cells, then the activated ones by relevance, with
+// the ids and kinds of all of them for the hit event.
+func contextRows(anchors []*MemoryItem, activated []ScoredItem) (rows []contextRow, ids, kinds []string) {
+	for _, it := range anchors {
+		rows = append(rows, contextRow{ID: it.ID, Kind: it.Kind, Subject: it.Subject, Title: it.Title, Content: it.Content, Confidence: it.Confidence, IsAnchor: true})
+		ids, kinds = append(ids, it.ID), append(kinds, it.Kind)
+	}
+	for _, a := range activated {
+		it := a.Item
+		rows = append(rows, contextRow{ID: it.ID, Kind: it.Kind, Subject: it.Subject, Title: it.Title, Content: it.Content, Confidence: it.Confidence, Score: a.Score})
+		ids, kinds = append(ids, it.ID), append(kinds, it.Kind)
+	}
+	return rows, ids, kinds
 }
