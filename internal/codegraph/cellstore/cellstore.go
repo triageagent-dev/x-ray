@@ -80,39 +80,79 @@ func mapSelector(label string) client.MatchingLabels {
 	return client.MatchingLabels{labelKind: "notes", labelMap: sum(label)[:32]}
 }
 
-func (n *Notes) list(ctx context.Context, sel client.ListOption) ([]mcell.MemoryCell, error) {
-	var out []mcell.MemoryCell
+// pages lists the cells matching sel in pages, handing each page to visit,
+// which returns that page's continue token.
+func (n *Notes) pages(ctx context.Context, sel client.ListOption, limit int64, newList func() client.ObjectList, visit func(client.ObjectList) string) error {
 	cont := ""
 	for {
-		var l mcell.MemoryCellList
-		opts := []client.ListOption{client.InNamespace(n.ns), sel, client.Limit(200)}
+		l := newList()
+		opts := []client.ListOption{client.InNamespace(n.ns), sel, client.Limit(limit)}
 		if cont != "" {
 			opts = append(opts, client.Continue(cont))
 		}
-		if err := n.c.List(ctx, &l, opts...); err != nil {
-			return nil, err
+		if err := n.c.List(ctx, l, opts...); err != nil {
+			return err
 		}
-		out = append(out, l.Items...)
-		cont = l.Continue
-		if cont == "" {
-			return out, nil
+		if cont = visit(l); cont == "" {
+			return nil
 		}
 	}
 }
 
-func (n *Notes) Labels(ctx context.Context) ([]string, error) {
-	cells, err := n.list(ctx, client.MatchingLabels{labelKind: "notes"})
+func (n *Notes) list(ctx context.Context, sel client.ListOption) ([]mcell.MemoryCell, error) {
+	var out []mcell.MemoryCell
+	err := n.pages(ctx, sel, 200, func() client.ObjectList { return &mcell.MemoryCellList{} }, func(l client.ObjectList) string {
+		ml := l.(*mcell.MemoryCellList)
+		out = append(out, ml.Items...)
+		return ml.Continue
+	})
+	return out, err
+}
+
+// Versions hashes, per map, the names and resource versions of its note cells:
+// a write by any process moves its map's hash. It reads metadata only, so the
+// poll does not pull every note's text and vector.
+func (n *Notes) Versions(ctx context.Context) (map[string]string, error) {
+	parts := map[string][]string{}
+	newList := func() client.ObjectList {
+		l := &metav1.PartialObjectMetadataList{}
+		l.SetGroupVersionKind(mcell.GroupVersion.WithKind("MemoryCellList"))
+		return l
+	}
+	err := n.pages(ctx, client.MatchingLabels{labelKind: "notes"}, 500, newList, func(l client.ObjectList) string {
+		ml := l.(*metav1.PartialObjectMetadataList)
+		for _, c := range ml.Items {
+			if m := c.Annotations[annMap]; m != "" {
+				parts[m] = append(parts[m], c.Name+"@"+c.ResourceVersion)
+			}
+		}
+		return ml.Continue
+	})
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	for _, c := range cells {
-		if l := c.Annotations[annMap]; l != "" {
-			seen[l] = true
-		}
+	out := make(map[string]string, len(parts))
+	for m, p := range parts {
+		out[m] = fmt.Sprintf("%x", hashParts(p))
 	}
-	out := make([]string, 0, len(seen))
-	for l := range seen {
+	return out, nil
+}
+
+// hashParts is an order-free hash of names and resource versions.
+func hashParts(parts []string) uint64 {
+	sort.Strings(parts)
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.Join(parts, "|")))
+	return h.Sum64()
+}
+
+func (n *Notes) Labels(ctx context.Context) ([]string, error) {
+	v, err := n.Versions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(v))
+	for l := range v {
 		out = append(out, l)
 	}
 	sort.Strings(out)
@@ -364,10 +404,7 @@ func (a *Access) Version(ctx context.Context) (int64, error) {
 			parts = append(parts, c.Name+"@"+c.ResourceVersion)
 		}
 	}
-	sort.Strings(parts)
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(strings.Join(parts, "|")))
-	return int64(h.Sum64() >> 1), nil
+	return int64(hashParts(parts) >> 1), nil
 }
 
 func (a *Access) Tenants(ctx context.Context) ([]access.Tenant, error) {

@@ -302,6 +302,11 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		if err := reg.LoadStoredNotes(ctx); err != nil {
 			return nil, err
 		}
+		// Notes another replica writes reach this one; a no-op for a store with no version (SQLite).
+		// The watch stops when the server is closed or its build fails.
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		closers = append(closers, stopWatch)
+		go reg.WatchStoredNotes(watchCtx, 3*time.Second)
 		imports := splitList(*storeImport)
 		if len(imports) == 0 && *memoryMap != "" {
 			imports = []string{*memoryMap}
