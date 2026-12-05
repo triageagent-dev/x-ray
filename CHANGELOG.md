@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`/mcp/t/<tenant>` no longer tells a caller which tenant names exist.** A valid token got 401 for an existing tenant it was not granted and 404 for an unknown one; without `-require-token` even a request with no token saw 401 and 404 apart, because the router looked the tenant up before the token. The router now checks the token first: no token, or a wrong or expired one, gets 401 with the `Bearer` challenge on every tenant path, as `-require-token` already answers in front of it (RFC 6750); a valid token gets the same 404 for an unknown tenant and for one it is not granted (ADR-069, decision 7).
+
 ## [2.13.1] - 2026-12-05
 
 ### Changed
