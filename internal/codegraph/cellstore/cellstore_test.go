@@ -255,3 +255,166 @@ func TestAccessOnCells_TheSameFlowsAsSQLite(t *testing.T) {
 		t.Fatal("first admin on cells does not authenticate")
 	}
 }
+
+func TestRegistryOnCells_RemoveNotesMapDropsCellsOfAMapThisPodNeverLoaded(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	fp := engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}
+	log := zerologNop()
+
+	r1 := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, log)
+	r1.SetNotesStore(NewNotes(c, "xray"))
+	if _, err := r1.Remember(ctx, "mem.den", engine.Note{Text: "alpha lives in etcd", Key: "p/one"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another replica: it never loaded mem.den, and is asked to delete it.
+	r2 := engine.NewRegistry(panicEmb{}, fp, 1, 0, false, log)
+	st := NewNotes(c, "xray")
+	r2.SetNotesStore(st)
+	if ok, err := r2.RemoveNotesMap(ctx, "mem.den"); err != nil || ok {
+		t.Fatalf("remove: %v %v", ok, err)
+	}
+	if d, err := st.Load(ctx, "mem.den"); err != nil || d != nil {
+		t.Fatalf("cells remain: %+v %v", d, err)
+	}
+
+	// The tenant is created again and the pods restart: the map starts empty.
+	r3 := engine.NewRegistry(panicEmb{}, fp, 1, 0, false, log)
+	r3.SetNotesStore(NewNotes(c, "xray"))
+	if err := r3.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range r3.Labels() {
+		if l == "mem.den" {
+			t.Fatal("the deleted tenant's notes came back after a restart")
+		}
+	}
+}
+
+// Two replicas over the same cluster: a change on one must not be undone by a
+// change on the other before its copy catches up.
+func TestAccessOnCells_StaleReplicaDoesNotUndoARotation(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	a := access.NewService(NewAccess(c, "xray"))
+	b := access.NewService(NewAccess(c, "xray"))
+	_ = a.Load(ctx)
+	for _, k := range []string{"acme", "beta"} {
+		if _, err := a.CreateTenant(ctx, k, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, change := range map[string]func(*access.Service) error{
+		"grant":      func(s *access.Service) error { return s.Grant(ctx, "bot", "beta", false) },
+		"set expiry": func(s *access.Service) error { _, err := s.SetExpiry(ctx, "bot", time.Hour); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, err := a.CreateAgent(ctx, "bot", []string{"acme"}, false, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = a.DeleteAgent(ctx, "bot") })
+			if err := b.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := a.RotateAgent(ctx, "bot", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := change(b); err != nil { // b's copy still has the old hash
+				t.Fatal(err)
+			}
+			for _, s := range []*access.Service{a, b} {
+				if err := s.Load(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := s.Authenticate(ctx, old); ok {
+					t.Fatal("the token that was rotated away works again")
+				}
+				if _, ok := s.Authenticate(ctx, cur); !ok {
+					t.Fatal("the current token stopped working")
+				}
+			}
+		})
+	}
+}
+
+func TestAccessOnCells_UpdateRetriesOnConflict(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	st := NewAccess(c, "xray")
+	if err := st.PutAgent(ctx, access.Agent{Name: "bot", Hash: "h0", Tenants: []string{"acme"}}); err != nil {
+		t.Fatal(err)
+	}
+	raced := false
+	err := st.UpdateAgent(ctx, "bot", func(g *access.Agent) {
+		if !raced { // another replica writes between this read and this write
+			raced = true
+			_ = st.PutAgent(ctx, access.Agent{Name: "bot", Hash: "h1", Tenants: []string{"acme"}})
+		}
+		g.Tenants = append(g.Tenants, "beta")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ags, _ := st.Agents(ctx)
+	if len(ags) != 1 || ags[0].Hash != "h1" || len(ags[0].Tenants) != 2 {
+		t.Fatalf("the racing write was overwritten: %+v", ags)
+	}
+}
+
+// Deleting a tenant changes each agent granted it in place: a rotation another
+// replica makes between the agent list and the write is kept, so the old token
+// hash does not come back.
+func TestAccessOnCells_DeleteTenantKeepsAConcurrentRotation(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	if err := mcell.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	base := fake.NewClientBuilder().WithScheme(s).Build()
+	other := access.NewService(NewAccess(base, "xray"))
+	_ = other.Load(ctx)
+	for _, k := range []string{"acme", "beta"} {
+		if _, err := other.CreateTenant(ctx, k, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, err := other.CreateAgent(ctx, "bot", []string{"acme", "beta"}, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cur string
+	rotated := false
+	// The deleting replica lists the agents; right after, the other rotates bot.
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			err := cl.List(ctx, l, opts...)
+			if !rotated {
+				rotated = true
+				if cur, err = other.RotateAgent(ctx, "bot", 0); err != nil {
+					return err
+				}
+			}
+			return err
+		},
+	})
+	if err := NewAccess(c, "xray").DeleteTenant(ctx, "beta"); err != nil {
+		t.Fatal(err)
+	}
+	check := access.NewService(NewAccess(base, "xray"))
+	if err := check.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := check.Authenticate(ctx, old); ok {
+		t.Fatal("tenant_delete brought the rotated-away token back")
+	}
+	a, ok := check.Authenticate(ctx, cur)
+	if !ok {
+		t.Fatal("the rotated token stopped working")
+	}
+	if a.Allows("beta") || !a.Allows("acme") {
+		t.Fatalf("grants after delete: %v", a.Tenants)
+	}
+}

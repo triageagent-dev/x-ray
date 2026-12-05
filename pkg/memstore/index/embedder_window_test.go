@@ -144,3 +144,15 @@ func TestTruncateKey_CutsOnRuneBoundary(t *testing.T) {
 	}
 	assert.Equal(t, "abcde", c.truncateKey("abcdefgh"))
 }
+
+// The log preview of an over-cap or cut input ends on a whole character, so a
+// warning about Ukrainian or emoji text carries no broken character.
+func TestTruncate_LogPreviewCutsOnRuneBoundary(t *testing.T) {
+	for _, in := range []string{strings.Repeat("ї", 10), strings.Repeat("😀", 10)} {
+		got := strings.TrimSuffix(truncate(in, 5), "…")
+		assert.True(t, utf8.ValidString(got), "%q", got)
+		assert.LessOrEqual(t, len(got), 5)
+	}
+	assert.Equal(t, "abcde…", truncate("abcdefgh", 5))
+	assert.Equal(t, "abc", truncate("abc", 5))
+}

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **The first admin's token no longer goes to the log.** `xray graph serve-snapshots -first-admin-token-file` (or `$XRAY_FIRST_ADMIN_TOKEN_FILE`) names a file whose token the agent `admin` takes when the store has no working admin, and nothing is printed; while an admin works the file is ignored, so `agent_rotate` holds. The chart generates that token once as the Secret `<release>-first-admin` (`firstAdmin.enabled`, kept across upgrades; `firstAdmin.existingSecret` to bring your own). When no admin works and `admin` was rotated away from that token, the server refuses to start (it never falls back to a printed token); with no working admin the only way back is the break-glass path of ADR-069 (a cluster admin deletes the admin agent records and replaces the Secret). `admin` is created from the file only when the store holds no admin record at all and, on cells, has never given that token out, so a token rotated away stays dead even when two replicas delete the last two admins at once. Without the flag the token is still printed once, as before.
+
+### Changed
+- **The test that guards the voice model's text is exact.** The check added in 2.13.0 (#118) looked only at sentences containing a verb such as "call" or "use", so a removed tool name in any other sentence passed, and a memory kind in a sentence with such a verb failed. `TestVoiceModelText_NamesOnlyRegisteredTools` now checks every snake_case word in the model-visible text against the registered voice tools, their parameters and enum values, and the memory kinds, and rejects `get_pinned_items`, `get_agent_notes` and `get_memory_items`. No production code changes.
+
 ### Fixed
 - **A map cell or map file can no longer replace or drop a tenant's memory.** With a store, `mem.<tenant>` labels belong to the store: `AddSnapshotBytes`, `AddSnapshot` and `RemoveSnapshotByLabel` refuse them (`internal/codegraph/engine/registry.go`).
 - **A tenant endpoint no longer offers `update_code_graph`.** One tenant's agent could re-index the shared maps every tenant reads (`cmd/xray/graph_tenants.go`).
@@ -12,6 +18,12 @@
 - **Limits:** a 10 s header timeout and 2 min idle timeout on the server, a 1 MiB request body cap, and a 256 KiB cap on one note or memory.
 - **One bearer parser:** the tenant and admin endpoints accept the `Bearer` scheme in any case, like the outer layer. `-auth-token-file` with `-require-token` is refused at start instead of half-working.
 - A sync scan in flight when its tenant is deleted no longer recreates the tenant's memory map. A token whose hash two agents carry (a hand-made agent cell) authenticates as neither.
+- `tenant_delete` on `-store cells` drops the tenant from each agent in place, so a rotation another replica made at the same moment is kept and the old token does not work again (`internal/codegraph/cellstore`).
+- With more than one replica, `agent_rotate`, `agent_set_ttl` and `agent_grant` no longer write back a replica's stale copy of the agent record. A grant or an expiry change on one replica within the poll interval of a rotation on another used to restore the old token hash: the rotated-away token worked again and the new one stopped. The store now reads the record and writes it back in one step (a transaction in SQLite, the resource version in cells) and a change to an agent that no longer exists fails instead of creating it.
+- **A cell retired while `SeedAll` runs is no longer made active again by the list copy.** Since 2.13.0 (#133) `Store.Mirror` takes any unseen `resourceVersion` whatever its stamp, and `SeedAll` passed the `resourceVersion` of its list. A cell retired between the list and the mirror arrived as the stale list copy and came back `active`, at startup and when a replica takes the lease. `SeedAll` now mirrors list copies without a `resourceVersion`; only the reconcile, which reads the cell's latest cached state, passes it, so a GitOps restore still reaches the replicas. A cell retired during a start can still show as active until its own reconcile runs, as for any change made while the list is read.
+- `tenant_delete` removes the tenant's stored notes even when the serving pod never loaded its map. Before, notes written through another replica stayed in the store and came back to a tenant created again under the same key after a restart.
+- The chart with `replicaCount` above 1 no longer adds `--leader-elect`, the `--mesh-*` flags, the mesh Secret, the headless Service and the `leases` permission when it runs an `xray graph` mode (`serve`, `serve-snapshots`), which defines none of those flags and crash-looped on `flag provided but not defined: -leader-elect`. The memory server is unchanged.
+- The embedders' log lines show the input on a whole character. Since 2.13.0 the text sent to the embedder ends on a whole UTF-8 character, but the `text=` preview in the warning about a cut input was still cut on a byte, so Ukrainian or emoji text logged a broken last character.
 
 ### Security
 - `golang.org/x/net` 0.62.0 in both modules.

@@ -22,6 +22,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
@@ -329,6 +330,8 @@ type tenantJSON struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// agentJSON has the fields of access.Agent (the stored form differs only in
+// the tags), so the two convert directly and a new field breaks the build here.
 type agentJSON struct {
 	Name      string    `json:"name"`
 	Hash      string    `json:"hash"`
@@ -393,7 +396,7 @@ func (a *Access) Agents(ctx context.Context) ([]access.Agent, error) {
 		if err := decode(c, &j); err != nil {
 			return nil, err
 		}
-		out = append(out, access.Agent{Name: j.Name, Hash: j.Hash, Tenants: j.Tenants, Admin: j.Admin, CreatedAt: j.CreatedAt, ExpiresAt: j.ExpiresAt})
+		out = append(out, access.Agent(j))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -432,7 +435,35 @@ func (a *Access) PutTenant(ctx context.Context, t access.Tenant) error {
 }
 
 func (a *Access) PutAgent(ctx context.Context, g access.Agent) error {
-	return a.put(ctx, agentCell(g.Name), "agent", g.Name, agentJSON{Name: g.Name, Hash: g.Hash, Tenants: g.Tenants, Admin: g.Admin, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt})
+	return a.put(ctx, agentCell(g.Name), "agent", g.Name, agentJSON(g))
+}
+
+// UpdateAgent reads the agent's cell and writes it back with the resource
+// version it read, so a write that raced it makes the update conflict; it then
+// reads again and applies f to the newer record (client-go's retry, 5 tries).
+func (a *Access) UpdateAgent(ctx context.Context, name string, f func(*access.Agent)) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cell mcell.MemoryCell
+		if err := a.c.Get(ctx, client.ObjectKey{Namespace: a.ns, Name: agentCell(name)}, &cell); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("no agent %q", name)
+			}
+			return err
+		}
+		var j agentJSON
+		if err := decode(cell, &j); err != nil {
+			return err
+		}
+		g := access.Agent(j)
+		f(&g)
+		b, err := json.Marshal(agentJSON(g))
+		if err != nil {
+			return err
+		}
+		cell.Spec.Data = map[string]mcell.DataEntry{"record": {Bytes: b64(b), Mime: "application/json"}}
+		cell.Spec.UpdatedAt = now()
+		return a.c.Update(ctx, &cell)
+	})
 }
 
 func (a *Access) del(ctx context.Context, name string) error {
@@ -449,21 +480,28 @@ func (a *Access) DeleteTenant(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	for _, g := range agents {
+	drop := func(ts []string) ([]string, bool) {
 		var keep []string
 		changed := false
-		for _, t := range g.Tenants {
+		for _, t := range ts {
 			if t == key {
 				changed = true
 				continue
 			}
 			keep = append(keep, t)
 		}
-		if changed {
-			g.Tenants = keep
-			if err := a.PutAgent(ctx, g); err != nil {
-				return err
-			}
+		return keep, changed
+	}
+	for _, g := range agents {
+		if _, changed := drop(g.Tenants); !changed {
+			continue
+		}
+		// Change the agent in place, read fresh under a conflict retry: writing
+		// back the listed copy whole would undo a rotation or grant another
+		// replica made in between, and bring the old token hash back.
+		err := a.UpdateAgent(ctx, g.Name, func(cur *access.Agent) { cur.Tenants, _ = drop(cur.Tenants) })
+		if err != nil && !strings.Contains(err.Error(), "no agent") {
+			return err
 		}
 	}
 	return a.del(ctx, tenantCell(key))

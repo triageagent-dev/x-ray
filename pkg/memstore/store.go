@@ -576,7 +576,9 @@ func memorySpecsEqualIgnoringEmbedding(a, b memoryv1.MemoryCellSpec) bool {
 // sync loop its own writes. A cell older than the in-memory item never
 // clobbers it while that item holds a local change not yet written back. An
 // item that only mirrors the cluster takes a new cell version whatever its
-// stamp, so a GitOps restore of a retired cell reaches it. It returns true when
+// stamp, so a GitOps restore of a retired cell reaches it. The caller must set
+// Item.ResourceVersion only for a cell read in event order (a watch): a copy
+// taken earlier, such as a list, must leave it empty. It returns true when
 // in-memory state changed (a real external edit).
 func (s *Store) Mirror(item Item) bool {
 	if strings.TrimSpace(item.ID) == "" {

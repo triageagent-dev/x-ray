@@ -239,29 +239,33 @@ func TenantVisibility(tenant string) func(label string) bool {
 }
 
 // RemoveNotesMap drops a notes map held in the store: its rows go, and so does
-// the in-memory copy. It refuses a map that is not store-backed, so it cannot
-// delete a snapshot someone built.
+// the in-memory copy. The rows go whether or not this process loaded the map
+// (another replica may have served it). It refuses a resident map that is not
+// store-backed, so it cannot delete a snapshot someone built. It reports
+// whether the map was resident.
 func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, error) {
 	r.mu.Lock()
 	st := r.notesStore
 	e := r.entries[label]
-	if st == nil || e == nil {
+	if st == nil {
 		r.mu.Unlock()
 		return false, nil
 	}
-	e.mu.RLock()
-	stored := e.storeBacked
-	e.mu.RUnlock()
-	if !stored {
-		r.mu.Unlock()
-		return false, fmt.Errorf("map %q is not a notes map held in the store", label)
+	if e != nil {
+		e.mu.RLock()
+		stored := e.storeBacked
+		e.mu.RUnlock()
+		if !stored {
+			r.mu.Unlock()
+			return false, fmt.Errorf("map %q is not a notes map held in the store", label)
+		}
+		delete(r.entries, label)
 	}
-	delete(r.entries, label)
 	r.mu.Unlock()
 	if err := st.Delete(ctx, label); err != nil {
-		return true, err
+		return e != nil, err
 	}
-	return true, nil
+	return e != nil, nil
 }
 
 // ForgetMap drops a map from the registry without touching the store or any

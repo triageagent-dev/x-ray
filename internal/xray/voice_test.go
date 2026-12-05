@@ -20,6 +20,7 @@ import (
 	"google.golang.org/genai"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore"
 )
 
 // ── ConfigWatcher ─────────────────────────────────────────────────────────────
@@ -683,13 +684,28 @@ func TestVoiceModelText_NamesOnlyRegisteredTools(t *testing.T) {
 	_, errMsg := s.Upsert(context.Background(), "", "note", "private", "a note", "body", userHash, "", "", nil, nil)
 	require.Empty(t, errMsg)
 	texts = append(texts, (&VoiceManager{memory: s}).userRecall(userHash))
+
+	// Allowed snake_case words: the registered tool names, the parameter names
+	// and enum values of those tools, and the memory kinds of the vocabulary.
+	allowed := map[string]bool{}
+	for n := range registered {
+		allowed[n] = true
+	}
+	voc := memstore.BaseVocabulary()
+	for _, k := range append(append(append([]string(nil), voc.Writable...), voc.Searchable...), voc.Rejected...) {
+		allowed[k] = true
+	}
 	var addSchema func(sc *genai.Schema)
 	addSchema = func(sc *genai.Schema) {
 		if sc == nil {
 			return
 		}
 		texts = append(texts, sc.Description)
-		for _, p := range sc.Properties {
+		for _, e := range sc.Enum {
+			allowed[e] = true
+		}
+		for name, p := range sc.Properties {
+			allowed[name] = true
 			addSchema(p)
 		}
 		addSchema(sc.Items)
@@ -699,23 +715,17 @@ func TestVoiceModelText_NamesOnlyRegisteredTools(t *testing.T) {
 		addSchema(tl.decl.Parameters)
 	}
 
-	// Rule: in any sentence that tells the model to call or use something
-	// (call, calling, use, using, tool, invoke, "come from", "get it from"),
-	// every snake_case token (lowercase words joined by underscores) must be a
-	// registered tool. Sentences without such a verb are not checked, so memory
-	// kinds in a list ("One of: stable_fact, ...") and argument names do not
-	// match. A bare word like "goodbye" has no underscore and never matches.
-	sentenceRe := regexp.MustCompile(`[^.]+`)
-	callRe := regexp.MustCompile(`(?i)\b(call|calling|use|using|tool|invoke|come from|get it from)\b`)
-	nameRe := regexp.MustCompile(`\b[a-z]+(?:_[a-z]+)+\b`)
+	wordRe := regexp.MustCompile(`[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+`)
 	for _, text := range texts {
-		for _, sentence := range sentenceRe.FindAllString(text, -1) {
-			if !callRe.MatchString(sentence) {
-				continue
-			}
-			for _, name := range nameRe.FindAllString(sentence, -1) {
-				assert.True(t, registered[name], "model-visible text names %q, which is not a registered voice tool: %q", name, sentence)
-			}
+		for _, word := range wordRe.FindAllString(text, -1) {
+			assert.True(t, allowed[word], "model-visible text has %q, which is not a registered voice tool, a parameter of one, or a memory kind: %q", word, text)
+		}
+	}
+
+	// ADR-051 folded these into fetch_memory and list_memory.
+	for _, gone := range []string{"get_pinned_items", "get_agent_notes", "get_memory_items"} {
+		for _, text := range texts {
+			assert.NotContains(t, text, gone)
 		}
 	}
 }
