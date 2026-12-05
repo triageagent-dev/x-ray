@@ -375,6 +375,21 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 				logger.Warn().Str("map", l).Msg("memory of a deleted tenant removed from the store")
 			}
 		}
+		// Notes another replica writes reach this one, once the imports and removals above are done; a no-op for a store with no version (SQLite).
+		// The watch stops when the server is closed or its build fails.
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		closers = append(closers, stopWatch)
+		if accessSvc != nil {
+			reg.SetNotesLive(func(ctx context.Context, label string) bool {
+				key, ok := strings.CutPrefix(label, engine.TenantLabelPrefix)
+				if !ok {
+					return true
+				}
+				_, live := accessSvc.Tenant(ctx, key)
+				return live
+			})
+		}
+		go reg.WatchStoredNotes(watchCtx, 3*time.Second)
 		if registered == 0 {
 			registered = len(reg.Labels())
 		}

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`xray graph serve-snapshots -store cells`: a replica now sees notes another replica wrote, replaced or forgot (ADR-071).** Each replica loaded the notes maps once at start, so a second replica missed every change until it restarted. It now polls a per-map version of the note cells every 3 s, as the access records already do, and reloads only the maps that moved, changing only the notes that differ and reusing the stored vectors. A map this replica does not hold is registered only for a tenant it knows, so the rows a deleted tenant leaves until the next start never reach a new tenant of the same key. Each notes map has its own lock: the read and the swap wait for `remember`, `forget` and `tenant_delete` on that map only, so a reload never reverts one of them, and a write stuck in a slow embed holds up no other tenant. Notes that arrive without a vector are embedded after the swap. A map whose load or embed fails is logged and retried at the next poll; the others still reload. `tenant_delete` also waits for an expiry sweep in flight, which could otherwise write the removed tenant's notes back. Two replicas writing the same note at the same moment still end with the last write, as before, and a replica's first note in a tenant map it has not loaded yet can still delete a note another replica wrote within the last poll interval. The SQLite store (one replica) and a server with no store are unchanged.
+
 ## [2.13.1] - 2026-12-05
 
 ### Changed

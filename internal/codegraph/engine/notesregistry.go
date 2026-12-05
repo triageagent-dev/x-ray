@@ -9,8 +9,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
@@ -73,6 +77,12 @@ func (r *Registry) LoadStoredNotes(ctx context.Context) error {
 	r.mu.RUnlock()
 	if st == nil {
 		return nil
+	}
+	// Read before the rows: a write after this shows up as a moved version.
+	if seen, ok, err := r.notesVersions(ctx); ok && err == nil {
+		r.seenMu.Lock()
+		r.notesSeen = seen
+		r.seenMu.Unlock()
 	}
 	labels, err := st.Labels(ctx)
 	if err != nil {
@@ -238,12 +248,47 @@ func TenantVisibility(tenant string) func(label string) bool {
 	}
 }
 
+// errNotesNotLive is a reload of a map whose tenant this process does not know.
+var errNotesNotLive = errors.New("notes map of a tenant that is not live here")
+
+// SetNotesLive sets the check a reload makes before it registers a notes map
+// this process does not hold: a tenant's map is registered only while live
+// reports the tenant exists. Nil (the default) registers every map.
+func (r *Registry) SetNotesLive(live func(ctx context.Context, label string) bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.notesLive = live
+}
+
+// notesLock is the lock of one notes map. Each map has its own, so a write
+// stuck in its embed or a reload of one tenant's memory never holds up the
+// remember and forget of another.
+func (r *Registry) notesLock(label string) *sync.RWMutex {
+	k := strings.ToLower(strings.TrimSpace(label))
+	r.notesLocksMu.Lock()
+	defer r.notesLocksMu.Unlock()
+	if r.notesLocks == nil {
+		r.notesLocks = map[string]*sync.RWMutex{}
+	}
+	l := r.notesLocks[k]
+	if l == nil {
+		l = &sync.RWMutex{}
+		r.notesLocks[k] = l
+	}
+	return l
+}
+
 // RemoveNotesMap drops a notes map held in the store: its rows go, and so does
 // the in-memory copy. The rows go whether or not this process loaded the map
 // (another replica may have served it). It refuses a resident map that is not
 // store-backed, so it cannot delete a snapshot someone built. It reports
 // whether the map was resident.
 func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, error) {
+	nl := r.notesLock(label)
+	nl.Lock() // a reload that read the rows before this cannot register the map again
+	defer nl.Unlock()
+	r.sweepMu.Lock() // nor can a sweep in flight flush them back
+	defer r.sweepMu.Unlock()
 	r.mu.Lock()
 	st := r.notesStore
 	e := r.entries[label]
@@ -274,4 +319,206 @@ func (r *Registry) ForgetMap(label string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.entries, label)
+}
+
+// notesVersions reads the store's versions, or reports that it has none. A
+// store has them when it has a Versions method: a hash per map label that moves
+// when any process writes, replaces or removes one of its notes. The cell store
+// has it; the SQLite store serves a single replica, so it does not.
+func (r *Registry) notesVersions(ctx context.Context) (map[string]string, bool, error) {
+	r.mu.RLock()
+	v, ok := r.notesStore.(interface {
+		Versions(ctx context.Context) (map[string]string, error)
+	})
+	r.mu.RUnlock()
+	if !ok {
+		return nil, false, nil
+	}
+	cur, err := v.Versions(ctx)
+	return cur, true, err
+}
+
+// WatchStoredNotes reloads the notes maps another replica changed, polling the
+// store's versions every interval the way access.Service.Watch does for
+// tenants. It returns when ctx is done, or at once for a store with no version.
+func (r *Registry) WatchStoredNotes(ctx context.Context, every time.Duration) {
+	if _, ok, _ := r.notesVersions(ctx); !ok {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := r.ReloadStoredNotes(tctx); err != nil {
+				r.logger.Warn().Err(err).Msg("notes store: poll failed; retrying")
+			}
+			cancel()
+		}
+	}
+}
+
+// ReloadStoredNotes reloads every notes map whose version moved since it was
+// last read: a note another replica wrote or replaced appears, one it forgot
+// goes. A map that fails to load or to embed is logged and retried at the next
+// call; the others still reload. A resident map is changed in place, only where
+// notes differ, from the stored vectors. The read and the swap wait for
+// Remember, Forget, a map removal and a sweep in flight, and each of those waits
+// for them, so a reload never reverts a write of this process nor brings back a
+// map or note it removed. The embed of notes stored without a vector happens
+// after that, outside the map's notes lock (see reloadNotesMap).
+func (r *Registry) ReloadStoredNotes(ctx context.Context) error {
+	cur, ok, err := r.notesVersions(ctx)
+	if !ok {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("notes store: versions: %w", err)
+	}
+	r.seenMu.Lock()
+	seen := make(map[string]string, len(r.notesSeen))
+	for l, v := range r.notesSeen {
+		seen[l] = v
+		if _, held := cur[l]; !held {
+			cur[l] = "" // every note of it is gone: reload it as empty
+		}
+	}
+	r.seenMu.Unlock()
+	for label, ver := range cur {
+		if seen[label] == ver {
+			continue
+		}
+		if err := r.reloadNotesMap(ctx, label); errors.Is(err, errNotesNotLive) {
+			continue // not seen: registered once the tenant is live here
+		} else if err != nil {
+			r.logger.Warn().Err(err).Str("map", label).Msg("notes store: reload failed; retrying")
+			continue
+		}
+		r.seenMu.Lock()
+		if r.notesSeen == nil {
+			r.notesSeen = map[string]string{}
+		}
+		r.notesSeen[label] = ver
+		r.seenMu.Unlock()
+	}
+	return nil
+}
+
+// reloadNotesMap makes the in-memory map label equal to the store's rows. The
+// store read and the swap are one step under the map's notes lock: the cells store
+// writes a map as a diff against the rows it last read, so rows read but not
+// applied would make this pod's next write delete notes another replica wrote.
+// The embed of notes that came without a vector runs after the locks are
+// released, under the indexer's own lock.
+func (r *Registry) reloadNotesMap(ctx context.Context, label string) error {
+	ixr, err := r.swapStoredNotes(ctx, label)
+	if err != nil || ixr == nil {
+		return err
+	}
+	return ixr.embedPendingNotes(ctx)
+}
+
+// swapStoredNotes reads label's rows and applies them, under the map's notes
+// lock and sweepMu held exclusively. It returns the indexer whose new notes still need embedding.
+func (r *Registry) swapStoredNotes(ctx context.Context, label string) (*Indexer, error) {
+	nl := r.notesLock(label)
+	nl.Lock()
+	defer nl.Unlock()
+	r.sweepMu.Lock()
+	defer r.sweepMu.Unlock()
+	r.mu.RLock()
+	st, live := r.notesStore, r.notesLive
+	r.mu.RUnlock()
+	e := r.entry(label)
+	stored := false
+	if e != nil {
+		e.mu.RLock()
+		stored = e.storeBacked
+		e.mu.RUnlock()
+	}
+	if !stored && live != nil && !live(ctx, label) {
+		// A deleted tenant's rows stay in the store until the next start, and a
+		// write of another replica can put them back: register them only for a
+		// tenant this process knows, or a new tenant of the same key reads them.
+		return nil, errNotesNotLive
+	}
+	d, err := st.Load(ctx, label)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
+		d = &NotesData{}
+	}
+	if !stored { // a map another replica created, or a file the store now overrides
+		if len(d.Files) == 0 {
+			return nil, nil
+		}
+		return nil, r.registerStoredNotes(ctx, label, d)
+	}
+	if _, err := r.loadEntry(ctx, e); err != nil {
+		return nil, err
+	}
+	e.mu.RLock()
+	ixr := e.ixr
+	e.mu.RUnlock()
+	if ixr == nil {
+		return nil, nil
+	}
+	if err := ixr.applyNotes(*d); err != nil {
+		return nil, err
+	}
+	return ixr, nil
+}
+
+// applyNotes makes the map's notes equal d, touching only the notes that
+// differ, and seeds the stored vectors first so nothing is embedded again. A
+// note with no stored vector is embedded later by embedPendingNotes, outside
+// the notes locks.
+func (ixr *Indexer) applyNotes(d NotesData) error {
+	ixr.mu.Lock()
+	defer ixr.mu.Unlock()
+	if len(ixr.repos) != 1 {
+		return fmt.Errorf("notes map has %d repos, want 1", len(ixr.repos))
+	}
+	rs := ixr.repos[0]
+	changed := false
+	for rel, res := range d.Files {
+		if cur, ok := rs.files[rel]; !ok || !reflect.DeepEqual(cur, res) {
+			rs.files[rel] = res
+			changed = true
+		}
+	}
+	for rel := range rs.files {
+		if _, ok := d.Files[rel]; !ok {
+			delete(rs.files, rel)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	ixr.ix.LoadCache(d.Cache)
+	ixr.buildGraphLocked()
+	ixr.embedPending = true
+	return nil
+}
+
+// embedPendingNotes embeds the notes applyNotes left without a vector, under
+// the map's own lock only. On failure the map stays pending, so the next
+// reload embeds it even though its rows no longer differ.
+func (ixr *Indexer) embedPendingNotes(ctx context.Context) error {
+	ixr.mu.Lock()
+	defer ixr.mu.Unlock()
+	if !ixr.embedPending {
+		return nil
+	}
+	if err := ixr.ix.EmbedMissing(ctx); err != nil {
+		return fmt.Errorf("re-embed: %w", err)
+	}
+	ixr.embedPending = false
+	ixr.lastBuilt = time.Now()
+	return nil
 }

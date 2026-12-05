@@ -222,6 +222,9 @@ func (r *Registry) Remember(ctx context.Context, label string, n Note) (Remember
 		return Remembered{}, fmt.Errorf("text is required: a note with nothing in it cannot be found again")
 	}
 
+	nl := r.notesLock(label)
+	nl.RLock()
+	defer nl.RUnlock()
 	e := r.entry(label)
 	if e == nil {
 		created, err := r.createMemoryMap(ctx, label)
@@ -306,6 +309,9 @@ func (r *Registry) Forget(ctx context.Context, label, qn string) (Forgotten, err
 	if i := strings.Index(qn, "//"); i > 0 && !strings.EqualFold(qn[:i], label) {
 		return Forgotten{}, fmt.Errorf("forget removes only agent notes in map %q; %q is in map %q", label, qn, qn[:i])
 	}
+	nl := r.notesLock(label)
+	nl.RLock()
+	defer nl.RUnlock()
 	e := r.entry(label)
 	if e == nil {
 		return Forgotten{}, fmt.Errorf("no map named %q; registered maps: %s", label, strings.Join(r.LabelsVisible(ctx), ", "))
@@ -376,6 +382,9 @@ func (r *Registry) sweepExpired(ctx context.Context, e *projectEntry, now time.T
 	}
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
+	if r.entry(e.label) != e { // RemoveNotesMap took the map while this sweep waited; flushing would write it back
+		return 0, nil
+	}
 	dead = expiredRels(ixr.Graph(), now) // re-scan under the lock: a concurrent sweep may have taken them
 	if len(dead) == 0 {
 		return 0, nil
