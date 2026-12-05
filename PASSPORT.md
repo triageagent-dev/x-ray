@@ -8,16 +8,16 @@
 | Description | Agentic memory substrate for local and Kubernetes use: typed memory as `MemoryCell` custom resources, HNSW + keyword search, a code graph, an embedded web UI, MCP server, REST API, SSE stream and a Gemini Live voice WebSocket; `xray graph serve-snapshots` serves offline map snapshots plus per-tenant agent memory over MCP |
 | Repo | https://github.com/triageagent-dev/x-ray (public) |
 | Registry | ghcr.io/triageagent-dev/xray |
-| Version | v2.13.0 |
+| Version | v2.13.1 |
 | Go module | github.com/triageagent-dev/x-ray/v2 |
 | Helm chart | charts/xray, version 2.0.0, appVersion v2.0.0 |
 | CRD | xray.triageagent.dev/v1 `MemoryCell` (short name `mcell`, namespaced) |
 | Owner | triageagent-dev (GitHub organization) |
 | License | Apache-2.0 |
 | Passport date | 2026-12-04 |
-| Passport coverage | Rows on the snapshot server (`xray graph serve-snapshots`) verified at v2.13.0; rows on the main server (`xray serve`: voice, OAuth, REST, MCP) carried from the 2026-10-29 passport (v2.4.0) |
-| Audit status | No CRITICAL or HIGH code findings open; MEDIUM and LOW code findings open; scanner reports 1 HIGH in each Go module |
-| Code review | Findings open, none HIGH (2026-12-04, snapshot-server multitenancy; main server not re-reviewed) |
+| Passport coverage | Rows on the snapshot server (`xray graph serve-snapshots`) verified at v2.13.1; rows on the main server (`xray serve`: voice, OAuth, REST, MCP) carried from the 2026-10-29 passport (v2.4.0) |
+| Audit status | No CRITICAL, HIGH or MEDIUM code findings open in the snapshot server; LOW findings open; scanner reports no CRITICAL, HIGH or MEDIUM entry |
+| Code review | Snapshot-server multitenancy reviewed 2026-12-04 and its MEDIUM findings fixed in v2.13.1; main server not re-reviewed |
 
 ## 2. Classification
 
@@ -37,7 +37,7 @@
 | MCP authentication | Static shared bearer secret (Secret named by `--mcp-token-secret`), or OAuth 2.1 with PKCE S256, dynamic client registration, EdDSA JWT access tokens (`--mcp-oauth`); signing key and session HMAC key derived from the OAuth client secrets of the configured providers (GitHub, Entra, Google) |
 | MCP scopes | `xray:memory.read`, `xray:memory.write` |
 | Snapshot-server authentication | Agent bearer tokens (`xat_` + 32 random bytes, base64url) looked up by SHA-256 hash in the access store; token lifetime `-agent-token-ttl` default 90d (`never` allowed); browser sign-in at `/login` with a server-side session (random 32-byte id, in memory, 12 h) |
-| Snapshot-server modes | Open: loopback listen address and no `-require-token` (tenant chosen by path, no token). Auth: `-require-token` (every route needs an agent token except `/healthz`). Neither: non-loopback listen address with no `-require-token` (tenant paths need a token; plain routes follow `-auth-token-file`) |
+| Snapshot-server modes | Open: loopback listen address, no `-require-token` and no `-allowed-hosts` entry beyond this machine (tenant chosen by path, no token). Auth: `-require-token` (every route needs an agent token except `/healthz`). Neither: non-loopback listen address with no `-require-token` (tenant paths need a token; plain routes follow `-auth-token-file`) |
 | Tenancy model | Tenant key `^[a-z0-9][a-z0-9._-]{0,62}$`; tenant memory is the map `mem.<key>`; an agent holds a list of tenant keys or `*`; an agent has an admin flag; admin tools at `/mcp/admin` |
 | Tenant admin tools | `tenant_list`, `tenant_create`, `tenant_set_flush_dir`, `tenant_delete`, `agent_list`, `agent_create`, `agent_grant`, `agent_revoke_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete` |
 | First admin | Created at start when no unexpired admin agent exists: agent `admin`, tenants `*`, admin flag set; token printed once on stderr; only the hash is stored |
@@ -136,14 +136,12 @@
 
 | Ecosystem | Manifest | Components (SBOM) | CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN |
 |---|---|---|---|---|---|---|---|
-| Go | go.mod | 144 | 0 | 1 | 1 | 0 | 1 |
+| Go | go.mod | 144 | 0 | 0 | 0 | 0 | 1 |
 | npm | ui/package-lock.json | 203 | 0 | 0 | 0 | 0 | 0 |
-| Go (nested module) | adapters/adk/go.mod | 137 | 0 | 1 | 1 | 0 | 1 |
+| Go (nested module) | adapters/adk/go.mod | 137 | 0 | 0 | 0 | 0 | 1 |
 
 | Scan detail | Value |
 |---|---|
 | SBOM format | CycloneDX 1.6 (syft), `bin/sbom/` (not committed) |
-| Scanner | trivy (vuln scanner), 2026-12-04, offline run against the local vulnerability database dated 2026-12-02 |
-| HIGH entry | golang.org/x/net 0.61.0, CVE-2026-78661 (html package, denial of service; fixed in 0.62.0); `golang.org/x/net/html` is not in the compiled package set of either Go module (`go list -deps ./...`) |
-| MEDIUM entry | golang.org/x/net 0.61.0, CVE-2026-97045 (html package, cross-site scripting; fixed in 0.62.0); same package-set result |
+| Scanner | trivy (vuln scanner), 2026-12-05, offline run against the local vulnerability database dated 2026-12-02 |
 | UNKNOWN entry | golang.org/x/crypto 0.58.0, GO-2026-5932 (openpgp package); `golang.org/x/crypto/openpgp` is not in the compiled package set of either Go module |

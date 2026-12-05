@@ -2,13 +2,14 @@
 
 ## [Unreleased]
 
-### Added
-- **The first admin's token no longer goes to the log.** `xray graph serve-snapshots -first-admin-token-file` (or `$XRAY_FIRST_ADMIN_TOKEN_FILE`) names a file whose token the agent `admin` takes when the store has no working admin, and nothing is printed; while an admin works the file is ignored, so `agent_rotate` holds. The chart generates that token once as the Secret `<release>-first-admin` (`firstAdmin.enabled`, kept across upgrades; `firstAdmin.existingSecret` to bring your own). When no admin works and `admin` was rotated away from that token, the server refuses to start (it never falls back to a printed token); with no working admin the only way back is the break-glass path of ADR-069 (a cluster admin deletes the admin agent records and replaces the Secret). `admin` is created from the file only when the store holds no admin record at all and, on cells, has never given that token out, so a token rotated away stays dead even when two replicas delete the last two admins at once. Without the flag the token is still printed once, as before.
+## [2.13.1] - 2026-12-05
 
 ### Changed
 - **The test that guards the voice model's text is exact.** The check added in 2.13.0 (#118) looked only at sentences containing a verb such as "call" or "use", so a removed tool name in any other sentence passed, and a memory kind in a sentence with such a verb failed. `TestVoiceModelText_NamesOnlyRegisteredTools` now checks every snake_case word in the model-visible text against the registered voice tools, their parameters and enum values, and the memory kinds, and rejects `get_pinned_items`, `get_agent_notes` and `get_memory_items`. No production code changes.
 
 ### Fixed
+- **`forget` on a tenant with no notes yet no longer names other tenants' memory maps.** Its "no map named …; registered maps: …" error listed every map, `mem.<other>` included, because `remember` and `forget` ran without the caller's visibility rule (`cmd/xray/graph_tenants.go`). The same held for the plain `/mcp` before its notes map existed. The note store is now scoped per caller like the resolver, and the isolation suite probes a tenant that has written nothing.
+- **Review fixes:** `-store-import` of a tenant memory file works again; start-up flush directories are checked as one final set (`tenant=` clears one), and one directory spelled two ways (a link, another case on macOS) counts as one; the `MEMORY` name is refused on write only; a deleted tenant's memory is dropped on every replica and its rows at the next start; `-allowed-hosts` naming only this machine keeps local open mode; a refused map cell is not pulled again; memory files over 256 KiB are skipped, and skipped files are logged once.
 - **A map cell or map file can no longer replace or drop a tenant's memory.** With a store, `mem.<tenant>` labels belong to the store: `AddSnapshotBytes`, `AddSnapshot` and `RemoveSnapshotByLabel` refuse them (`internal/codegraph/engine/registry.go`).
 - **A tenant endpoint no longer offers `update_code_graph`.** One tenant's agent could re-index the shared maps every tenant reads (`cmd/xray/graph_tenants.go`).
 - **A store no longer opens writes on a public address.** With no token and no `-writable`, the plain `/mcp` offers no `remember` beyond loopback (`cmd/xray/graph_servesnapshots.go`).
@@ -27,7 +28,6 @@
 
 ### Security
 - `golang.org/x/net` 0.62.0 in both modules.
-- **`forget` on a tenant with no notes yet no longer names other tenants' memory maps.** Its "no map named …; registered maps: …" error listed every map, `mem.<other>` included, because `remember` and `forget` ran without the caller's visibility rule (`cmd/xray/graph_tenants.go`). The same held for the plain `/mcp` before its notes map existed. The note store is now scoped per caller like the resolver, and the isolation suite probes a tenant that has written nothing.
 
 ### Documentation
 - The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.
