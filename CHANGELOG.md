@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Documentation
+- **ADR-069 and ADR-071 name what was built.** ADR-069 says that `--tenant-grants-file`, `tenantGrants`, `--mcp-agent-tokens-secret` and `notes.<key>` do not exist, and ADR-071 no longer says the `sqlite` backend refuses `--leader-elect` (that flag and the replica mesh exist only in `xray serve`). The message for a store whose `admin` is not an admin gives the fix for each backend: `xray graph agent-token` with `-store-path`, `-name` and `-tenants` on SQLite, deleting that agent's MemoryCell on cells. The help of `-tenants`, `-require-token` and `-memory-flush-dir` says they need a store, `-store-path` or `-store cells`, as the server checks; it said `-store-path`.
+
 ## [2.13.1] - 2026-12-05
 
 ### Changed
