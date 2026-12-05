@@ -308,7 +308,7 @@ func (r *Registry) Forget(ctx context.Context, label, qn string) (Forgotten, err
 	}
 	e := r.entry(label)
 	if e == nil {
-		return Forgotten{}, fmt.Errorf("no map named %q; registered maps: %s", label, strings.Join(r.Labels(), ", "))
+		return Forgotten{}, fmt.Errorf("no map named %q; registered maps: %s", label, strings.Join(r.LabelsVisible(ctx), ", "))
 	}
 	res, err := r.load(ctx, e)
 	if err != nil {
@@ -490,7 +490,7 @@ func (r *Registry) createMemoryMap(ctx context.Context, label string) (*projectE
 	hasStore := r.notesStore != nil
 	r.mu.RUnlock()
 	if dir == "" && !hasStore {
-		return nil, fmt.Errorf("no map named %q and no snapshot dir to create it in; registered maps: %s", label, strings.Join(r.Labels(), ", "))
+		return nil, fmt.Errorf("no map named %q and no snapshot dir to create it in; registered maps: %s", label, strings.Join(r.LabelsVisible(ctx), ", "))
 	}
 
 	ixr, err := NewIndexerFromResults(ctx, label, "memory://"+label, nil, r.embedder, r.logger)

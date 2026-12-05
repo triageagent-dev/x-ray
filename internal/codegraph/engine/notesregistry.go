@@ -197,6 +197,17 @@ func WithLabelFilter(ctx context.Context, visible func(label string) bool) conte
 	return context.WithValue(ctx, labelFilterKey{}, visible)
 }
 
+// LabelsVisible is Labels as the caller in ctx may see them (WithLabelFilter).
+func (r *Registry) LabelsVisible(ctx context.Context) []string {
+	var out []string
+	for _, l := range r.Labels() {
+		if labelVisible(ctx, l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 func labelVisible(ctx context.Context, label string) bool {
 	if v, ok := ctx.Value(labelFilterKey{}).(func(string) bool); ok && v != nil {
 		return v(label)
