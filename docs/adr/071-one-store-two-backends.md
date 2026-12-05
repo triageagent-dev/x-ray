@@ -67,7 +67,8 @@ are the cluster backend. The same X-Ray binary runs both and picks one at start.
    files (the notes map and `ccmem`) and leaves every file in place. Nothing is deleted. The files are
    ignored once the database holds that map.
 10. **One writer.** SQLite has one writer, so a local server is one process. More than one replica uses the
-   `cells` backend and the mesh (ADR-068). The `sqlite` backend refuses to start with `--leader-elect`.
+   `cells` backend. `--leader-elect` and the replica mesh (ADR-068) exist only in `xray serve`, which has no SQLite
+   store; `serve-snapshots` has neither.
 
 ## Phases
 
@@ -87,7 +88,8 @@ are the cluster backend. The same X-Ray binary runs both and picks one at start.
 - A change builds a new graph: a reader that started before the swap finishes on the old graph, a reader
   after it sees the new one, and a failed build leaves the old one served.
 - The import of a real notes map reproduces every node and leaves the source file untouched.
-- `sqlite` with `--leader-elect` refuses to start.
+- Not built: `--leader-elect` is a flag of `xray serve` only, and `xray serve` has no `sqlite` store, so there is no
+  such combination to refuse.
 
 ## Consequences
 

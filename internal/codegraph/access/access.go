@@ -583,7 +583,7 @@ func (s *Service) ensureAdminWithToken(ctx context.Context, ttl time.Duration, g
 		return tok, nil
 	}
 	if !a.Admin {
-		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -admin`", FirstAdminName)
+		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -store-path <file> -name <other-name> -tenants '*' -admin` (SQLite store only)", FirstAdminName)
 	}
 	if given == "" {
 		return s.RotateAgent(ctx, FirstAdminName, ttl)

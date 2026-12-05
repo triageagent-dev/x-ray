@@ -105,15 +105,15 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	storeKind := fs.String("store", "", "where notes, tenants and agents live: sqlite (the file of -store-path, the default when it is set) or cells (MemoryCell objects in Kubernetes, in etcd, through the in-cluster config or the kubeconfig; no file, so maps come read-only from an OCI image volume as -snapshot-dir)")
 	storeNS := fs.String("store-namespace", "", "namespace of the cells with -store cells (default: this pod's namespace, else xray)")
 	storeImport := fs.String("store-import", "", "comma list of notes maps to copy from their .graph.gob.gz into -store-path on first start (default: the -memory-map; a lone dash means none). The files are read, never changed")
-	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs -store-path). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
+	tenantsFlag := fs.String("tenants", "", "comma list of tenants to create at start if missing (needs a store: -store-path or -store cells). Tenants are normally created while the server runs, with the admin endpoint /mcp/admin; this only seeds the store (ADR-069)")
 	grantsFile := fs.String("agent-grants-file", "", "import the agents of an earlier grants file (JSON: name, sha256 of the token, tenants) into the store at start, skipping any agent that exists. Agents are normally created with the admin endpoint or `xray graph agent-token`")
-	requireToken := fs.Bool("require-token", false, "auth mode: no route, MCP or UI, answers without an agent's bearer token except /healthz (needs -store-path). The plain /mcp and the UI need an agent granted every tenant; /mcp/t/<tenant> and /mcp/admin need a token here and are then checked against the tenant grant and the admin flag. A browser signs in at /login (the token in a POST body, never a URL; the cookie holds a session id)")
+	requireToken := fs.Bool("require-token", false, "auth mode: no route, MCP or UI, answers without an agent's bearer token except /healthz (needs a store: -store-path or -store cells). The plain /mcp and the UI need an agent granted every tenant; /mcp/t/<tenant> and /mcp/admin need a token here and are then checked against the tenant grant and the admin flag. A browser signs in at /login (the token in a POST body, never a URL; the cookie holds a session id)")
 	pullSecret := fs.String("registry-pull-secret", "", "with -store cells: a dockerconfigjson Secret in the store's namespace with the credentials for pulling a mental_map cell's graphRef artifact; empty = anonymous")
 	mapCellEvery := fs.Duration("map-cells-interval", 30*time.Second, "with -store cells: how often mental_map cells (inline graph or graphRef) are read to add, update and remove maps")
 	tokenTTL := fs.String("agent-token-ttl", "90d", "how long a new agent token lasts when its creator names no ttl: 90d, 24h, or never. Existing tokens keep the expiry they have")
 	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
 	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
-	flushDirs := fs.String("memory-flush-dir", "", "tenant=dir[,tenant=dir]: set where a tenant's memories are written as Claude Code's Markdown files, creating the tenant if missing (needs -store-path). The same can be set with the admin endpoint (ADR-070)")
+	flushDirs := fs.String("memory-flush-dir", "", "tenant=dir[,tenant=dir]: set where a tenant's memories are written as Claude Code's Markdown files, creating the tenant if missing (needs a store: -store-path or -store cells). The same can be set with the admin endpoint (ADR-070)")
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
 	keyPath := snapshotKeyFlag(fs)
 	recipient := snapshotRecipientFlag(fs)
@@ -401,7 +401,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		as, _ := accessSvc.Agents(ctx)
 		logger.Info().Int("tenants", len(ts)).Int("agents", len(as)).Msg("tenancy: tenant endpoints at /mcp/t/<tenant>, admin tools at /mcp/admin")
 		if len(as) == 0 {
-			logger.Warn().Msg("tenancy: no agents yet, so no token opens a tenant or the admin endpoint; create the first admin with `xray graph agent-token -admin`")
+			logger.Warn().Msg("tenancy: no agents yet, so no token opens a tenant or the admin endpoint; create the first admin with `xray graph agent-token -store-path <file> -name <name> -tenants '*' -admin` (SQLite store only)")
 		}
 	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
