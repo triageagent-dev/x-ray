@@ -198,29 +198,22 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 
 func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/mcp/t/"), "/")
-	if !access.ValidTenantKey(key) {
+	// The token is checked before the tenant is looked up, so a path that names
+	// no tenant costs the same work as one that does.
+	granted := t.open
+	if !t.open {
+		tok := ""
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			tok = strings.TrimSpace(auth[len("Bearer "):])
+		}
+		agent, ok := t.svc.Authenticate(r.Context(), tok)
+		granted = ok && agent.Allows(key)
+	}
+	tenant, known := t.svc.Tenant(r.Context(), key)
+	if !access.ValidTenantKey(key) || !known || !granted {
+		// An unknown tenant and a tenant the caller may not use are one 404, so a
+		// probe learns no tenant name (ADR-069, decision 7).
 		http.NotFound(w, r)
-		return
-	}
-	tenant, ok := t.svc.Tenant(r.Context(), key)
-	if !ok {
-		// An unknown tenant is 404 whatever the caller sent, so a probe learns nothing.
-		http.NotFound(w, r)
-		return
-	}
-	if t.open {
-		t.handlerFor(tenant).ServeHTTP(w, r)
-		return
-	}
-	auth := r.Header.Get("Authorization")
-	tok := ""
-	if strings.HasPrefix(auth, "Bearer ") {
-		tok = strings.TrimSpace(auth[len("Bearer "):])
-	}
-	agent, ok := t.svc.Authenticate(r.Context(), tok)
-	if !ok || !agent.Allows(key) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="x-ray"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	t.handlerFor(tenant).ServeHTTP(w, r)

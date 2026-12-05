@@ -288,6 +288,12 @@ func TestIsolation_AuthMode(t *testing.T) {
 			t.Errorf("%s on %s: status %d, want open=%v", x.principal, x.path, code, x.open)
 		}
 	}
+	// A tenant the caller may not use answers like one that does not exist, so
+	// a valid token learns no tenant name (ADR-069, decision 7).
+	_, unknown := isoDial(t, e.url, "/mcp/t/nosuch", e.tok["a"])
+	if _, ungranted := isoDial(t, e.url, "/mcp/t/bb", e.tok["a"]); unknown != 404 || ungranted != unknown {
+		t.Errorf("a on /mcp/t/bb: %d, on an unknown tenant: %d; want both 404", ungranted, unknown)
+	}
 
 	// What a tenant's agent sees on its own endpoint: its memory and the shared
 	// map, never the other tenant's, by any tool or argument.
