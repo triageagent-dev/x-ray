@@ -106,19 +106,22 @@ func parseFlushDirs(s string) (map[string]string, error) {
 	for _, pair := range splitList(s) {
 		t, dir, ok := strings.Cut(pair, "=")
 		t, dir = strings.TrimSpace(t), strings.TrimSpace(dir)
-		if !ok || t == "" || dir == "" {
-			return nil, fmt.Errorf("-memory-flush-dir: %q must be tenant=dir", pair)
+		if !ok || t == "" {
+			return nil, fmt.Errorf("-memory-flush-dir: %q must be tenant=dir (tenant= clears it)", pair)
 		}
 		if !access.ValidTenantKey(t) {
 			return nil, fmt.Errorf("-memory-flush-dir: %q is not a tenant key", t)
 		}
-		if !filepath.IsAbs(dir) {
+		if dir != "" && !filepath.IsAbs(dir) {
 			return nil, fmt.Errorf("-memory-flush-dir: %q is not an absolute path", dir)
 		}
 		if _, dup := out[t]; dup {
 			return nil, fmt.Errorf("-memory-flush-dir: tenant %q is listed twice", t)
 		}
-		out[t] = filepath.Clean(dir)
+		if dir != "" {
+			dir = filepath.Clean(dir)
+		}
+		out[t] = dir
 	}
 	return out, nil
 }
@@ -127,14 +130,17 @@ func parseFlushDirs(s string) (map[string]string, error) {
 // never removes, and running it twice changes nothing.
 func seedAccess(ctx context.Context, svc *access.Service, tenants []string, flush map[string]string, grantsFile string, logger zerolog.Logger) error {
 	for _, t := range tenants {
-		if err := svc.EnsureTenant(ctx, t, flush[t]); err != nil {
+		if err := svc.EnsureTenant(ctx, t, ""); err != nil {
 			return err
 		}
 	}
-	for t, dir := range flush {
-		if err := svc.EnsureTenant(ctx, t, dir); err != nil {
-			return err
-		}
+	// All flush directories at once: the overlap check sees the final set.
+	if err := svc.SeedFlushDirs(ctx, flush); err != nil {
+		return fmt.Errorf("-memory-flush-dir: %w", err)
+	}
+	if err := svc.FlushDirOverlap(); err != nil {
+		// A store from before overlaps were refused: say so, keep serving.
+		logger.Warn().Err(err).Msg("tenants share memory through their flush directories")
 	}
 	if grantsFile == "" {
 		return nil
@@ -308,9 +314,20 @@ func (m *syncManager) reconcile(ctx context.Context) {
 		return
 	}
 	want := map[string]string{}
+	live := map[string]bool{}
 	for _, t := range tenants {
+		live[t.Key] = true
 		if t.FlushDir != "" {
 			want[t.Key] = t.FlushDir
+		}
+	}
+	// A tenant deleted by another process or replica: stop serving its memory
+	// here. Only the registry entry goes; the store's rows are removed at the
+	// next start, when the tenants and notes are read in a safe order.
+	for _, l := range m.reg.Labels() {
+		if key, ok := strings.CutPrefix(l, engine.TenantLabelPrefix); ok && !live[key] {
+			m.reg.ForgetMap(l)
+			m.logger.Info().Str("map", l).Msg("memory of a deleted tenant no longer served")
 		}
 	}
 	m.mu.Lock()

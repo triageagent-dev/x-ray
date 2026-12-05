@@ -665,3 +665,75 @@ func TestServeSnapshots_RefusesStaticTokenWithAuthMode(t *testing.T) {
 		t.Fatalf("want a refusal, got %v", err)
 	}
 }
+
+// A tenant deleted elsewhere (another replica, another process) while its
+// memory was written back leaves rows in the store. The next start removes
+// them, and a running server stops serving the map (review of audit T14).
+func TestDeletedTenantMemoryGoesAtStartAndOnReconcile(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	snaps := filepath.Join(dir, "maps")
+	_ = os.MkdirAll(snaps, 0o700)
+	sharedSnapshot(t, snaps)
+	db := filepath.Join(dir, "x.db")
+	args := []string{"-snapshot-dir", snaps, "-addr", "127.0.0.1:8085", "-store-path", db, "-no-memory-import", "-log-level", "error",
+		"-embedding-endpoint", fakeEmbeddings(t), "-embedding-model", isoModel, "-embedding-dims", fmt.Sprint(isoDims), "-embedding-max-input-chars", "8192",
+		"-tenants", "zz"}
+	s1, err := buildServeSnapshots(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := httptest.NewServer(s1.handler)
+	c, code := isoDial(t, hs.URL, "/mcp/t/zz", "")
+	if c == nil {
+		t.Fatalf("dial: %d", code)
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "zz keeps this"}); isErr {
+		t.Fatalf("remember: %s", out)
+	}
+	// Another process deletes the tenant record only.
+	st, err := access.OpenSQLite(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := access.NewService(st)
+	if err := other.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.DeleteTenant(ctx, "zz"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	hs.Close()
+	s1.close()
+
+	// The next start removes the rows.
+	args2 := append([]string{}, args[:len(args)-2]...) // no -tenants zz this time
+	s2, err := buildServeSnapshots(ctx, args2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.close()
+	for _, l := range s2.reg.Labels() {
+		if l == "mem.zz" {
+			t.Fatal("the deleted tenant's memory was loaded again")
+		}
+	}
+	notes, err := engine.OpenSQLiteNotes(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notes.Close()
+	if d, err := notes.Load(ctx, "mem.zz"); err != nil || d != nil {
+		t.Fatalf("rows of the deleted tenant are still stored: %v %v", d != nil, err)
+	}
+}
+
+// -allowed-hosts that names only this machine keeps local open mode.
+func TestIsolation_LoopbackAllowedHostsStayOpen(t *testing.T) {
+	e := isolationServerAt(t, false, "127.0.0.1:8085", false, "-allowed-hosts", "localhost,127.0.0.1:8085,[::1]")
+	if c, code := isoDial(t, e.url, "/mcp/t/aa", ""); c == nil {
+		t.Errorf("a tenant path with loopback-only -allowed-hosts: %d", code)
+	}
+}

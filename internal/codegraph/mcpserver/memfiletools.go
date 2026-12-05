@@ -115,6 +115,9 @@ func rememberFile(ctx context.Context, d Deps, args map[string]any) (map[string]
 	if err := memfiles.ValidateName("name", name); err != nil {
 		return nil, err
 	}
+	if memfiles.IsIndexName(name) {
+		return nil, fmt.Errorf("name %q is reserved: MEMORY.md is the index", name)
+	}
 	text := strings.TrimSpace(argStr(args, "text"))
 	if text == "" {
 		return nil, fmt.Errorf("text is required")

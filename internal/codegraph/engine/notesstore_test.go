@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -368,9 +369,15 @@ func TestTenantMemoryLabelIsReservedToTheStore(t *testing.T) {
 	if err := os.WriteFile(file, gob("mem.gamma"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.AddSnapshot(file); err == nil {
-		t.Error("AddSnapshot registered a file under a tenant's label")
+	// At run time (the directory watcher) a mem.* file is refused.
+	if err := r.addSnapshotFile(file, false); !errors.Is(err, ErrReservedLabel) {
+		t.Errorf("the watcher registered a file under a tenant's label: %v", err)
 	}
+	// A watched file at a store-held map's path is removed: the map stays.
+	r.mu.Lock()
+	r.entries["mem.acme"].snapshotPath = file
+	r.mu.Unlock()
+	r.RemoveSnapshotByPath(file)
 	r.RemoveSnapshotByLabel("mem.acme")
 	res, err := r.Resolve(ctx, "mem.acme", "")
 	if err != nil || len(res) != 1 || res[0].Graph.Stats().Nodes != 1 {
@@ -379,5 +386,37 @@ func TestTenantMemoryLabelIsReservedToTheStore(t *testing.T) {
 	// An ordinary map still registers.
 	if err := r.AddSnapshotBytes(ctx, gob("shared")); err != nil {
 		t.Fatalf("an ordinary map: %v", err)
+	}
+}
+
+// -store-import copies a file-held tenant memory into the store at start-up,
+// and a mem.* file that is not imported is not served in its place.
+func TestStartupImport_TenantMemoryFile(t *testing.T) {
+	ctx := context.Background()
+	r0, dir, _ := memoryRegistry(t, true)
+	if _, err := r0.Remember(ctx, "mem.cc", Note{Text: "from the old file"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r0.Remember(ctx, "mem.zz", Note{Text: "not imported"}); err != nil {
+		t.Fatal(err)
+	}
+	r, _, _ := storeRegistry(t, filepath.Join(t.TempDir(), "x.db"))
+	for _, l := range []string{"mem.cc", "mem.zz"} {
+		if err := r.AddSnapshot(filepath.Join(dir, l+".graph.gob.gz")); err != nil {
+			t.Fatalf("start-up registration of %s: %v", l, err)
+		}
+	}
+	if err := r.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.ImportNotesFile(ctx, "mem.cc"); err != nil || !ok {
+		t.Fatalf("import mem.cc: %v %v", ok, err)
+	}
+	if got := r.DropUnstoredTenantMaps(); len(got) != 1 || got[0] != "mem.zz" {
+		t.Fatalf("dropped %v, want [mem.zz]", got)
+	}
+	res, err := r.Resolve(ctx, "mem.cc", "")
+	if err != nil || len(res) != 1 || res[0].Graph.Stats().Nodes != 1 {
+		t.Fatalf("mem.cc after import: %v %+v", err, res)
 	}
 }

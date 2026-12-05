@@ -47,13 +47,12 @@ func ValidateName(kind, s string) error {
 	if !re.MatchString(s) || strings.Contains(s, "..") {
 		return fmt.Errorf("%s %q is not a plain name: use letters, digits, '.', '_' and '-', no separator, no '..'", kind, s)
 	}
-	// MEMORY.md is the hand-curated index; a memory of that name (in any case,
-	// for a case-insensitive file system) would overwrite it (audit T7).
-	if kind == "name" && strings.EqualFold(s, "MEMORY") {
-		return fmt.Errorf("name %q is reserved: MEMORY.md is the index", s)
-	}
 	return nil
 }
+
+// IsIndexName reports whether a memory of this name would be the index file,
+// MEMORY.md, on a file system that ignores case (macOS by default).
+func IsIndexName(name string) bool { return strings.EqualFold(name, "MEMORY") }
 
 // NoLinks refuses a path below root that passes through a symbolic link: a
 // link planted in the memory directory would otherwise send a write, or a read,
@@ -122,6 +121,12 @@ func (w *Writer) Write(f File) error {
 	}
 	if err := ValidateName("name", f.Name); err != nil {
 		return err
+	}
+	// Writing a memory named MEMORY (any case) would overwrite the index
+	// (audit T7). Only writes are refused: an older such memory can still be
+	// removed.
+	if IsIndexName(f.Name) {
+		return fmt.Errorf("name %q is reserved: MEMORY.md is the index", f.Name)
 	}
 	if err := ValidateType(f.Type); err != nil {
 		return err

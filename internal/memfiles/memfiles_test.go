@@ -211,3 +211,20 @@ func TestWriterFor_OnePerDirectory(t *testing.T) {
 		t.Fatal("WriterFor must return the one Writer of a directory")
 	}
 }
+
+// An older memory named "memory" (valid on a case-sensitive file system) can
+// still be removed: only writing the name is refused (review of audit T7).
+func TestRemove_AnOlderMemoryNamedMemory(t *testing.T) {
+	dir := t.TempDir()
+	mem := filepath.Join(dir, "p", "memory")
+	if err := os.MkdirAll(mem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mem, "memory.md"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &Writer{Dir: dir}
+	if err := w.Remove("p", "memory"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+}

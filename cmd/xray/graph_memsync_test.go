@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,5 +194,47 @@ func TestMemorySync_DeletedTenantCleanupSurvivesCancel(t *testing.T) {
 	}
 	if d, err := st.Load(context.Background(), "mem.den"); err != nil || d != nil {
 		t.Fatalf("the deleted tenant's rows are still in the store: %v %v", d != nil, err)
+	}
+}
+
+// A running server stops serving the memory of a tenant another process
+// deleted: reconcile drops the map from the registry (review of audit T14).
+func TestReconcile_DropsDeletedTenantsMap(t *testing.T) {
+	ctx := context.Background()
+	m, _, reg := syncFixture(t)
+	if _, err := m.scan(ctx); err != nil { // creates mem.den
+		t.Fatal(err)
+	}
+	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := access.NewService(st) // no tenant "den": it was deleted elsewhere
+	if err := svc.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sm := &syncManager{reg: reg, svc: svc, logger: zerolog.Nop(), running: map[string]*runningSync{}}
+	sm.reconcile(ctx)
+	for _, l := range reg.Labels() {
+		if l == "mem.den" {
+			t.Fatal("reconcile kept serving a deleted tenant's memory")
+		}
+	}
+}
+
+// A memory file over the note cap is not read into the map (review of audit T9).
+func TestMemorySync_SkipsOversizedFiles(t *testing.T) {
+	ctx := context.Background()
+	m, mem, reg := syncFixture(t)
+	big := "---\nname: big\ndescription: d\nmetadata:\n  type: project\n---\n\n" + strings.Repeat("z", 300<<10) + "\n"
+	if err := os.WriteFile(filepath.Join(mem, "big.md"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := nodeOf(t, reg, "-Users-den-code-x/big"); body != "" {
+		t.Fatal("a 300 KiB memory file was read into the map")
 	}
 }

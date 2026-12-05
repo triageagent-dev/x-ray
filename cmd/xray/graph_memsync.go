@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,8 @@ type memorySync struct {
 	dir    string
 	sink   *memfiles.Writer
 	logger zerolog.Logger
+	// warned holds the paths already reported as skipped, so each is logged once.
+	warned map[string]bool
 	// alive reports whether the tenant still exists. A scan in flight when the
 	// tenant is deleted must not recreate its memory map (audit T14). nil = always.
 	alive func() bool
@@ -73,8 +76,8 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 			break // cancelled: still run the deleted-tenant cleanup below
 		}
 		base := filepath.Base(path)
-		if base == "MEMORY.md" {
-			continue
+		if base == "MEMORY.md" || memfiles.IsIndexName(strings.TrimSuffix(base, ".md")) {
+			continue // the index, in whatever case the file system gives it
 		}
 		project := filepath.Base(filepath.Dir(filepath.Dir(path)))
 		name := strings.TrimSuffix(base, ".md")
@@ -82,7 +85,13 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 			c.skipped++
 			continue
 		}
-		if memfiles.NoLinks(m.dir, project, "memory", base) != nil {
+		if err := memfiles.NoLinks(m.dir, project, "memory", base); err != nil {
+			m.skip(path, "a symbolic link: memory files are not read through links", err)
+			c.skipped++
+			continue
+		}
+		if st, err := os.Lstat(path); err == nil && st.Size() > mcpserver.MaxNoteBytes {
+			m.skip(path, fmt.Sprintf("larger than %d bytes, the cap on one memory", mcpserver.MaxNoteBytes), nil)
 			c.skipped++
 			continue
 		}
@@ -185,4 +194,16 @@ func (m *memorySync) run(ctx context.Context, interval time.Duration) {
 		case <-time.After(interval):
 		}
 	}
+}
+
+// skip logs a file the scan leaves out, once per path.
+func (m *memorySync) skip(path, why string, err error) {
+	if m.warned == nil {
+		m.warned = map[string]bool{}
+	}
+	if m.warned[path] {
+		return
+	}
+	m.warned[path] = true
+	m.logger.Warn().Err(err).Str("tenant", m.tenant).Str("file", path).Msg("memory sync: file skipped, " + why)
 }

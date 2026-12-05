@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/rs/zerolog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"strings"
 	"syscall"
 	"time"
 
@@ -140,7 +142,16 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	// accepted. -allowed-hosts means something other than this machine's own
 	// clients reaches the port (a reverse proxy, a tunnel), so the tenant path
 	// alone no longer names the caller (audit T6).
-	localOpen := !*requireToken && httpguard.IsLoopback(*addr) && len(accessCfg.AllowedHosts) == 0
+	var foreignHosts []string
+	for _, h := range accessCfg.AllowedHosts {
+		if !loopbackHost(h) {
+			foreignHosts = append(foreignHosts, h)
+		}
+	}
+	localOpen := !*requireToken && httpguard.IsLoopback(*addr) && len(foreignHosts) == 0
+	if !*requireToken && httpguard.IsLoopback(*addr) && !localOpen {
+		logger.Warn().Strs("allowedHosts", foreignHosts).Msg("tenancy: not local and open, because -allowed-hosts names hosts beyond this machine; tenant paths need an agent token and the UI hides tenant memory")
+	}
 
 	embedder, err := index.NewEmbedder(ctx, *endpoint, *model, *dims, *maxInputChars, logger)
 	if err != nil {
@@ -337,6 +348,31 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		for _, label := range imports {
 			if _, err := reg.ImportNotesFile(ctx, label); err != nil {
 				return nil, err
+			}
+		}
+		if dropped := reg.DropUnstoredTenantMaps(); len(dropped) > 0 {
+			logger.Warn().Strs("maps", dropped).Msg("snapshot files under tenant memory labels not served: a tenant's memory lives in the store (copy one in with -store-import)")
+		}
+		if accessSvc != nil {
+			// Memory of a tenant that no longer exists (deleted on another
+			// replica while a sync wrote it back) goes now. The tenants are
+			// read after the notes: a tenant is stored before its first note,
+			// so a note whose tenant is missing here is one whose tenant went.
+			if err := accessSvc.Load(ctx); err != nil {
+				return nil, err
+			}
+			for _, l := range reg.Labels() {
+				key, ok := strings.CutPrefix(l, engine.TenantLabelPrefix)
+				if !ok {
+					continue
+				}
+				if _, live := accessSvc.Tenant(ctx, key); live {
+					continue
+				}
+				if _, err := reg.RemoveNotesMap(ctx, l); err != nil {
+					return nil, fmt.Errorf("remove the memory of deleted tenant %q: %w", key, err)
+				}
+				logger.Warn().Str("map", l).Msg("memory of a deleted tenant removed from the store")
 			}
 		}
 		if registered == 0 {
@@ -570,4 +606,18 @@ func capBody(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// loopbackHost reports whether an -allowed-hosts entry (a host, with or without
+// a port) names this machine only: localhost or a loopback address.
+func loopbackHost(h string) bool {
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

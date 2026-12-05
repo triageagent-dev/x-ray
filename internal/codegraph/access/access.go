@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -370,17 +371,115 @@ func (s *Service) flushDirFree(key, dir string) error {
 		if k == key || t.FlushDir == "" {
 			continue
 		}
-		if dir == t.FlushDir || within(dir, t.FlushDir) || within(t.FlushDir, dir) {
+		if overlap(dir, t.FlushDir) {
 			return fmt.Errorf("flush_dir %q overlaps tenant %q's directory", dir, k)
 		}
 	}
 	return nil
 }
 
+// overlap reports whether a and b are one directory, or one holds the other,
+// however they are spelled: links are resolved, and on a file system that
+// ignores case (macOS, Windows by default) case is ignored too.
+func overlap(a, b string) bool {
+	a, b = canonDir(a), canonDir(b)
+	return a == b || within(a, b) || within(b, a)
+}
+
+func canonDir(d string) string {
+	if r, err := filepath.EvalSymlinks(d); err == nil {
+		d = r
+	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(d)); err == nil {
+		d = filepath.Join(parent, filepath.Base(d))
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		d = strings.ToLower(d)
+	}
+	return filepath.Clean(d)
+}
+
 // within reports whether dir is strictly inside parent; both are clean.
 func within(dir, parent string) bool {
 	rel, err := filepath.Rel(parent, dir)
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// SeedFlushDirs applies start-up flags: dirs maps a tenant to its flush
+// directory, "" clearing it; a missing tenant is created. The overlap check
+// runs on the final set (the store with every flag applied), so moving a
+// directory from one tenant to another, or swapping two, works in one start
+// whatever order the flags come in.
+func (s *Service) SeedFlushDirs(ctx context.Context, dirs map[string]string) error {
+	for k, d := range dirs {
+		if !tenantRE.MatchString(k) {
+			return fmt.Errorf("tenant %q is not a key", k)
+		}
+		if err := checkFlushDir(d); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.reloadDeferred(ctx)
+	final := map[string]string{}
+	for k, t := range s.tenants {
+		final[k] = t.FlushDir
+	}
+	for k, d := range dirs {
+		final[k] = d
+	}
+	if err := firstOverlap(final); err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(dirs))
+	for k := range dirs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		t, ok := s.tenants[k]
+		if !ok {
+			t = Tenant{Key: k, CreatedAt: time.Now().UTC()}
+		}
+		if ok && t.FlushDir == dirs[k] {
+			continue
+		}
+		t.FlushDir = dirs[k]
+		if err := s.store.PutTenant(ctx, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FlushDirOverlap reports two stored tenants whose flush directories overlap
+// (set before overlaps were refused), or nil.
+func (s *Service) FlushDirOverlap() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	final := map[string]string{}
+	for k, t := range s.tenants {
+		final[k] = t.FlushDir
+	}
+	return firstOverlap(final)
+}
+
+func firstOverlap(dirs map[string]string) error {
+	keys := make([]string, 0, len(dirs))
+	for k, d := range dirs {
+		if d != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for i, a := range keys {
+		for _, b := range keys[i+1:] {
+			if overlap(dirs[a], dirs[b]) {
+				return fmt.Errorf("tenants %q and %q have overlapping flush directories (%s, %s); clear one with %s= or tenant_set_flush_dir", a, b, dirs[a], dirs[b], b)
+			}
+		}
+	}
+	return nil
 }
 
 // DeleteTenant removes the tenant and every grant of it.

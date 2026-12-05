@@ -263,3 +263,11 @@ func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, erro
 	}
 	return true, nil
 }
+
+// ForgetMap drops a map from the registry without touching the store or any
+// file: the next start loads it again if the store still holds it.
+func (r *Registry) ForgetMap(label string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.entries, label)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -424,5 +425,58 @@ func TestDuplicateHash_AuthenticatesNeither(t *testing.T) {
 	}
 	if a, ok := s.Authenticate(context.Background(), "shared-token-shared-token"); ok {
 		t.Fatalf("a duplicated hash authenticated as %q", a.Name)
+	}
+}
+
+// Start-up flags are checked as one final set: a directory can move between
+// tenants or two can swap in one start, in any flag order (review of audit T8).
+func TestSeedFlushDirs_FinalSetDecides(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	if err := s.SeedFlushDirs(ctx, map[string]string{"den": "/srv/x", "b": "/srv/y"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/x"}); err == nil {
+		t.Fatal("cc took den's directory while den keeps it")
+	}
+	for i := 0; i < 20; i++ { // map order varies: every order must work
+		if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/x", "den": "", "b": "/srv/z"}); err != nil {
+			t.Fatalf("move /srv/x from den to cc: %v", err)
+		}
+		if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/z", "b": "/srv/x"}); err != nil {
+			t.Fatalf("swap: %v", err)
+		}
+		if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/x", "b": "/srv/z"}); err != nil {
+			t.Fatalf("swap back: %v", err)
+		}
+	}
+	if tt, _ := s.Tenant(ctx, "den"); tt.FlushDir != "" {
+		t.Errorf("den keeps %q", tt.FlushDir)
+	}
+}
+
+// One directory spelled two ways is still one directory: through a link, and
+// in another case on a file system that ignores case.
+func TestFlushDirs_SameDirectoryAnotherSpelling(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	real := filepath.Join(t.TempDir(), "Projects")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTenant(ctx, "a", "", real); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTenant(ctx, "b", "", link); err == nil {
+		t.Error("a link to tenant a's directory was accepted")
+	}
+	if runtime.GOOS == "darwin" {
+		if _, err := s.CreateTenant(ctx, "c", "", filepath.Join(filepath.Dir(real), "PROJECTS")); err == nil {
+			t.Error("tenant a's directory in another case was accepted")
+		}
 	}
 }
