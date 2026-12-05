@@ -47,6 +47,32 @@ func ValidateName(kind, s string) error {
 	if !re.MatchString(s) || strings.Contains(s, "..") {
 		return fmt.Errorf("%s %q is not a plain name: use letters, digits, '.', '_' and '-', no separator, no '..'", kind, s)
 	}
+	// MEMORY.md is the hand-curated index; a memory of that name (in any case,
+	// for a case-insensitive file system) would overwrite it (audit T7).
+	if kind == "name" && strings.EqualFold(s, "MEMORY") {
+		return fmt.Errorf("name %q is reserved: MEMORY.md is the index", s)
+	}
+	return nil
+}
+
+// NoLinks refuses a path below root that passes through a symbolic link: a
+// link planted in the memory directory would otherwise send a write, or a read,
+// to wherever it points (audit T7). Components that do not exist yet are fine.
+func NoLinks(root string, parts ...string) error {
+	p := root
+	for _, part := range parts {
+		p = filepath.Join(p, part)
+		st, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symbolic link; memory files are not written or read through links", p)
+		}
+	}
 	return nil
 }
 
@@ -82,6 +108,12 @@ func (w *Writer) Write(f File) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := NoLinks(w.Dir, f.Project, "memory", f.Name+".md"); err != nil {
+		return err
+	}
+	if err := NoLinks(w.Dir, f.Project, "memory", "MEMORY.md"); err != nil {
+		return err
+	}
 	dir := w.memDir(f.Project)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -103,6 +135,12 @@ func (w *Writer) Remove(project, name string) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := NoLinks(w.Dir, project, "memory", "MEMORY.md"); err != nil {
+		return err
+	}
+	if err := NoLinks(w.Dir, project, "memory", name+".md"); err != nil {
+		return err
+	}
 	dir := w.memDir(project)
 	if err := os.Remove(filepath.Join(dir, name+".md")); err != nil && !os.IsNotExist(err) {
 		return err

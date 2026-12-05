@@ -109,3 +109,39 @@ func TestMemorySync_ReadsFilesAddsEditsAndKeepsTheNewest(t *testing.T) {
 		t.Fatalf("index: %s", idx)
 	}
 }
+
+// A symlink in the memory directory is not read into the map: a file linked
+// from elsewhere, or a project directory that is a link (audit T7).
+func TestMemorySync_SkipsSymlinks(t *testing.T) {
+	ctx := context.Background()
+	m, mem, reg := syncFixture(t)
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(secret, []byte("outside secret text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(mem, "linked.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outside, "memory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "memory", "far.md"), []byte("far away text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(m.dir, "linkedproject")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := reg.ResolveMap(ctx, "mem.den")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range res.Graph.Nodes() {
+		if strings.Contains(n.Content, "outside secret") || strings.Contains(n.Content, "far away") {
+			t.Errorf("a linked file was read into the map: %v", n.Attrs)
+		}
+	}
+}

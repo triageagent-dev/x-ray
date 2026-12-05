@@ -114,7 +114,7 @@ func (r *Registry) registerStoredNotes(ctx context.Context, label string, d *Not
 	if err != nil {
 		return err
 	}
-	if err := r.AddSnapshotBytes(ctx, b); err != nil {
+	if err := r.addSnapshotBytes(ctx, b, true); err != nil {
 		return fmt.Errorf("register stored notes %s: %w", label, err)
 	}
 	r.mu.Lock()

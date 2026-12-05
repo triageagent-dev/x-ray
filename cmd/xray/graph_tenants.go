@@ -221,6 +221,7 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 		Memory:      scopeMemory(t.memory, engine.TenantVisibility(tenant.Key)),
 		MemoryMap:   engine.TenantMapLabel(tenant.Key),
 		MemoryFiles: &mcpserver.MemoryFiles{Sink: sink},
+		NoUpdate:    true,
 	})
 	t.handlers[tenant.Key] = cachedHandler{flushDir: tenant.FlushDir, h: h}
 	return h

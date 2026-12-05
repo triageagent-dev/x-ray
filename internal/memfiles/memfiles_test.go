@@ -144,3 +144,61 @@ func TestParse_ClaudeCodesOwnFilesAndPlainOnes(t *testing.T) {
 		t.Fatal("hash")
 	}
 }
+
+// A memory cannot be named MEMORY in any case: it would overwrite the index
+// (audit T7).
+func TestWrite_RefusesTheIndexName(t *testing.T) {
+	dir := t.TempDir()
+	w := &Writer{Dir: dir}
+	idx := filepath.Join(dir, "p", "memory", "MEMORY.md")
+	if err := w.Write(File{Project: "p", Name: "keep", Type: "project", Body: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(idx)
+	for _, n := range []string{"MEMORY", "memory", "Memory"} {
+		if err := w.Write(File{Project: "p", Name: n, Type: "project", Body: "overwrite"}); err == nil {
+			t.Errorf("a memory named %q was written", n)
+		}
+	}
+	if after, _ := os.ReadFile(idx); string(after) != string(before) {
+		t.Errorf("the index changed:\n%s", after)
+	}
+}
+
+// A symlink in the memory directory sends neither a write nor a delete to its
+// target (audit T7).
+func TestWrite_RefusesSymlinks(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	w := &Writer{Dir: dir}
+	// The project directory is a link out.
+	if err := os.Symlink(outside, filepath.Join(dir, "p")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(File{Project: "p", Name: "x", Type: "project", Body: "b"}); err == nil {
+		t.Error("wrote through a linked project directory")
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+		t.Errorf("files appeared outside the memory directory: %v", ents)
+	}
+	// The memory file is a link to a file outside.
+	target := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mem := filepath.Join(dir, "q", "memory")
+	if err := os.MkdirAll(mem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(mem, "y.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(File{Project: "q", Name: "y", Type: "project", Body: "b"}); err == nil {
+		t.Error("wrote over a linked memory file")
+	}
+	if err := NoLinks(dir, "q", "memory", "y.md"); err == nil {
+		t.Error("NoLinks passed a linked file")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the link's target changed: %q", b)
+	}
+}

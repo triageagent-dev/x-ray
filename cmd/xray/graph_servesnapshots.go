@@ -130,6 +130,11 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		return nil, err
 	}
 	accessCfg, err := access.configAuth(*addr, logger, *requireToken)
+	// Local and open: no auth mode, a loopback address, and no other Host
+	// accepted. -allowed-hosts means something other than this machine's own
+	// clients reaches the port (a reverse proxy, a tunnel), so the tenant path
+	// alone no longer names the caller (audit T6).
+	localOpen := !*requireToken && httpguard.IsLoopback(*addr) && len(accessCfg.AllowedHosts) == 0
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +270,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		// is reachable only from its own machine and shows every map; one open
 		// to the network with no sign-in hides every tenant's memory. The plain
 		// /mcp hides it in every case.
-		if !*requireToken && !httpguard.IsLoopback(*addr) {
+		if !*requireToken && !localOpen {
 			hideTenants = engine.TenantVisibility("")
 		}
 	}
@@ -273,6 +278,15 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	var memory mcpserver.Rememberer
 	if *memoryMap != "" && (*writable || store != nil) {
 		memory = reg
+	}
+	// The plain /mcp takes notes with a store only behind a credential or on
+	// loopback: a store alone must not open writes to anyone who can reach a
+	// public port (audit T5). -writable still opts in explicitly.
+	plainMemory := memory
+	if !*writable && !(*requireToken || accessCfg.Token != "" || localOpen) {
+		plainMemory = nil
+	}
+	if memory != nil {
 		logger.Info().Str("map", *memoryMap).Str("defaultTTL", mcpserver.FormatTTL(noteTTL)).Msgf("memory: notes map %q, default ttl %s", *memoryMap, mcpserver.FormatTTL(noteTTL))
 	} else if *memoryMap != "" {
 		logger.Info().Msg("remember disabled: snapshot dir is read-only (run with -writable to enable); recall still serves the notes map if it is shipped")
@@ -353,17 +367,16 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	mux := http.NewServeMux()
 	// With tenancy on, the plain endpoint sees no tenant's memory.
 	var plain mcpserver.Resolver = reg
-	plainMemory := memory
 	if accessSvc != nil {
 		plain = scopedResolver{Registry: reg, visible: engine.TenantVisibility("")}
-		plainMemory = scopeMemory(memory, engine.TenantVisibility(""))
+		plainMemory = scopeMemory(plainMemory, engine.TenantVisibility(""))
 	}
 	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: plainMemory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
 	if accessSvc != nil {
 		router := newTenantRouter(accessSvc, reg, memory, *skillsMap, logger)
 		// Local and open: no auth mode on a loopback address, so a client picks
 		// its tenant by path and needs no token. Anywhere else a token is checked.
-		router.open = !*requireToken && httpguard.IsLoopback(*addr)
+		router.open = localOpen
 		if router.open {
 			logger.Info().Msg("tenancy: local and open, a tenant is chosen by its path with no token (loopback, no -require-token)")
 		}

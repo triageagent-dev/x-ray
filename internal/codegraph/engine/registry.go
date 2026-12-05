@@ -160,6 +160,9 @@ func (r *Registry) AddSnapshot(path string) error {
 	if err := r.checkFingerprint(h, path); err != nil {
 		return err
 	}
+	if r.reservedLabel(h.Label) {
+		return fmt.Errorf("snapshot %s: map label %q is reserved for tenant memory", path, h.Label)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// A loaded entry backed by this very file keeps its worked copy: the write
@@ -221,9 +224,26 @@ func (r *Registry) AddSnapshot(path string) error {
 // arg, never by a bare query. A synthesis failure is non-fatal: the map still
 // registers and remains reachable by exact label.
 func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
+	return r.addSnapshotBytes(ctx, b, false)
+}
+
+// reservedLabel reports whether label belongs to the notes store: with a store,
+// mem.<tenant> is a tenant's memory, and no map file or map cell may register,
+// replace or remove it (ADR-069).
+func (r *Registry) reservedLabel(label string) bool {
+	r.mu.RLock()
+	hasStore := r.notesStore != nil
+	r.mu.RUnlock()
+	return hasStore && strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), TenantLabelPrefix)
+}
+
+func (r *Registry) addSnapshotBytes(ctx context.Context, b []byte, fromStore bool) error {
 	h, err := ReadSnapshotHeaderFromWith(bytes.NewReader(b), r.snapshotKeys())
 	if err != nil {
 		return err
+	}
+	if !fromStore && r.reservedLabel(h.Label) {
+		return fmt.Errorf("map label %q is reserved for tenant memory", h.Label)
 	}
 	if err := r.checkFingerprint(h, "<memory:"+h.Label+">"); err != nil {
 		return err
@@ -246,6 +266,9 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if e := r.entries[h.Label]; !fromStore && e != nil && e.storeBacked {
+		return fmt.Errorf("map %q is held by the notes store; a map cell cannot replace it", h.Label)
+	}
 	r.entries[h.Label] = &projectEntry{
 		label:         h.Label,
 		repoPath:      h.RepoPath,
@@ -267,7 +290,13 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 func (r *Registry) RemoveSnapshotByLabel(label string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.entries[label]; ok {
+	if e, ok := r.entries[label]; ok {
+		if e.storeBacked {
+			// A store-held map (a tenant's memory) leaves only through the
+			// store: a map cell that names it must not drop it.
+			r.logger.Warn().Str("project", label).Msg("not de-registered: the notes store holds this map")
+			return
+		}
 		delete(r.entries, label)
 		r.logger.Info().Str("project", label).Msg("de-registered snapshot")
 	}

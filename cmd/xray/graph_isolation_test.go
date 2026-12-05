@@ -81,6 +81,13 @@ type isoEnv struct {
 // it the server is local and open (loopback, tenant by path).
 func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	t.Helper()
+	return isolationServerAt(t, requireToken, "127.0.0.1:8085", true)
+}
+
+// isolationServerAt is isolationServer with the -addr the server believes it
+// listens on, which decides loopback rules; the test still serves it locally.
+func isolationServerAt(t *testing.T, requireToken bool, addr string, writable bool, extra ...string) isoEnv {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	dir := t.TempDir()
@@ -118,7 +125,7 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	st.Close()
 
 	args := []string{
-		"-snapshot-dir", snaps, "-addr", "127.0.0.1:8085", "-writable",
+		"-snapshot-dir", snaps, "-addr", addr,
 		"-store-path", db, "-no-memory-import", "-log-level", "error",
 		"-embedding-endpoint", fakeEmbeddings(t), "-embedding-model", isoModel,
 		"-embedding-dims", fmt.Sprint(isoDims), "-embedding-max-input-chars", "8192",
@@ -127,6 +134,10 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	if requireToken {
 		args = append(args, "-require-token")
 	}
+	if writable {
+		args = append(args, "-writable")
+	}
+	args = append(args, extra...)
 	s, err := buildServeSnapshots(ctx, args)
 	if err != nil {
 		t.Fatal(err)
@@ -534,5 +545,66 @@ func TestIsolation_FreshTenantErrors(t *testing.T) {
 		if out, _ := p.call("forget", map[string]any{"qn": "session//note.md::x"}); strings.Contains(out, "mem.") {
 			t.Errorf("plain /mcp forget names a tenant's memory map: %.300s", out)
 		}
+	}
+}
+
+// A tenant's agent cannot re-index the shared maps: update_code_graph is not
+// on a tenant endpoint, in either mode (audit T4).
+func TestIsolation_TenantHasNoUpdateCodeGraph(t *testing.T) {
+	for _, requireToken := range []bool{true, false} {
+		e := isolationServer(t, requireToken)
+		tok := ""
+		if requireToken {
+			tok = e.tok["a"]
+		}
+		c, code := isoDial(t, e.url, "/mcp/t/aa", tok)
+		if c == nil {
+			t.Fatalf("auth=%v: %d", requireToken, code)
+		}
+		if strings.Contains(c.toolsText(), "update_code_graph") {
+			t.Errorf("auth=%v: a tenant endpoint offers update_code_graph", requireToken)
+		}
+		if out, isErr := c.call("update_code_graph", map[string]any{"paths": []string{"README.md"}}); !isErr {
+			t.Errorf("auth=%v: update_code_graph ran on a tenant endpoint: %.200s", requireToken, out)
+		}
+	}
+}
+
+// A store does not open writes on a public address: with no token and no
+// -writable, the plain /mcp offers no remember or forget (audit T5).
+func TestIsolation_PublicNoTokenPlainMCPIsReadOnly(t *testing.T) {
+	e := isolationServerAt(t, false, "0.0.0.0:8085", false)
+	c, code := isoDial(t, e.url, "/mcp", "")
+	if c == nil {
+		t.Fatalf("plain /mcp: %d", code)
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "anyone can write"}); !isErr {
+		t.Errorf("remember on a public no-token server: %.200s", out)
+	}
+	// On loopback the same server takes notes, as before.
+	l := isolationServerAt(t, false, "127.0.0.1:8085", false)
+	lc, _ := isoDial(t, l.url, "/mcp", "")
+	if out, isErr := lc.call("remember", map[string]any{"text": "local note"}); isErr {
+		t.Errorf("remember on a loopback server with a store: %s", out)
+	}
+}
+
+// A loopback server that also accepts another Host (a reverse proxy in front of
+// it) is not local and open: a tenant path needs a token, and the UI and the
+// plain /mcp hide tenant memory (audit T6).
+func TestIsolation_LoopbackBehindAProxyIsNotOpen(t *testing.T) {
+	e := isolationServerAt(t, false, "127.0.0.1:8085", false, "-allowed-hosts", "xray.example.com")
+	if c, code := isoDial(t, e.url, "/mcp/t/aa", ""); c != nil {
+		t.Errorf("a tenant path with no token behind -allowed-hosts: %d", code)
+	}
+	if _, body := httpGet(t, e.url, "/projects", ""); strings.Contains(body, "mem.") {
+		t.Errorf("/projects names tenant memory behind -allowed-hosts: %.300s", body)
+	}
+	c, code := isoDial(t, e.url, "/mcp", "")
+	if c == nil {
+		t.Fatalf("plain /mcp: %d", code)
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "via the proxy"}); !isErr {
+		t.Errorf("remember with no token behind -allowed-hosts: %.200s", out)
 	}
 }

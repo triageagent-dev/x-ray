@@ -77,6 +77,10 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 			c.skipped++
 			continue
 		}
+		if memfiles.NoLinks(m.dir, project, "memory", base) != nil {
+			c.skipped++
+			continue
+		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			c.skipped++
