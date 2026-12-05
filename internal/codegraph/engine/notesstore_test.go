@@ -418,5 +418,30 @@ func TestStartupImport_TenantMemoryFile(t *testing.T) {
 	res, err := r.Resolve(ctx, "mem.cc", "")
 	if err != nil || len(res) != 1 || res[0].Graph.Stats().Nodes != 1 {
 		t.Fatalf("mem.cc after import: %v %+v", err, res)
+func TestRemoveNotesMap_RemovesRowsOfAMapThisProcessNeverLoaded(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	r1, _, _ := storeRegistry(t, db)
+	if _, err := r1.Remember(ctx, "mem.acme", Note{Text: "alpha acme note"}); err != nil {
+		t.Fatal(err)
+	}
+	// Another replica on the same store: it never loaded mem.acme.
+	r2, st, _ := storeRegistry(t, db)
+	if r2.entry("mem.acme") != nil {
+		t.Fatal("the second registry must not hold the map")
+	}
+	if ok, err := r2.RemoveNotesMap(ctx, "mem.acme"); err != nil || ok {
+		t.Fatalf("remove: %v %v", ok, err)
+	}
+	if d, _ := st.Load(ctx, "mem.acme"); d != nil {
+		t.Fatalf("rows remain: %+v", d)
+	}
+	// The tenant is created again and the pods restart: the map starts empty.
+	r3, _, _ := storeRegistry(t, db)
+	if err := r3.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r3.entry("mem.acme") != nil {
+		t.Fatal("the deleted tenant's notes came back after a restart")
 	}
 }

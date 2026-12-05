@@ -255,3 +255,39 @@ func TestAccessOnCells_TheSameFlowsAsSQLite(t *testing.T) {
 		t.Fatal("first admin on cells does not authenticate")
 	}
 }
+
+func TestRegistryOnCells_RemoveNotesMapDropsCellsOfAMapThisPodNeverLoaded(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	fp := engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}
+	log := zerologNop()
+
+	r1 := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, log)
+	r1.SetNotesStore(NewNotes(c, "xray"))
+	if _, err := r1.Remember(ctx, "mem.den", engine.Note{Text: "alpha lives in etcd", Key: "p/one"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another replica: it never loaded mem.den, and is asked to delete it.
+	r2 := engine.NewRegistry(panicEmb{}, fp, 1, 0, false, log)
+	st := NewNotes(c, "xray")
+	r2.SetNotesStore(st)
+	if ok, err := r2.RemoveNotesMap(ctx, "mem.den"); err != nil || ok {
+		t.Fatalf("remove: %v %v", ok, err)
+	}
+	if d, err := st.Load(ctx, "mem.den"); err != nil || d != nil {
+		t.Fatalf("cells remain: %+v %v", d, err)
+	}
+
+	// The tenant is created again and the pods restart: the map starts empty.
+	r3 := engine.NewRegistry(panicEmb{}, fp, 1, 0, false, log)
+	r3.SetNotesStore(NewNotes(c, "xray"))
+	if err := r3.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range r3.Labels() {
+		if l == "mem.den" {
+			t.Fatal("the deleted tenant's notes came back after a restart")
+		}
+	}
+}
