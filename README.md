@@ -7,16 +7,30 @@ X-Ray gives an agent two kinds of memory:
 - **Authored memory.** Typed items that agents and people write: facts, patterns, events, notes. In a cluster each item is a `MemoryCell` custom resource (`xray.triageagent.dev/v1`); in a program they live in the process.
 - **Derived memory.** A graph of source code, documentation and Kubernetes manifests, built from files that already exist and searched by meaning: who calls this, what breaks if it changes, where was it decided.
 
-Both are searched by keyword and by meaning, and a web UI that is part of the binary draws the memory and lights it up as agents recall. You can run X-Ray as a service on Kubernetes, embed it in your own agent as a Go library, or connect an agent to a running one over MCP.
+Both are searched by keyword and by meaning, and a web UI that is part of the binary draws the memory and lights it up as agents recall.
 
-[Specification](docs/spec.html) · [Adding X-Ray to an agent](docs/sdk.md) · [Architecture decisions](docs/adr/README.md) · [Changelog](CHANGELOG.md)
+There are three ways to run it:
 
 | You want | Use | Section |
 |---|---|---|
+| Memory for the coding agents on one machine (Claude Code and others), one memory per tenant, code maps | `xray graph serve-snapshots` on loopback, a SQLite file | [Run it locally](#run-it-locally) |
 | A shared memory service for your agents and your team | the Helm chart | [Run it on Kubernetes](#run-it-on-kubernetes) |
-| Memory and a code graph inside one agent, no server | `pkg/memory`, `pkg/codegraph` | [Build an agent with X-Ray embedded](#build-an-agent-with-x-ray-embedded) |
-| The memory engine inside your own service (store, search, cell sync, live events) | `pkg/memstore` and its subpackages | [Go reference](https://pkg.go.dev/github.com/triageagent-dev/x-ray/v2/pkg/memstore) |
-| An agent that uses an X-Ray that is already running | `pkg/xray`, or any MCP client | [Connect an agent to X-Ray](#connect-an-agent-to-x-ray) |
+| Memory and a code graph inside one agent, no server | `pkg/memory`, `pkg/codegraph`, `pkg/memstore` | [Use it as a Go package](#use-it-as-a-go-package) |
+
+An agent that uses an X-Ray already running needs only an MCP client, or `pkg/xray`: see [Connect an agent to X-Ray](#connect-an-agent-to-x-ray).
+
+[Specification](docs/spec.html) · [Code graph and tenants](docs/graph.md) · [Adding X-Ray to an agent](docs/sdk.md) · [Architecture decisions](docs/adr/README.md) · [Changelog](CHANGELOG.md)
+
+### Two servers in one binary
+
+| | `xray serve`, the memory server | `xray graph serve-snapshots`, the tenant memory server |
+|---|---|---|
+| Memory | Typed items; `MemoryCell` objects in a cluster, in process without one | Notes maps: one shared, one per tenant (`mem.<tenant>`) |
+| Store | `MemoryCell` objects | A SQLite file (`-store-path`) or `MemoryCell` objects (`-store cells`) |
+| Code maps | `mental_map` cells | Snapshot files (`-snapshot-dir`) or `mental_map` cells |
+| Interfaces | MCP, REST `/v1`, server-sent events, Gemini Live voice, web UI | MCP (`/mcp`, `/mcp/t/<tenant>`, `/mcp/admin`), graph web UI |
+| Who is the caller | GitHub, Entra or Google sign-in; OAuth 2.1 or a shared token for MCP | Local: the tenant path, no token. Auth mode: an agent token, sign-in at `/login` |
+| Runs | On Kubernetes (the chart's default), locally with `make run` | Locally on loopback, or on Kubernetes with `-store cells` |
 
 ## What it does
 
@@ -24,9 +38,10 @@ Both are searched by keyword and by meaning, and a web UI that is part of the bi
 - **Recall.** Search fuses keyword and semantic ranking, collapses near-duplicate facts and weighs query words by how distinctive they are. With an embedding endpoint it builds an HNSW index; without one it falls back to keyword search.
 - **Provenance.** Every item records who wrote it. A write that names a person is `human`, anything else `derived`, and a model's write never replaces a person's. A wrong item is refuted, and the items drawn from it are retired with it.
 - **Code graph.** Go and ten other languages, Markdown and YAML become one graph per repository, with resolved call and import edges. It serves `search_graph`, `get_graph_node`, `get_graph_impact` and `get_graph_risk`, and snapshots can be age-encrypted. See [docs/graph.md](docs/graph.md).
-- **Web UI.** Embedded in the binary and served at `/`: the memory graph, search, per-kind lists, voice, and a live view of recalls. It runs the same locally and in a cluster.
-- **Interfaces.** MCP, a REST API, a server-sent event stream, a Gemini Live voice WebSocket, and the Go packages below.
-- **Access control.** GitHub, Microsoft Entra or Google sign-in, an optional GitHub org and team restriction, and OAuth 2.1 for MCP clients with read and write scopes.
+- **Tenants.** The tenant memory server keeps one memory per tenant, private to the agents granted that tenant, and can write a tenant's memory as Claude Code's own memory files and read them back. Tenants and agents are records changed while the server runs; only a token's hash is stored.
+- **Web UI.** Embedded in the binary. The memory server serves the memory graph at `/`: search, per-kind lists, voice, and a live view of recalls. The tenant memory server serves the code maps and memories at `/ui`, each agent seeing what it is granted.
+- **Interfaces.** MCP on both servers. The memory server adds a REST API, a server-sent event stream and a Gemini Live voice WebSocket. The Go packages below run the same store and graph in your own process.
+- **Access control.** The memory server: GitHub, Microsoft Entra or Google sign-in, an optional GitHub org and team restriction, and OAuth 2.1 for MCP clients with read and write scopes. The tenant memory server: loopback with no token locally, or `-require-token` with an agent token on every route and a tenant grant per agent.
 
 ## How a recall shows up
 
@@ -52,7 +67,67 @@ This sits on top of the category-coloured flash the graph already draws, and a r
 | **Kubernetes** | `MemoryCell` custom resources are the store; etcd persists, replicates and audits them. |
 | **MCP** | The agent interface to both kinds of memory, over streamable HTTP, with OAuth 2.1 or a shared secret. |
 
+## Run it locally
+
+### Memory for coding agents
+
+One process on loopback keeps the memory of every coding agent on the machine, in a SQLite file, one tenant per agent or team, and serves code maps beside it. It needs an embeddings endpoint (llama.cpp, Ollama, vLLM or LM Studio; the default is `http://localhost:8090` serving `nomic` at 256 dimensions), for example:
+
+```bash
+llama-server --host 127.0.0.1 --port 8090 --embeddings \
+  -m nomic-embed-text-v1.5.Q8_0.gguf -c 8192 -b 8192 -ub 8192 -np 4   # 2048 tokens per slot
+```
+
+Then at least one code map (the server refuses an empty map directory), and the server with Claude Code's memory as the tenant `cc`:
+
+```bash
+make graph-build                                   # bin/xray-parser: the CGO build, which can parse
+bin/xray-parser graph snapshot -repo myapp=/path/to/myapp -snapshot-dir ~/.xray-maps
+
+bin/xray-parser graph serve-snapshots \
+  -snapshot-dir ~/.xray-maps -writable \
+  -store-path ~/.xray/xray.db \
+  -tenants cc -memory-flush-dir cc=$HOME/.claude/projects
+
+claude mcp add --transport http xray-memory http://127.0.0.1:8085/mcp/t/cc
+```
+
+- **The store.** `-store-path` is a SQLite file (folder `0700`, file `0600`) holding the notes, the tenants and the agents. Without it notes are written into their snapshot files and there are no tenants.
+- **Tenants.** `/mcp/t/<tenant>` serves that tenant's memory, the map `mem.<tenant>`. On loopback with no `-require-token` the path names the tenant and no token is asked. `-memory-flush-dir cc=<dir>` writes the tenant's memories as Claude Code's Markdown files and reads the files back, so the memory Claude Code already has arrives on the first start.
+- **The UI.** `http://127.0.0.1:8085/ui` shows every map and every tenant's memory.
+- **Code maps.** A `<label>.graph.gob.gz` in `-snapshot-dir` is a map. Serving needs no cgo (`make build` gives `bin/xray`, which serves the same flags); building a map does. `-snapshot-key` opens age-encrypted maps.
+- **The first admin.** The first start with a store prints an `admin` token once to stderr; only its hash is kept. It opens `/mcp/admin`, where tenants and agents are created while the server runs.
+- **Tokens on one machine.** Add `-require-token` to ask an agent token on every route; a browser then signs in to the UI at `/login`.
+
+Flags, the admin tools and the Claude Code memory format are in [docs/graph.md](docs/graph.md#tenants-and-claude-code-memory).
+
+### The code graph of one repository
+
+For a coding agent working in one repository: a live graph that re-indexes as files change. It needs the CGO build and the same embeddings endpoint:
+
+```bash
+make graph-build                                   # bin/xray-parser
+bin/xray-parser graph serve -repo myapp=/path/to/myapp
+```
+
+Register it in `.mcp.json` as `http://localhost:8084/mcp`, and run `xray graph install -dir <repo>` to add skills and a hook that re-indexes the graph as files change.
+
+### The memory server
+
+The memory server and its web UI without a cluster, sign-in off:
+
+```bash
+make run          # server and web UI on :8080, auth off (--dev); needs Node 22 to build the UI
+open http://localhost:8080
+```
+
+Without a kubeconfig the server keeps memory in process only, and items are lost on restart. Add `--embedding-endpoint` (any OpenAI-compatible endpoint) or `--gcp-project` for semantic search.
+
 ## Run it on Kubernetes
+
+The chart runs one of the two servers. By default it is the memory server, below; [the tenant memory server](#the-tenant-memory-server-on-kubernetes) runs from the same chart with other values.
+
+### The memory server
 
 The chart runs the `xray` server: REST, MCP and voice, with memory stored as `MemoryCell` objects and a local embedding sidecar for semantic search. It needs Kubernetes 1.29 or later (the sidecar is a native sidecar), Helm 3, and a namespace of its own: the server reads Secrets in its namespace.
 
@@ -63,7 +138,7 @@ The images and charts are published to GitHub Packages:
 | Image | `ghcr.io/triageagent-dev/xray:<version>` |
 | Chart | `oci://ghcr.io/triageagent-dev/charts/xray` |
 
-### A first look
+#### A first look
 
 Sign-in off, reached through `kubectl port-forward`. Use it for a trial only.
 
@@ -85,7 +160,7 @@ Open http://localhost:8080 for the web UI.
 
 The chart installs the `MemoryCell` CRD from its `crds` directory, skipped if the cluster already has it. Helm never upgrades a CRD, so apply a changed one by hand. The embedding sidecar runs in the pod on `localhost:8090`, with the model baked into its image.
 
-### For real use
+#### For real use
 
 Without `--dev` the server refuses to start unless it has a sign-in method and the address users reach, and it says which is missing. After creating the namespace and the MCP token as above, set both up:
 
@@ -145,9 +220,31 @@ Run the server with `--mental-maps-dir=/tmp/maps` (it may be empty: it turns the
 
 **Voice, tracing and the rest.** Every flag is listed by `xray -help`, and every chart value, with the optional `args` as comments, is in [`charts/xray/values.yaml`](charts/xray/values.yaml). There is one chart; code maps load into it from a registry, as described above.
 
-## Build an agent with X-Ray embedded
+### The tenant memory server on Kubernetes
+
+[`charts/xray/examples/values-snapshots-cells.yaml`](charts/xray/examples/values-snapshots-cells.yaml) runs `xray graph serve-snapshots` with `-store cells` and `-require-token`: notes, tenants and agents are `MemoryCell` objects in the namespace (a tenant's memory as `private` cells), every route but `/healthz` needs an agent token, and the embedding sidecar runs beside it. It is internal only: a ClusterIP Service, no ingress.
+
+```bash
+kubectl create namespace xray
+helm upgrade --install xray oci://ghcr.io/triageagent-dev/charts/xray \
+  --version <version> -n xray -f values-snapshots-cells.yaml
+kubectl -n xray logs deploy/xray -c xray | grep -A4 'X-Ray: no working admin'
+```
+
+On its first start the server creates the agent `admin` and prints its token once to its log; only the hash is stored, and later starts change nothing while an admin works. With that token on `/mcp/admin`, create a tenant with `tenant_create` and an agent with `agent_create` (its token is shown once), and grant the agent the tenant with `agent_grant`. The agent then uses `http://xray.xray.svc/mcp/t/<tenant>` with `Authorization: Bearer <token>`. A person signs in to the UI at `/login` with an agent token and sees the shared maps and that agent's tenants; an agent granted `*` sees all.
+
+Code maps arrive as `mental_map` cells in the namespace, read every 30 seconds: an inline graph or a digest-pinned OCI `graphRef`, as in the cell above. For Google Artifact Registry, grant the pod's Workload Identity principal read on the repository; for any other private registry, name a dockerconfigjson Secret with `-registry-pull-secret`.
+
+## Use it as a Go package
 
 X-Ray is also a Go library. The same memory store and code-graph engine the server runs can live inside your agent's process, with no server, no cluster and no MCP in between. The only network call is to the embedding endpoint you choose.
+
+| Package | What it is |
+|---|---|
+| `pkg/memory` | The memory store in your process, below |
+| `pkg/codegraph` | The code graph in your process, below |
+| `pkg/memstore` and its subpackages | The memory engine for your own service: store, search, HNSW index, cell sync, live event hub ([Go reference](https://pkg.go.dev/github.com/triageagent-dev/x-ray/v2/pkg/memstore)) |
+| `pkg/xray` | The typed MCP client, and the `Memory` and `CodeGraph` interfaces the store, the graph and the client all implement |
 
 ```bash
 go get github.com/triageagent-dev/x-ray/v2
@@ -231,8 +328,10 @@ For an agent that uses an X-Ray you already run, on Kubernetes or on a laptop. E
 |---|---|
 | Memory server, shared secret | `http://<host>:8083/mcp`, `Authorization: Bearer <token>` |
 | Memory server, OAuth 2.1 | `https://<your address>/mcp`, a token per user |
+| Tenant memory, local | `http://127.0.0.1:8085/mcp/t/<tenant>`, no token |
+| Tenant memory, auth mode | `http://<host>/mcp/t/<tenant>`, `Authorization: Bearer <agent token>` |
+| Code maps and shared notes | `xray graph serve-snapshots`, `http://127.0.0.1:8085/mcp` (an agent granted `*` in auth mode) |
 | Code graph, live | `xray graph serve`, `http://127.0.0.1:8084/mcp` |
-| Code graph, snapshots | `xray graph serve-snapshots`, `http://127.0.0.1:8085/mcp` |
 
 From inside the cluster the memory server is `http://xray.xray.svc:8083/mcp`; from outside, port-forward it as above, or put it behind your own ingress with authentication.
 
@@ -252,31 +351,7 @@ hits, _ := c.SearchGraph(ctx, "who handles retries", xray.OnMap("myapp"))
 
 A refusal by the server comes back as `*xray.ToolError`, and `xray.IsNotFound` tests for a missing item. The credential decides how a write is classed: an OAuth token that names a person records it as `human`, the shared secret as `derived`. `Call` reaches any tool the typed methods do not cover.
 
-A coding agent such as Claude Code needs no SDK. Register the code graph in `.mcp.json`:
-
-```json
-{ "mcpServers": { "xray": { "type": "http", "url": "http://localhost:8084/mcp" } } }
-```
-
-and run `xray graph install -dir <repo>` to add skills and a hook that re-indexes the graph as files change.
-
-## Run locally
-
-The memory server and its web UI without a cluster, sign-in off:
-
-```bash
-make run          # server and web UI on :8080, auth off (--dev); needs Node 22 to build the UI
-open http://localhost:8080
-```
-
-Without a kubeconfig the server keeps memory in process only, and items are lost on restart. Add `--embedding-endpoint` (any OpenAI-compatible endpoint) or `--gcp-project` for semantic search.
-
-The code graph for a coding agent. It needs the CGO build and an embeddings endpoint (llama.cpp, Ollama, vLLM or LM Studio; the default is `http://localhost:8090` serving `nomic` at 256 dimensions):
-
-```bash
-make graph-build                                   # bin/xray-parser
-bin/xray-parser graph serve -repo myapp=/path/to/myapp
-```
+A coding agent such as Claude Code needs no SDK: add the URL as an MCP server, as in [Run it locally](#run-it-locally).
 
 ## Build
 

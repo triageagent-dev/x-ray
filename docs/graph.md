@@ -111,9 +111,9 @@ export XRAY_AUTH_TOKEN=$(cat ~/.config/xray/token)   # read by the hook and upda
 
 ```bash
 # Local: Claude Code's memory as tenant cc, written to and read back from its files
-bin/xray-parser graph serve-snapshots -snapshot-dir ~/.xray-maps -addr 127.0.0.1:8084 -writable \
+bin/xray graph serve-snapshots -snapshot-dir ~/.xray-maps -writable \
   -store-path ~/.xray/xray.db -tenants cc -memory-flush-dir cc=$HOME/.claude/projects
-claude mcp add --transport http xray-memory http://127.0.0.1:8084/mcp/t/cc
+claude mcp add --transport http xray-memory http://127.0.0.1:8085/mcp/t/cc
 ```
 
 Tenants and agents are records, changed while the server runs through the admin tools at `/mcp/admin` (an admin agent's token): `tenant_create`, `tenant_set_flush_dir`, `agent_create` (the token is shown once), `agent_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete`. Only a token's hash is stored, and tokens expire (`-agent-token-ttl`, default `90d`). A store with no working admin gets the agent `admin` at start, its token printed once to stderr. `xray graph agent-token -store-path ... -admin` makes one from the command line.
