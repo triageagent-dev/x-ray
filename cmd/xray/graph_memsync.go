@@ -27,7 +27,12 @@ type memorySync struct {
 	dir    string
 	sink   *memfiles.Writer
 	logger zerolog.Logger
+	// alive reports whether the tenant still exists. A scan in flight when the
+	// tenant is deleted must not recreate its memory map (audit T14). nil = always.
+	alive func() bool
 }
+
+func (m *memorySync) gone() bool { return m.alive != nil && !m.alive() }
 
 type syncCounts struct{ added, updated, rewritten, skipped int }
 
@@ -117,6 +122,9 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 			c.skipped++
 			continue
 		}
+		if m.gone() {
+			break
+		}
 		_, err = m.reg.Remember(ctx, label, engine.Note{
 			Text: f.Body,
 			Key:  key,
@@ -136,6 +144,13 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 		} else {
 			c.added++
 		}
+	}
+	if m.gone() {
+		// Deleted while this scan ran: whatever it wrote goes with the tenant.
+		if _, err := m.reg.RemoveNotesMap(ctx, label); err != nil {
+			return c, err
+		}
+		return syncCounts{}, nil
 	}
 	return c, nil
 }

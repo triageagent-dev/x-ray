@@ -128,12 +128,20 @@ func remember(ctx context.Context, d Deps, text, title string, attrs map[string]
 	if strings.TrimSpace(text) == "" {
 		return nil, fmt.Errorf("text is required")
 	}
+	if len(text) > MaxNoteBytes {
+		return nil, fmt.Errorf("text is %d bytes; a note holds at most %d", len(text), MaxNoteBytes)
+	}
 	r, err := d.Memory.Remember(ctx, d.MemoryMap, Note{Text: text, Title: title, Attrs: attrs, TTL: ttl})
 	if err != nil {
 		return nil, err
 	}
 	return rememberResult(r), nil
 }
+
+// MaxNoteBytes caps one note or memory: every remember is embedded and stored,
+// so an unbounded body from one agent costs every tenant (audit T9). Claude
+// Code's own memory files run to tens of kilobytes.
+const MaxNoteBytes = 256 << 10
 
 // forget is the shared body of the MCP tool and ForgetDirect. Like remember it
 // names no map: the qn must be a note in Deps.MemoryMap, and the engine

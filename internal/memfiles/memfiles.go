@@ -93,6 +93,25 @@ type Writer struct {
 	mu sync.Mutex // one index update at a time
 }
 
+var (
+	writersMu sync.Mutex
+	writers   = map[string]*Writer{}
+)
+
+// WriterFor is the one Writer of dir in this process. The tool handler and the
+// directory sync of a tenant both write the index; two Writers would hold two
+// locks and could lose each other's line (audit T8).
+func WriterFor(dir string) *Writer {
+	writersMu.Lock()
+	defer writersMu.Unlock()
+	if w := writers[dir]; w != nil {
+		return w
+	}
+	w := &Writer{Dir: dir}
+	writers[dir] = w
+	return w
+}
+
 func (w *Writer) memDir(project string) string { return filepath.Join(w.Dir, project, "memory") }
 
 // Write puts the memory's file and its line in MEMORY.md.

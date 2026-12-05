@@ -155,6 +155,7 @@ type isoClient struct {
 	endpoint string
 	token    string
 	sid      string
+	scheme   string // the Authorization scheme as sent; "Bearer" when empty
 }
 
 func (c *isoClient) post(body any) (int, json.RawMessage) {
@@ -164,7 +165,11 @@ func (c *isoClient) post(body any) (int, json.RawMessage) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		scheme := c.scheme
+		if scheme == "" {
+			scheme = "Bearer"
+		}
+		req.Header.Set("Authorization", scheme+" "+c.token)
 	}
 	if c.sid != "" {
 		req.Header.Set("Mcp-Session-Id", c.sid)
@@ -606,5 +611,57 @@ func TestIsolation_LoopbackBehindAProxyIsNotOpen(t *testing.T) {
 	}
 	if out, isErr := c.call("remember", map[string]any{"text": "via the proxy"}); !isErr {
 		t.Errorf("remember with no token behind -allowed-hosts: %.200s", out)
+	}
+}
+
+// One agent cannot feed the server unbounded input: a note over the cap is
+// refused, and so is a request body over the body cap (audit T9).
+func TestIsolation_SizeCaps(t *testing.T) {
+	e := isolationServer(t, false)
+	c, code := isoDial(t, e.url, "/mcp/t/aa", "")
+	if c == nil {
+		t.Fatalf("dial: %d", code)
+	}
+	big := strings.Repeat("x", 300<<10)
+	if out, isErr := c.call("remember", map[string]any{"text": big}); !isErr {
+		t.Errorf("a 300 KiB note was stored: %.100s", out)
+	}
+	if out, isErr := c.call("remember", map[string]any{"project": "p", "name": "big", "text": big, "description": "d", "type": "project"}); !isErr {
+		t.Errorf("a 300 KiB memory was stored: %.100s", out)
+	}
+	huge := strings.Repeat("y", 2<<20)
+	if code, _ := c.post(map[string]any{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": map[string]any{"name": "recall", "arguments": map[string]any{"query": huge}}}); code == 200 {
+		t.Error("a 2 MiB request body was read")
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "a normal note"}); isErr {
+		t.Errorf("a normal note after the refusals: %s", out)
+	}
+}
+
+// Every layer reads the bearer scheme in any case, so the tenant router and the
+// admin endpoint do not refuse a header the outer layer took (audit T11).
+func TestIsolation_BearerSchemeAnyCase(t *testing.T) {
+	e := isolationServer(t, true)
+	for _, x := range []struct{ path, who string }{{"/mcp/t/aa", "a"}, {"/mcp/admin", "admin"}} {
+		c := &isoClient{t: t, endpoint: e.url + x.path, token: e.tok[x.who], scheme: "bearer"}
+		code, _ := c.post(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{
+			"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "iso", "version": "0"}}})
+		if code != 200 {
+			t.Errorf("%s with a lowercase bearer scheme: %d", x.path, code)
+		}
+	}
+}
+
+// A static token and auth mode cannot be combined: the static guard would take
+// every Authorization header and agent tokens would never be checked (audit T11).
+func TestServeSnapshots_RefusesStaticTokenWithAuthMode(t *testing.T) {
+	dir := t.TempDir()
+	tok := filepath.Join(dir, "tok")
+	if err := os.WriteFile(tok, []byte(strings.Repeat("k", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := buildServeSnapshots(context.Background(), []string{"-snapshot-dir", dir, "-store-path", filepath.Join(dir, "x.db"), "-require-token", "-auth-token-file", tok, "-log-level", "error"})
+	if err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("want a refusal, got %v", err)
 	}
 }

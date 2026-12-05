@@ -21,6 +21,7 @@ import (
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/memfiles"
 )
@@ -212,7 +213,7 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 	}
 	var sink mcpserver.MemoryFileSink
 	if tenant.FlushDir != "" {
-		sink = &memfiles.Writer{Dir: tenant.FlushDir}
+		sink = memfiles.WriterFor(tenant.FlushDir)
 	}
 	h := mcpserver.NewReadOnly(mcpserver.Deps{
 		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key)},
@@ -243,11 +244,7 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.handlerFor(tenant).ServeHTTP(w, r)
 		return
 	}
-	auth := r.Header.Get("Authorization")
-	tok := ""
-	if strings.HasPrefix(auth, "Bearer ") {
-		tok = strings.TrimSpace(auth[len("Bearer "):])
-	}
+	tok := httpguard.BearerToken(r)
 	agent, ok := t.svc.Authenticate(r.Context(), tok)
 	if !ok || !agent.Allows(key) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="x-ray"`)
@@ -331,7 +328,9 @@ func (m *syncManager) reconcile(ctx context.Context) {
 		}
 		cctx, cancel := context.WithCancel(ctx)
 		m.running[key] = &runningSync{dir: dir, cancel: cancel}
-		ms := &memorySync{reg: m.reg, tenant: key, dir: dir, sink: &memfiles.Writer{Dir: dir}, logger: m.logger}
+		key := key
+		ms := &memorySync{reg: m.reg, tenant: key, dir: dir, sink: memfiles.WriterFor(dir), logger: m.logger,
+			alive: func() bool { _, ok := m.svc.Tenant(context.Background(), key); return ok }}
 		go ms.run(cctx, m.every)
 	}
 }

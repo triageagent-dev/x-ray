@@ -137,9 +137,18 @@ func (s *Service) reloadLocked(ctx context.Context) error {
 	}
 	s.agents = make(map[string]Agent, len(as))
 	s.byHash = make(map[string]string, len(as))
+	dup := map[string]bool{}
 	for _, a := range as {
 		s.agents[a.Name] = a
+		if _, seen := s.byHash[a.Hash]; seen {
+			dup[a.Hash] = true
+		}
 		s.byHash[a.Hash] = a.Name
+	}
+	// Two agents with one hash (a hand-made cell; SQLite refuses it) would let
+	// the token act as whichever loaded last. Neither authenticates (audit T12).
+	for h := range dup {
+		delete(s.byHash, h)
 	}
 	s.version, s.loaded = v, true
 	return nil
@@ -278,6 +287,9 @@ func (s *Service) CreateTenant(ctx context.Context, key, name, flushDir string) 
 	if _, ok := s.tenants[key]; ok {
 		return Tenant{}, fmt.Errorf("tenant %q already exists", key)
 	}
+	if err := s.flushDirFree(key, flushDir); err != nil {
+		return Tenant{}, err
+	}
 	t := Tenant{Key: key, Name: strings.TrimSpace(name), FlushDir: flushDir, CreatedAt: time.Now().UTC()}
 	if err := s.store.PutTenant(ctx, t); err != nil {
 		return Tenant{}, err
@@ -305,6 +317,9 @@ func (s *Service) EnsureTenant(ctx context.Context, key, flushDir string) error 
 	if ok && (flushDir == "" || t.FlushDir == flushDir) {
 		return nil
 	}
+	if err := s.flushDirFree(key, flushDir); err != nil {
+		return err
+	}
 	if flushDir != "" {
 		t.FlushDir = flushDir
 	}
@@ -323,6 +338,9 @@ func (s *Service) SetFlushDir(ctx context.Context, key, dir string) error {
 	if !ok {
 		return fmt.Errorf("no tenant %q", key)
 	}
+	if err := s.flushDirFree(key, dir); err != nil {
+		return err
+	}
 	t.FlushDir = dir
 	return s.store.PutTenant(ctx, t)
 }
@@ -334,7 +352,35 @@ func checkFlushDir(dir string) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("flush_dir %q must be a clean absolute path", dir)
 	}
+	if filepath.Dir(dir) == dir {
+		return fmt.Errorf("flush_dir %q is a file system root", dir)
+	}
 	return nil
+}
+
+// flushDirFree refuses a flush directory that is another tenant's, inside it,
+// or holds it: the sync reads everything under a tenant's directory into that
+// tenant's memory, so an overlap would share memory across tenants (audit T8).
+// The caller holds s.mu.
+func (s *Service) flushDirFree(key, dir string) error {
+	if dir == "" {
+		return nil
+	}
+	for k, t := range s.tenants {
+		if k == key || t.FlushDir == "" {
+			continue
+		}
+		if dir == t.FlushDir || within(dir, t.FlushDir) || within(t.FlushDir, dir) {
+			return fmt.Errorf("flush_dir %q overlaps tenant %q's directory", dir, k)
+		}
+	}
+	return nil
+}
+
+// within reports whether dir is strictly inside parent; both are clean.
+func within(dir, parent string) bool {
+	rel, err := filepath.Rel(parent, dir)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // DeleteTenant removes the tenant and every grant of it.

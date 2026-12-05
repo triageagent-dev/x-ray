@@ -145,3 +145,19 @@ func TestMemorySync_SkipsSymlinks(t *testing.T) {
 		}
 	}
 }
+
+// A scan that runs after its tenant was deleted leaves no memory map behind:
+// the files stay, the map is not recreated (audit T14).
+func TestMemorySync_DeletedTenantIsNotRecreated(t *testing.T) {
+	ctx := context.Background()
+	m, _, reg := syncFixture(t)
+	m.alive = func() bool { return false }
+	if _, err := m.scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range reg.Labels() {
+		if l == "mem.den" {
+			t.Fatal("a scan for a deleted tenant created its memory map")
+		}
+	}
+}

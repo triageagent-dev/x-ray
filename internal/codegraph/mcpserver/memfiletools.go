@@ -119,6 +119,9 @@ func rememberFile(ctx context.Context, d Deps, args map[string]any) (map[string]
 	if text == "" {
 		return nil, fmt.Errorf("text is required")
 	}
+	if len(text) > MaxNoteBytes {
+		return nil, fmt.Errorf("text is %d bytes; a memory holds at most %d", len(text), MaxNoteBytes)
+	}
 	desc := strings.TrimSpace(argStr(args, "description"))
 	if desc == "" {
 		return nil, fmt.Errorf("description is required: one line saying what the memory is for")

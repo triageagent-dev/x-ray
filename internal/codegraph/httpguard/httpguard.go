@@ -173,3 +173,13 @@ func hostname(hostport string) string {
 	}
 	return strings.ToLower(strings.Trim(h, "[]"))
 }
+
+// BearerToken is the token of an Authorization: Bearer header, the scheme in
+// any case (RFC 7235), or "" without one. Every layer reads it the same way, so
+// a header one layer accepts is never refused by another (audit T11).
+func BearerToken(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}

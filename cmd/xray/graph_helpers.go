@@ -9,6 +9,7 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -78,6 +79,12 @@ func (a accessFlags) config(addr string, logger zerolog.Logger) (httpguard.Confi
 // mode), where "no -auth-token-file" does not mean "nobody is asked".
 func (a accessFlags) configAuth(addr string, logger zerolog.Logger, authMode bool) (httpguard.Config, error) {
 	cfg := httpguard.Config{Addr: addr, AllowedHosts: splitList(*a.allowedHosts), AllowedOrigins: splitList(*a.allowedOrigins)}
+	if *a.tokenFile != "" && authMode {
+		// The static token's guard sits outside auth mode and takes /login and
+		// the Authorization header for itself, so agent tokens would never be
+		// checked: refuse the pair rather than half-work (audit T11).
+		return cfg, fmt.Errorf("-auth-token-file and -require-token cannot be combined: with -require-token every route already needs an agent token")
+	}
 	if *a.tokenFile != "" {
 		tok, err := httpguard.LoadToken(*a.tokenFile)
 		if err != nil {

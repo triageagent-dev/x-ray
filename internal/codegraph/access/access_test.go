@@ -378,3 +378,51 @@ func TestFirstAdmin_ExpiredAdminIsReissued(t *testing.T) {
 		t.Fatal("reissued token does not work")
 	}
 }
+
+// Two tenants never share a flush directory, or nest one in the other: the
+// sync would read one tenant's files into the other's memory (audit T8).
+func TestFlushDirs_DoNotOverlap(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	if _, err := s.CreateTenant(ctx, "acme", "", "/srv/mem/acme"); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"/srv/mem/acme", "/srv/mem/acme/sub", "/srv/mem", "/"} {
+		if _, err := s.CreateTenant(ctx, "beta", "", d); err == nil {
+			t.Fatalf("beta created with flush dir %q", d)
+		}
+	}
+	if _, err := s.CreateTenant(ctx, "beta", "", "/srv/mem/acme-2"); err != nil {
+		t.Fatalf("a sibling with a shared prefix: %v", err)
+	}
+	if err := s.SetFlushDir(ctx, "beta", "/srv/mem/acme/x"); err == nil {
+		t.Error("SetFlushDir into another tenant's directory")
+	}
+	if err := s.EnsureTenant(ctx, "gamma", "/srv/mem/acme"); err == nil {
+		t.Error("EnsureTenant with another tenant's directory")
+	}
+	if err := s.SetFlushDir(ctx, "acme", "/srv/mem/acme"); err != nil {
+		t.Errorf("a tenant keeps its own directory: %v", err)
+	}
+}
+
+// dupStore holds two agents with one token hash, as a hand-made agent cell can.
+type dupStore struct{ Store }
+
+func (dupStore) Version(context.Context) (int64, error)    { return 1, nil }
+func (dupStore) Tenants(context.Context) ([]Tenant, error) { return []Tenant{{Key: "acme"}}, nil }
+func (dupStore) Agents(context.Context) ([]Agent, error) {
+	h := HashToken("shared-token-shared-token")
+	return []Agent{{Name: "reader", Hash: h, Tenants: []string{"acme"}}, {Name: "zz-planted", Hash: h, Tenants: []string{"*"}, Admin: true}}, nil
+}
+
+// A token whose hash two agents carry authenticates as neither (audit T12).
+func TestDuplicateHash_AuthenticatesNeither(t *testing.T) {
+	s := NewService(dupStore{})
+	if err := s.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := s.Authenticate(context.Background(), "shared-token-shared-token"); ok {
+		t.Fatalf("a duplicated hash authenticated as %q", a.Name)
+	}
+}

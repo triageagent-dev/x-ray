@@ -202,3 +202,12 @@ func TestWrite_RefusesSymlinks(t *testing.T) {
 		t.Errorf("the link's target changed: %q", b)
 	}
 }
+
+// The handler and the sync of one directory share one Writer, so one lock
+// orders their index updates (audit T8).
+func TestWriterFor_OnePerDirectory(t *testing.T) {
+	d := t.TempDir()
+	if WriterFor(d) != WriterFor(d) || WriterFor(d) == WriterFor(t.TempDir()) {
+		t.Fatal("WriterFor must return the one Writer of a directory")
+	}
+}

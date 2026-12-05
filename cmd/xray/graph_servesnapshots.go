@@ -51,7 +51,10 @@ func runServeSnapshots(argv []string) error {
 		return err
 	}
 	defer s.close()
-	srv := &http.Server{Addr: s.addr, Handler: s.handler}
+	// A slow client cannot hold a connection open by trickling its headers, and
+	// idle keep-alives are closed (audit T9). No ReadTimeout or WriteTimeout:
+	// the MCP event stream and the /ws feed are long-lived by design.
+	srv := &http.Server{Addr: s.addr, Handler: s.handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	// Graceful shutdown: on SIGINT/SIGTERM, flush every dirty worked copy back to
 	// its snapshot so edits made since the last eviction survive the restart.
@@ -550,5 +553,19 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		root = authOnly(accessSvc, mux)
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
-	return &snapshotServer{handler: httpguard.Wrap(root, accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
+	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
+}
+
+// maxRequestBytes caps a request body. An MCP call carries one tool call; the
+// largest is a note, capped below it (mcpserver.MaxNoteBytes), so 1 MiB leaves
+// room and stops one agent from feeding the server unbounded bodies (audit T9).
+const maxRequestBytes = 1 << 20
+
+func capBody(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+		}
+		h.ServeHTTP(w, r)
+	})
 }
