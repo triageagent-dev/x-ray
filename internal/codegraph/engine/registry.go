@@ -12,6 +12,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -146,6 +147,17 @@ func (r *Registry) checkFingerprint(h *SnapshotHeader, src string) error {
 // body: the entry starts evicted (ixr=nil) carrying only its routing vector; the
 // graph is read on first Resolve. A fingerprint mismatch is rejected here.
 func (r *Registry) AddSnapshot(path string) error {
+	return r.addSnapshotFile(path, true)
+}
+
+// ErrReservedLabel is returned for a map that would take a tenant's memory label.
+var ErrReservedLabel = errors.New("map label is reserved for tenant memory")
+
+// addSnapshotFile registers a snapshot file. At start-up (atStart) a mem.*
+// file may register, so -store-import can copy a file-held tenant memory into
+// the store; DropUnstoredTenantMaps then removes any that did not land there.
+// At run time (the directory watcher) a mem.* file is refused (audit T3).
+func (r *Registry) addSnapshotFile(path string, atStart bool) error {
 	keys := r.snapshotKeys()
 	h, err := ReadSnapshotHeaderWith(path, keys)
 	if err != nil {
@@ -159,6 +171,9 @@ func (r *Registry) AddSnapshot(path string) error {
 	}
 	if err := r.checkFingerprint(h, path); err != nil {
 		return err
+	}
+	if !atStart && r.reservedLabel(h.Label) {
+		return fmt.Errorf("snapshot %s, label %q: %w", path, h.Label, ErrReservedLabel)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -221,9 +236,26 @@ func (r *Registry) AddSnapshot(path string) error {
 // arg, never by a bare query. A synthesis failure is non-fatal: the map still
 // registers and remains reachable by exact label.
 func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
+	return r.addSnapshotBytes(ctx, b, false)
+}
+
+// reservedLabel reports whether label belongs to the notes store: with a store,
+// mem.<tenant> is a tenant's memory, and no map file or map cell may register,
+// replace or remove it (ADR-069).
+func (r *Registry) reservedLabel(label string) bool {
+	r.mu.RLock()
+	hasStore := r.notesStore != nil
+	r.mu.RUnlock()
+	return hasStore && strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), TenantLabelPrefix)
+}
+
+func (r *Registry) addSnapshotBytes(ctx context.Context, b []byte, fromStore bool) error {
 	h, err := ReadSnapshotHeaderFromWith(bytes.NewReader(b), r.snapshotKeys())
 	if err != nil {
 		return err
+	}
+	if !fromStore && r.reservedLabel(h.Label) {
+		return fmt.Errorf("label %q: %w", h.Label, ErrReservedLabel)
 	}
 	if err := r.checkFingerprint(h, "<memory:"+h.Label+">"); err != nil {
 		return err
@@ -246,6 +278,9 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if e := r.entries[h.Label]; !fromStore && e != nil && e.storeBacked {
+		return fmt.Errorf("map %q is held by the notes store: %w", h.Label, ErrReservedLabel)
+	}
 	r.entries[h.Label] = &projectEntry{
 		label:         h.Label,
 		repoPath:      h.RepoPath,
@@ -267,7 +302,13 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 func (r *Registry) RemoveSnapshotByLabel(label string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.entries[label]; ok {
+	if e, ok := r.entries[label]; ok {
+		if e.storeBacked {
+			// A store-held map (a tenant's memory) leaves only through the
+			// store: a map cell that names it must not drop it.
+			r.logger.Warn().Str("project", label).Msg("not de-registered: the notes store holds this map")
+			return
+		}
 		delete(r.entries, label)
 		r.logger.Info().Str("project", label).Msg("de-registered snapshot")
 	}
@@ -281,6 +322,11 @@ func (r *Registry) RemoveSnapshotByPath(path string) {
 	defer r.mu.Unlock()
 	for label, e := range r.entries {
 		if e.snapshotPath == path {
+			if e.storeBacked {
+				// The store holds this map; the file was only a copy (or a
+				// stranger at its path). Its removal drops nothing.
+				return
+			}
 			delete(r.entries, label)
 			r.logger.Info().Str("project", label).Str("path", path).Msg("deregistered snapshot (file removed)")
 			return
@@ -941,7 +987,7 @@ func (r *Registry) WatchDir(ctx context.Context, dir string) error {
 					return
 				}
 				delete(timers, path)
-				if err := r.AddSnapshot(path); err != nil {
+				if err := r.addSnapshotFile(path, false); err != nil {
 					r.logger.Warn().Err(err).Str("path", path).Msg("watch: failed to (re)register snapshot")
 				}
 			case err, ok := <-w.Errors:
@@ -1097,4 +1143,24 @@ func cosine32(a, b []float32) float32 {
 		return 0
 	}
 	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))
+}
+
+// DropUnstoredTenantMaps removes every mem.* map the notes store does not
+// hold: after start-up import, a tenant's memory lives in the store or not at
+// all, so a file cannot stand in for it. It returns the labels dropped.
+func (r *Registry) DropUnstoredTenantMaps() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notesStore == nil {
+		return nil
+	}
+	var out []string
+	for label, e := range r.entries {
+		if !e.storeBacked && strings.HasPrefix(strings.ToLower(label), TenantLabelPrefix) {
+			delete(r.entries, label)
+			out = append(out, label)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

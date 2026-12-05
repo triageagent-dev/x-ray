@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -340,5 +341,82 @@ func TestRemoveNotesMap_DropsRowsAndMemoryButNeverASnapshot(t *testing.T) {
 	}
 	if _, err := r.RemoveNotesMap(ctx, "session"); err == nil {
 		t.Fatal("a snapshot-backed map was removable")
+	}
+}
+
+// A map cell or map file may not register, replace or drop a tenant's memory:
+// with a store, mem.<tenant> belongs to the store alone (audit T3).
+func TestTenantMemoryLabelIsReservedToTheStore(t *testing.T) {
+	ctx := context.Background()
+	r, _, _ := storeRegistry(t, filepath.Join(t.TempDir(), "x.db"))
+	if _, err := r.Remember(ctx, "mem.acme", Note{Text: "acme keeps this"}); err != nil {
+		t.Fatal(err)
+	}
+	gob := func(label string) []byte {
+		b, err := EncodeSnapshot(&Snapshot{Header: SnapshotHeader{Version: snapshotVersion, Label: label, RepoPath: "x", Fingerprint: r.fingerprint, Summary: "s"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// Replace the existing tenant map, and squat on one not created yet.
+	for _, label := range []string{"mem.acme", "MEM.beta"} {
+		if err := r.AddSnapshotBytes(ctx, gob(label)); err == nil {
+			t.Errorf("AddSnapshotBytes(%q) registered a map over a tenant's label", label)
+		}
+	}
+	file := filepath.Join(t.TempDir(), "mem.gamma.graph.gob.gz")
+	if err := os.WriteFile(file, gob("mem.gamma"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// At run time (the directory watcher) a mem.* file is refused.
+	if err := r.addSnapshotFile(file, false); !errors.Is(err, ErrReservedLabel) {
+		t.Errorf("the watcher registered a file under a tenant's label: %v", err)
+	}
+	// A watched file at a store-held map's path is removed: the map stays.
+	r.mu.Lock()
+	r.entries["mem.acme"].snapshotPath = file
+	r.mu.Unlock()
+	r.RemoveSnapshotByPath(file)
+	r.RemoveSnapshotByLabel("mem.acme")
+	res, err := r.Resolve(ctx, "mem.acme", "")
+	if err != nil || len(res) != 1 || res[0].Graph.Stats().Nodes != 1 {
+		t.Fatalf("tenant memory must survive a map cell naming it: %v %+v", err, res)
+	}
+	// An ordinary map still registers.
+	if err := r.AddSnapshotBytes(ctx, gob("shared")); err != nil {
+		t.Fatalf("an ordinary map: %v", err)
+	}
+}
+
+// -store-import copies a file-held tenant memory into the store at start-up,
+// and a mem.* file that is not imported is not served in its place.
+func TestStartupImport_TenantMemoryFile(t *testing.T) {
+	ctx := context.Background()
+	r0, dir, _ := memoryRegistry(t, true)
+	if _, err := r0.Remember(ctx, "mem.cc", Note{Text: "from the old file"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r0.Remember(ctx, "mem.zz", Note{Text: "not imported"}); err != nil {
+		t.Fatal(err)
+	}
+	r, _, _ := storeRegistry(t, filepath.Join(t.TempDir(), "x.db"))
+	for _, l := range []string{"mem.cc", "mem.zz"} {
+		if err := r.AddSnapshot(filepath.Join(dir, l+".graph.gob.gz")); err != nil {
+			t.Fatalf("start-up registration of %s: %v", l, err)
+		}
+	}
+	if err := r.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.ImportNotesFile(ctx, "mem.cc"); err != nil || !ok {
+		t.Fatalf("import mem.cc: %v %v", ok, err)
+	}
+	if got := r.DropUnstoredTenantMaps(); len(got) != 1 || got[0] != "mem.zz" {
+		t.Fatalf("dropped %v, want [mem.zz]", got)
+	}
+	res, err := r.Resolve(ctx, "mem.cc", "")
+	if err != nil || len(res) != 1 || res[0].Graph.Stats().Nodes != 1 {
+		t.Fatalf("mem.cc after import: %v %+v", err, res)
 	}
 }

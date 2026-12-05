@@ -103,3 +103,32 @@ func TestMapCells_RegisterUpdateAndRemoveMapsFromTheCluster(t *testing.T) {
 func clientKey(name string) types.NamespacedName {
 	return types.NamespacedName{Namespace: "xray", Name: name}
 }
+
+// A map cell that names a tenant's memory is refused once and not pulled again
+// while it is unchanged (review of audit T3).
+func TestMapCells_ReservedLabelIsRefusedOnce(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	_ = mcell.AddToScheme(s)
+	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	st, err := engine.OpenSQLiteNotes(t.TempDir() + "/x.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	reg.SetNotesStore(st)
+	mc := newMapCells(cl, "xray", reg, "", zerolog.Nop())
+	if err := cl.Create(ctx, inlineMapCell(t, "squat", "mem.acme", "planted")); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = mc.sync(ctx)
+	for _, l := range reg.Labels() {
+		if l == "mem.acme" {
+			t.Fatal("a map cell registered a tenant's memory label")
+		}
+	}
+	if mc.hashes["mem.acme"] == "" {
+		t.Fatal("a refused cell is not remembered, so it is pulled again every pass")
+	}
+}

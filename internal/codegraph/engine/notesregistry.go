@@ -114,7 +114,7 @@ func (r *Registry) registerStoredNotes(ctx context.Context, label string, d *Not
 	if err != nil {
 		return err
 	}
-	if err := r.AddSnapshotBytes(ctx, b); err != nil {
+	if err := r.addSnapshotBytes(ctx, b, true); err != nil {
 		return fmt.Errorf("register stored notes %s: %w", label, err)
 	}
 	r.mu.Lock()
@@ -262,4 +262,12 @@ func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, erro
 		return true, err
 	}
 	return true, nil
+}
+
+// ForgetMap drops a map from the registry without touching the store or any
+// file: the next start loads it again if the store still holds it.
+func (r *Registry) ForgetMap(label string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.entries, label)
 }

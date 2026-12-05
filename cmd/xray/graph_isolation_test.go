@@ -81,6 +81,13 @@ type isoEnv struct {
 // it the server is local and open (loopback, tenant by path).
 func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	t.Helper()
+	return isolationServerAt(t, requireToken, "127.0.0.1:8085", true)
+}
+
+// isolationServerAt is isolationServer with the -addr the server believes it
+// listens on, which decides loopback rules; the test still serves it locally.
+func isolationServerAt(t *testing.T, requireToken bool, addr string, writable bool, extra ...string) isoEnv {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	dir := t.TempDir()
@@ -98,7 +105,7 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 		t.Fatal(err)
 	}
 	tok := map[string]string{"none": ""}
-	for _, k := range []string{"aa", "bb"} {
+	for _, k := range []string{"aa", "bb", "cc"} {
 		if _, err := svc.CreateTenant(ctx, k, "", ""); err != nil {
 			t.Fatal(err)
 		}
@@ -114,10 +121,11 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	mk("star", []string{"*"}, false)
 	mk("a", []string{"aa"}, false)
 	mk("b", []string{"bb"}, false)
+	mk("c", []string{"cc"}, false) // cc never writes: its memory map does not exist
 	st.Close()
 
 	args := []string{
-		"-snapshot-dir", snaps, "-addr", "127.0.0.1:8085", "-writable",
+		"-snapshot-dir", snaps, "-addr", addr,
 		"-store-path", db, "-no-memory-import", "-log-level", "error",
 		"-embedding-endpoint", fakeEmbeddings(t), "-embedding-model", isoModel,
 		"-embedding-dims", fmt.Sprint(isoDims), "-embedding-max-input-chars", "8192",
@@ -126,6 +134,10 @@ func isolationServer(t *testing.T, requireToken bool) isoEnv {
 	if requireToken {
 		args = append(args, "-require-token")
 	}
+	if writable {
+		args = append(args, "-writable")
+	}
+	args = append(args, extra...)
 	s, err := buildServeSnapshots(ctx, args)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +155,7 @@ type isoClient struct {
 	endpoint string
 	token    string
 	sid      string
+	scheme   string // the Authorization scheme as sent; "Bearer" when empty
 }
 
 func (c *isoClient) post(body any) (int, json.RawMessage) {
@@ -152,7 +165,11 @@ func (c *isoClient) post(body any) (int, json.RawMessage) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		scheme := c.scheme
+		if scheme == "" {
+			scheme = "Bearer"
+		}
+		req.Header.Set("Authorization", scheme+" "+c.token)
 	}
 	if c.sid != "" {
 		req.Header.Set("Mcp-Session-Id", c.sid)
@@ -494,4 +511,229 @@ func (l *feedLog) all() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return strings.Join(l.msgs, "\n")
+}
+
+// TestIsolation_FreshTenantErrors: on a tenant that has written nothing, its
+// memory map does not exist, so forget answers "no map named …" with the maps
+// it knows. That list is the caller's, never another tenant's memory; the same
+// holds for the plain /mcp before its notes map exists.
+func TestIsolation_FreshTenantErrors(t *testing.T) {
+	for _, requireToken := range []bool{true, false} {
+		e := isolationServer(t, requireToken)
+		seed(t, e)
+		tok := func(p string) string {
+			if requireToken {
+				return e.tok[p]
+			}
+			return ""
+		}
+		c, code := isoDial(t, e.url, "/mcp/t/cc", tok("c"))
+		if c == nil {
+			t.Fatalf("auth=%v: c on its own tenant: %d", requireToken, code)
+		}
+		for name, args := range map[string]map[string]any{
+			"forget qn":     {"qn": "mem.cc//note.md::x"},
+			"forget memory": {"project": "p", "name": "nothing"},
+		} {
+			out, _ := c.call("forget", args)
+			if strings.Contains(out, "mem.aa") || strings.Contains(out, "mem.bb") {
+				t.Errorf("auth=%v: %s on a fresh tenant names another tenant's map: %.300s", requireToken, name, out)
+			}
+		}
+		if requireToken {
+			continue // the plain /mcp is for an agent granted every tenant
+		}
+		p, code := isoDial(t, e.url, "/mcp", "")
+		if p == nil {
+			t.Fatalf("plain /mcp on a local open server: %d", code)
+		}
+		if out, _ := p.call("forget", map[string]any{"qn": "session//note.md::x"}); strings.Contains(out, "mem.") {
+			t.Errorf("plain /mcp forget names a tenant's memory map: %.300s", out)
+		}
+	}
+}
+
+// A tenant's agent cannot re-index the shared maps: update_code_graph is not
+// on a tenant endpoint, in either mode (audit T4).
+func TestIsolation_TenantHasNoUpdateCodeGraph(t *testing.T) {
+	for _, requireToken := range []bool{true, false} {
+		e := isolationServer(t, requireToken)
+		tok := ""
+		if requireToken {
+			tok = e.tok["a"]
+		}
+		c, code := isoDial(t, e.url, "/mcp/t/aa", tok)
+		if c == nil {
+			t.Fatalf("auth=%v: %d", requireToken, code)
+		}
+		if strings.Contains(c.toolsText(), "update_code_graph") {
+			t.Errorf("auth=%v: a tenant endpoint offers update_code_graph", requireToken)
+		}
+		if out, isErr := c.call("update_code_graph", map[string]any{"paths": []string{"README.md"}}); !isErr {
+			t.Errorf("auth=%v: update_code_graph ran on a tenant endpoint: %.200s", requireToken, out)
+		}
+	}
+}
+
+// A store does not open writes on a public address: with no token and no
+// -writable, the plain /mcp offers no remember or forget (audit T5).
+func TestIsolation_PublicNoTokenPlainMCPIsReadOnly(t *testing.T) {
+	e := isolationServerAt(t, false, "0.0.0.0:8085", false)
+	c, code := isoDial(t, e.url, "/mcp", "")
+	if c == nil {
+		t.Fatalf("plain /mcp: %d", code)
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "anyone can write"}); !isErr {
+		t.Errorf("remember on a public no-token server: %.200s", out)
+	}
+	// On loopback the same server takes notes, as before.
+	l := isolationServerAt(t, false, "127.0.0.1:8085", false)
+	lc, _ := isoDial(t, l.url, "/mcp", "")
+	if out, isErr := lc.call("remember", map[string]any{"text": "local note"}); isErr {
+		t.Errorf("remember on a loopback server with a store: %s", out)
+	}
+}
+
+// A loopback server that also accepts another Host (a reverse proxy in front of
+// it) is not local and open: a tenant path needs a token, and the UI and the
+// plain /mcp hide tenant memory (audit T6).
+func TestIsolation_LoopbackBehindAProxyIsNotOpen(t *testing.T) {
+	e := isolationServerAt(t, false, "127.0.0.1:8085", false, "-allowed-hosts", "xray.example.com")
+	if c, code := isoDial(t, e.url, "/mcp/t/aa", ""); c != nil {
+		t.Errorf("a tenant path with no token behind -allowed-hosts: %d", code)
+	}
+	if _, body := httpGet(t, e.url, "/projects", ""); strings.Contains(body, "mem.") {
+		t.Errorf("/projects names tenant memory behind -allowed-hosts: %.300s", body)
+	}
+	c, code := isoDial(t, e.url, "/mcp", "")
+	if c == nil {
+		t.Fatalf("plain /mcp: %d", code)
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "via the proxy"}); !isErr {
+		t.Errorf("remember with no token behind -allowed-hosts: %.200s", out)
+	}
+}
+
+// One agent cannot feed the server unbounded input: a note over the cap is
+// refused, and so is a request body over the body cap (audit T9).
+func TestIsolation_SizeCaps(t *testing.T) {
+	e := isolationServer(t, false)
+	c, code := isoDial(t, e.url, "/mcp/t/aa", "")
+	if c == nil {
+		t.Fatalf("dial: %d", code)
+	}
+	big := strings.Repeat("x", 300<<10)
+	if out, isErr := c.call("remember", map[string]any{"text": big}); !isErr {
+		t.Errorf("a 300 KiB note was stored: %.100s", out)
+	}
+	if out, isErr := c.call("remember", map[string]any{"project": "p", "name": "big", "text": big, "description": "d", "type": "project"}); !isErr {
+		t.Errorf("a 300 KiB memory was stored: %.100s", out)
+	}
+	huge := strings.Repeat("y", 2<<20)
+	if code, _ := c.post(map[string]any{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": map[string]any{"name": "recall", "arguments": map[string]any{"query": huge}}}); code == 200 {
+		t.Error("a 2 MiB request body was read")
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "a normal note"}); isErr {
+		t.Errorf("a normal note after the refusals: %s", out)
+	}
+}
+
+// Every layer reads the bearer scheme in any case, so the tenant router and the
+// admin endpoint do not refuse a header the outer layer took (audit T11).
+func TestIsolation_BearerSchemeAnyCase(t *testing.T) {
+	e := isolationServer(t, true)
+	for _, x := range []struct{ path, who string }{{"/mcp/t/aa", "a"}, {"/mcp/admin", "admin"}} {
+		c := &isoClient{t: t, endpoint: e.url + x.path, token: e.tok[x.who], scheme: "bearer"}
+		code, _ := c.post(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{
+			"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "iso", "version": "0"}}})
+		if code != 200 {
+			t.Errorf("%s with a lowercase bearer scheme: %d", x.path, code)
+		}
+	}
+}
+
+// A static token and auth mode cannot be combined: the static guard would take
+// every Authorization header and agent tokens would never be checked (audit T11).
+func TestServeSnapshots_RefusesStaticTokenWithAuthMode(t *testing.T) {
+	dir := t.TempDir()
+	tok := filepath.Join(dir, "tok")
+	if err := os.WriteFile(tok, []byte(strings.Repeat("k", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := buildServeSnapshots(context.Background(), []string{"-snapshot-dir", dir, "-store-path", filepath.Join(dir, "x.db"), "-require-token", "-auth-token-file", tok, "-log-level", "error"})
+	if err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("want a refusal, got %v", err)
+	}
+}
+
+// A tenant deleted elsewhere (another replica, another process) while its
+// memory was written back leaves rows in the store. The next start removes
+// them, and a running server stops serving the map (review of audit T14).
+func TestDeletedTenantMemoryGoesAtStartAndOnReconcile(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	snaps := filepath.Join(dir, "maps")
+	_ = os.MkdirAll(snaps, 0o700)
+	sharedSnapshot(t, snaps)
+	db := filepath.Join(dir, "x.db")
+	args := []string{"-snapshot-dir", snaps, "-addr", "127.0.0.1:8085", "-store-path", db, "-no-memory-import", "-log-level", "error",
+		"-embedding-endpoint", fakeEmbeddings(t), "-embedding-model", isoModel, "-embedding-dims", fmt.Sprint(isoDims), "-embedding-max-input-chars", "8192",
+		"-tenants", "zz"}
+	s1, err := buildServeSnapshots(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := httptest.NewServer(s1.handler)
+	c, code := isoDial(t, hs.URL, "/mcp/t/zz", "")
+	if c == nil {
+		t.Fatalf("dial: %d", code)
+	}
+	if out, isErr := c.call("remember", map[string]any{"text": "zz keeps this"}); isErr {
+		t.Fatalf("remember: %s", out)
+	}
+	// Another process deletes the tenant record only.
+	st, err := access.OpenSQLite(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := access.NewService(st)
+	if err := other.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.DeleteTenant(ctx, "zz"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	hs.Close()
+	s1.close()
+
+	// The next start removes the rows.
+	args2 := append([]string{}, args[:len(args)-2]...) // no -tenants zz this time
+	s2, err := buildServeSnapshots(ctx, args2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.close()
+	for _, l := range s2.reg.Labels() {
+		if l == "mem.zz" {
+			t.Fatal("the deleted tenant's memory was loaded again")
+		}
+	}
+	notes, err := engine.OpenSQLiteNotes(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer notes.Close()
+	if d, err := notes.Load(ctx, "mem.zz"); err != nil || d != nil {
+		t.Fatalf("rows of the deleted tenant are still stored: %v %v", d != nil, err)
+	}
+}
+
+// -allowed-hosts that names only this machine keeps local open mode.
+func TestIsolation_LoopbackAllowedHostsStayOpen(t *testing.T) {
+	e := isolationServerAt(t, false, "127.0.0.1:8085", false, "-allowed-hosts", "localhost,127.0.0.1:8085,[::1]")
+	if c, code := isoDial(t, e.url, "/mcp/t/aa", ""); c == nil {
+		t.Errorf("a tenant path with loopback-only -allowed-hosts: %d", code)
+	}
 }

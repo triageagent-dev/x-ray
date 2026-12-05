@@ -11,7 +11,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/xray"
 )
 
@@ -94,6 +95,13 @@ func (m *mapCells) sync(ctx context.Context) (registered int, err error) {
 		}
 		m.reg.RemoveSnapshotByLabel(label)
 		if err := m.reg.AddSnapshotBytes(ctx, raw); err != nil {
+			if errors.Is(err, engine.ErrReservedLabel) {
+				// Refused for its name: remember this payload, so an unchanged
+				// cell is not pulled and refused again every pass.
+				m.mu.Lock()
+				m.hashes[label] = h
+				m.mu.Unlock()
+			}
 			m.logger.Warn().Err(err).Str("cell", cell.Name).Str("map", label).Msg("map cell: not registered")
 			continue
 		}

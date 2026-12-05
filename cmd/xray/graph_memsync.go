@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,14 @@ type memorySync struct {
 	dir    string
 	sink   *memfiles.Writer
 	logger zerolog.Logger
+	// warned holds the paths already reported as skipped, so each is logged once.
+	warned map[string]bool
+	// alive reports whether the tenant still exists. A scan in flight when the
+	// tenant is deleted must not recreate its memory map (audit T14). nil = always.
+	alive func() bool
 }
+
+func (m *memorySync) gone() bool { return m.alive != nil && !m.alive() }
 
 type syncCounts struct{ added, updated, rewritten, skipped int }
 
@@ -64,16 +72,26 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 		return c, err
 	}
 	for _, path := range files {
-		if err := ctx.Err(); err != nil {
-			return c, err
+		if ctx.Err() != nil {
+			break // cancelled: still run the deleted-tenant cleanup below
 		}
 		base := filepath.Base(path)
-		if base == "MEMORY.md" {
-			continue
+		if base == "MEMORY.md" || memfiles.IsIndexName(strings.TrimSuffix(base, ".md")) {
+			continue // the index, in whatever case the file system gives it
 		}
 		project := filepath.Base(filepath.Dir(filepath.Dir(path)))
 		name := strings.TrimSuffix(base, ".md")
 		if memfiles.ValidateName("project", project) != nil || memfiles.ValidateName("name", name) != nil {
+			c.skipped++
+			continue
+		}
+		if err := memfiles.NoLinks(m.dir, project, "memory", base); err != nil {
+			m.skip(path, "a symbolic link: memory files are not read through links", err)
+			c.skipped++
+			continue
+		}
+		if st, err := os.Lstat(path); err == nil && st.Size() > mcpserver.MaxNoteBytes {
+			m.skip(path, fmt.Sprintf("larger than %d bytes, the cap on one memory", mcpserver.MaxNoteBytes), nil)
 			c.skipped++
 			continue
 		}
@@ -113,6 +131,9 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 			c.skipped++
 			continue
 		}
+		if m.gone() {
+			break
+		}
 		_, err = m.reg.Remember(ctx, label, engine.Note{
 			Text: f.Body,
 			Key:  key,
@@ -133,7 +154,19 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 			c.added++
 		}
 	}
-	return c, nil
+	if m.gone() {
+		// Deleted while this scan ran: whatever it wrote goes with the tenant.
+		// Deleting the tenant also cancels ctx, so the cleanup runs on a
+		// context of its own, or the store would refuse it and the rows return
+		// on the next start.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := m.reg.RemoveNotesMap(cctx, label); err != nil {
+			return c, err
+		}
+		return syncCounts{}, nil
+	}
+	return c, ctx.Err()
 }
 
 // run scans once and then every interval (0 = once only) until ctx is done.
@@ -161,4 +194,16 @@ func (m *memorySync) run(ctx context.Context, interval time.Duration) {
 		case <-time.After(interval):
 		}
 	}
+}
+
+// skip logs a file the scan leaves out, once per path.
+func (m *memorySync) skip(path, why string, err error) {
+	if m.warned == nil {
+		m.warned = map[string]bool{}
+	}
+	if m.warned[path] {
+		return
+	}
+	m.warned[path] = true
+	m.logger.Warn().Err(err).Str("tenant", m.tenant).Str("file", path).Msg("memory sync: file skipped, " + why)
 }

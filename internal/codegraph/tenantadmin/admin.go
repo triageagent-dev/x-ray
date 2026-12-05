@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"net/http"
 	"strings"
 	"time"
@@ -238,11 +239,7 @@ func Handler(svc *access.Service, h Hooks) http.Handler {
 
 	inner := server.NewStreamableHTTPServer(s)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		tok := ""
-		if strings.HasPrefix(auth, "Bearer ") {
-			tok = strings.TrimSpace(auth[len("Bearer "):])
-		}
+		tok := httpguard.BearerToken(r)
 		a, ok := svc.Authenticate(r.Context(), tok)
 		if !ok || !a.Admin {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="x-ray-admin"`)

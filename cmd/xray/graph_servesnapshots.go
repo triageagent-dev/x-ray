@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/rs/zerolog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,7 +53,10 @@ func runServeSnapshots(argv []string) error {
 		return err
 	}
 	defer s.close()
-	srv := &http.Server{Addr: s.addr, Handler: s.handler}
+	// A slow client cannot hold a connection open by trickling its headers, and
+	// idle keep-alives are closed (audit T9). No ReadTimeout or WriteTimeout:
+	// the MCP event stream and the /ws feed are long-lived by design.
+	srv := &http.Server{Addr: s.addr, Handler: s.handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	// Graceful shutdown: on SIGINT/SIGTERM, flush every dirty worked copy back to
 	// its snapshot so edits made since the last eviction survive the restart.
@@ -132,6 +137,20 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	accessCfg, err := access.configAuth(*addr, logger, *requireToken)
 	if err != nil {
 		return nil, err
+	}
+	// Local and open: no auth mode, a loopback address, and no other Host
+	// accepted. -allowed-hosts means something other than this machine's own
+	// clients reaches the port (a reverse proxy, a tunnel), so the tenant path
+	// alone no longer names the caller (audit T6).
+	var foreignHosts []string
+	for _, h := range accessCfg.AllowedHosts {
+		if !loopbackHost(h) {
+			foreignHosts = append(foreignHosts, h)
+		}
+	}
+	localOpen := !*requireToken && httpguard.IsLoopback(*addr) && len(foreignHosts) == 0
+	if !*requireToken && httpguard.IsLoopback(*addr) && !localOpen {
+		logger.Warn().Strs("allowedHosts", foreignHosts).Msg("tenancy: not local and open, because -allowed-hosts names hosts beyond this machine; tenant paths need an agent token and the UI hides tenant memory")
 	}
 
 	embedder, err := index.NewEmbedder(ctx, *endpoint, *model, *dims, *maxInputChars, logger)
@@ -265,7 +284,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		// is reachable only from its own machine and shows every map; one open
 		// to the network with no sign-in hides every tenant's memory. The plain
 		// /mcp hides it in every case.
-		if !*requireToken && !httpguard.IsLoopback(*addr) {
+		if !*requireToken && !localOpen {
 			hideTenants = engine.TenantVisibility("")
 		}
 	}
@@ -273,6 +292,17 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	var memory mcpserver.Rememberer
 	if *memoryMap != "" && (*writable || store != nil) {
 		memory = reg
+	}
+	// The plain /mcp takes notes with a store only behind a credential or on
+	// loopback: a store alone must not open writes to anyone who can reach a
+	// public port (audit T5). -writable still opts in explicitly.
+	plainMemory := memory
+	if !*writable && !(*requireToken || accessCfg.Token != "" || localOpen) {
+		plainMemory = nil
+	}
+	if memory != nil && plainMemory == nil {
+		logger.Warn().Str("map", *memoryMap).Msg("remember is off on the plain /mcp: a public address with no token and no -writable (tenant endpoints keep it)")
+	} else if memory != nil {
 		logger.Info().Str("map", *memoryMap).Str("defaultTTL", mcpserver.FormatTTL(noteTTL)).Msgf("memory: notes map %q, default ttl %s", *memoryMap, mcpserver.FormatTTL(noteTTL))
 	} else if *memoryMap != "" {
 		logger.Info().Msg("remember disabled: snapshot dir is read-only (run with -writable to enable); recall still serves the notes map if it is shipped")
@@ -320,6 +350,31 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 				return nil, err
 			}
 		}
+		if dropped := reg.DropUnstoredTenantMaps(); len(dropped) > 0 {
+			logger.Warn().Strs("maps", dropped).Msg("snapshot files under tenant memory labels not served: a tenant's memory lives in the store (copy one in with -store-import)")
+		}
+		if accessSvc != nil {
+			// Memory of a tenant that no longer exists (deleted on another
+			// replica while a sync wrote it back) goes now. The tenants are
+			// read after the notes: a tenant is stored before its first note,
+			// so a note whose tenant is missing here is one whose tenant went.
+			if err := accessSvc.Load(ctx); err != nil {
+				return nil, err
+			}
+			for _, l := range reg.Labels() {
+				key, ok := strings.CutPrefix(l, engine.TenantLabelPrefix)
+				if !ok {
+					continue
+				}
+				if _, live := accessSvc.Tenant(ctx, key); live {
+					continue
+				}
+				if _, err := reg.RemoveNotesMap(ctx, l); err != nil {
+					return nil, fmt.Errorf("remove the memory of deleted tenant %q: %w", key, err)
+				}
+				logger.Warn().Str("map", l).Msg("memory of a deleted tenant removed from the store")
+			}
+		}
 		if registered == 0 {
 			registered = len(reg.Labels())
 		}
@@ -355,13 +410,14 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	var plain mcpserver.Resolver = reg
 	if accessSvc != nil {
 		plain = scopedResolver{Registry: reg, visible: engine.TenantVisibility("")}
+		plainMemory = scopeMemory(plainMemory, engine.TenantVisibility(""))
 	}
-	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: memory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
+	mux.Handle("/mcp", mcpserver.NewReadOnly(mcpserver.Deps{Resolver: plain, Logger: logger, SkillsMap: *skillsMap, Memory: plainMemory, MemoryMap: *memoryMap, MemoryTTL: noteTTL}))
 	if accessSvc != nil {
 		router := newTenantRouter(accessSvc, reg, memory, *skillsMap, logger)
 		// Local and open: no auth mode on a loopback address, so a client picks
 		// its tenant by path and needs no token. Anywhere else a token is checked.
-		router.open = !*requireToken && httpguard.IsLoopback(*addr)
+		router.open = localOpen
 		if router.open {
 			logger.Info().Msg("tenancy: local and open, a tenant is chosen by its path with no token (loopback, no -require-token)")
 		}
@@ -527,7 +583,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		Int("totalNodes", totalNodes).Int("totalEdges", totalEdges).
 		Int("graphTTLMin", *graphTTLMin).Int("routeFanout", *fanout).
 		Bool("writable", *writable).Str("skillsMap", *skillsMap).
-		Str("memoryMap", *memoryMap).Bool("remember", memory != nil).
+		Str("memoryMap", *memoryMap).Bool("remember", plainMemory != nil).
 		Msg("serving from snapshots; embedder used for queries only")
 
 	var root http.Handler = mux
@@ -535,5 +591,33 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		root = authOnly(accessSvc, mux)
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
-	return &snapshotServer{handler: httpguard.Wrap(root, accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
+	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
+}
+
+// maxRequestBytes caps a request body. An MCP call carries one tool call; the
+// largest is a note, capped below it (mcpserver.MaxNoteBytes), so 1 MiB leaves
+// room and stops one agent from feeding the server unbounded bodies (audit T9).
+const maxRequestBytes = 1 << 20
+
+func capBody(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// loopbackHost reports whether an -allowed-hosts entry (a host, with or without
+// a port) names this machine only: localhost or a loopback address.
+func loopbackHost(h string) bool {
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

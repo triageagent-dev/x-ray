@@ -110,6 +110,11 @@ type Deps struct {
 	// the same pair again replaces it, none expires, and the Sink (when there
 	// is one) writes the Markdown file after the map has the memory.
 	MemoryFiles *MemoryFiles
+
+	// NoUpdate leaves update_code_graph out. A tenant endpoint sets it: the
+	// shared maps belong to every tenant, so one tenant's agent must not
+	// re-index them (audit T4).
+	NoUpdate bool
 }
 
 // MemoryFileSink writes and removes the Markdown copy of a memory.
@@ -214,7 +219,9 @@ func NewReadOnly(d Deps) http.Handler {
 	registerImpactRO(s, d)
 	registerRiskRO(s, d)
 	registerStatsRO(s, d)
-	registerUpdateRO(s, d)
+	if !d.NoUpdate {
+		registerUpdateRO(s, d)
+	}
 	registerSkillTools(s, d)
 	registerRecall(s, d)
 	registerRemember(s, d)

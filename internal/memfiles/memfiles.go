@@ -50,6 +50,31 @@ func ValidateName(kind, s string) error {
 	return nil
 }
 
+// IsIndexName reports whether a memory of this name would be the index file,
+// MEMORY.md, on a file system that ignores case (macOS by default).
+func IsIndexName(name string) bool { return strings.EqualFold(name, "MEMORY") }
+
+// NoLinks refuses a path below root that passes through a symbolic link: a
+// link planted in the memory directory would otherwise send a write, or a read,
+// to wherever it points (audit T7). Components that do not exist yet are fine.
+func NoLinks(root string, parts ...string) error {
+	p := root
+	for _, part := range parts {
+		p = filepath.Join(p, part)
+		st, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symbolic link; memory files are not written or read through links", p)
+		}
+	}
+	return nil
+}
+
 // ValidateType accepts one of ValidTypes.
 func ValidateType(t string) error {
 	for _, v := range ValidTypes {
@@ -67,6 +92,26 @@ type Writer struct {
 	mu sync.Mutex // one index update at a time
 }
 
+var (
+	writersMu sync.Mutex
+	writers   = map[string]*Writer{}
+)
+
+// WriterFor is the one Writer of dir in this process. The tool handler and the
+// directory sync of a tenant both write the index; two Writers would hold two
+// locks and could lose each other's line (audit T8).
+func WriterFor(dir string) *Writer {
+	dir = filepath.Clean(dir)
+	writersMu.Lock()
+	defer writersMu.Unlock()
+	if w := writers[dir]; w != nil {
+		return w
+	}
+	w := &Writer{Dir: dir}
+	writers[dir] = w
+	return w
+}
+
 func (w *Writer) memDir(project string) string { return filepath.Join(w.Dir, project, "memory") }
 
 // Write puts the memory's file and its line in MEMORY.md.
@@ -77,11 +122,23 @@ func (w *Writer) Write(f File) error {
 	if err := ValidateName("name", f.Name); err != nil {
 		return err
 	}
+	// Writing a memory named MEMORY (any case) would overwrite the index
+	// (audit T7). Only writes are refused: an older such memory can still be
+	// removed.
+	if IsIndexName(f.Name) {
+		return fmt.Errorf("name %q is reserved: MEMORY.md is the index", f.Name)
+	}
 	if err := ValidateType(f.Type); err != nil {
 		return err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := NoLinks(w.Dir, f.Project, "memory", f.Name+".md"); err != nil {
+		return err
+	}
+	if err := NoLinks(w.Dir, f.Project, "memory", "MEMORY.md"); err != nil {
+		return err
+	}
 	dir := w.memDir(f.Project)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -103,6 +160,12 @@ func (w *Writer) Remove(project, name string) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := NoLinks(w.Dir, project, "memory", "MEMORY.md"); err != nil {
+		return err
+	}
+	if err := NoLinks(w.Dir, project, "memory", name+".md"); err != nil {
+		return err
+	}
 	dir := w.memDir(project)
 	if err := os.Remove(filepath.Join(dir, name+".md")); err != nil && !os.IsNotExist(err) {
 		return err

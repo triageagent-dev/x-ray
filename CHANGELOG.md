@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A map cell or map file can no longer replace or drop a tenant's memory.** With a store, `mem.<tenant>` labels belong to the store: `AddSnapshotBytes`, `AddSnapshot` and `RemoveSnapshotByLabel` refuse them (`internal/codegraph/engine/registry.go`).
+- **A tenant endpoint no longer offers `update_code_graph`.** One tenant's agent could re-index the shared maps every tenant reads (`cmd/xray/graph_tenants.go`).
+- **A store no longer opens writes on a public address.** With no token and no `-writable`, the plain `/mcp` offers no `remember` beyond loopback (`cmd/xray/graph_servesnapshots.go`).
+- **Local open mode needs no `-allowed-hosts`.** A loopback server that also accepts another Host (a reverse proxy) asks a token on tenant paths and hides tenant memory in the UI.
+- **Memory files: no `MEMORY` name, no symlinks.** A memory named `MEMORY` (any case) overwrote the index; a link in the flush directory sent writes and reads to its target. Both are refused, in the writer and in the directory sync (`internal/memfiles`).
+- **Two tenants cannot share or nest a flush directory**, and a file system root is refused (`internal/codegraph/access`). The tool handler and the sync of one directory now share one writer, so index lines are not lost. A server whose start-up flags give two tenants one directory refuses to start.
+- **Limits:** a 10 s header timeout and 2 min idle timeout on the server, a 1 MiB request body cap, and a 256 KiB cap on one note or memory.
+- **One bearer parser:** the tenant and admin endpoints accept the `Bearer` scheme in any case, like the outer layer. `-auth-token-file` with `-require-token` is refused at start instead of half-working.
+- A sync scan in flight when its tenant is deleted no longer recreates the tenant's memory map. A token whose hash two agents carry (a hand-made agent cell) authenticates as neither.
+
+### Security
+- `golang.org/x/net` 0.62.0 in both modules.
+- **`forget` on a tenant with no notes yet no longer names other tenants' memory maps.** Its "no map named …; registered maps: …" error listed every map, `mem.<other>` included, because `remember` and `forget` ran without the caller's visibility rule (`cmd/xray/graph_tenants.go`). The same held for the plain `/mcp` before its notes map existed. The note store is now scoped per caller like the resolver, and the isolation suite probes a tenant that has written nothing.
+
 ### Documentation
 - The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.
 

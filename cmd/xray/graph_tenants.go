@@ -21,6 +21,7 @@ import (
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/memfiles"
 )
@@ -52,6 +53,36 @@ func (s scopedResolver) Metrics() map[string]any {
 	return scrubMetrics(s.Registry.Metrics(), s.visible)
 }
 
+// scopedMemory is the note store as one caller sees it. Remember and forget
+// name a map in their errors ("no map named …; registered maps: …"), so the
+// caller's visibility rule rides in the context there too, or a tenant whose
+// memory map does not exist yet would be told every other tenant's map.
+type scopedMemory struct {
+	mcpserver.Rememberer
+	visible func(label string) bool
+}
+
+func (s scopedMemory) Remember(ctx context.Context, label string, n mcpserver.Note) (mcpserver.Remembered, error) {
+	return s.Rememberer.Remember(engine.WithLabelFilter(ctx, s.visible), label, n)
+}
+
+func (s scopedMemory) Forget(ctx context.Context, label, qn string) (mcpserver.Forgotten, error) {
+	return s.Rememberer.Forget(engine.WithLabelFilter(ctx, s.visible), label, qn)
+}
+
+func (s scopedMemory) ForgetKey(ctx context.Context, label, key string) (mcpserver.Forgotten, error) {
+	return s.Rememberer.ForgetKey(engine.WithLabelFilter(ctx, s.visible), label, key)
+}
+
+// scopeMemory wraps m in visible; a nil store stays nil, so "memory is not
+// enabled" still answers when there is none.
+func scopeMemory(m mcpserver.Rememberer, visible func(string) bool) mcpserver.Rememberer {
+	if m == nil || visible == nil {
+		return m
+	}
+	return scopedMemory{Rememberer: m, visible: visible}
+}
+
 // parseTenants reads -tenants: a comma list of tenant keys.
 func parseTenants(s string) ([]string, error) {
 	seen := map[string]bool{}
@@ -75,19 +106,22 @@ func parseFlushDirs(s string) (map[string]string, error) {
 	for _, pair := range splitList(s) {
 		t, dir, ok := strings.Cut(pair, "=")
 		t, dir = strings.TrimSpace(t), strings.TrimSpace(dir)
-		if !ok || t == "" || dir == "" {
-			return nil, fmt.Errorf("-memory-flush-dir: %q must be tenant=dir", pair)
+		if !ok || t == "" {
+			return nil, fmt.Errorf("-memory-flush-dir: %q must be tenant=dir (tenant= clears it)", pair)
 		}
 		if !access.ValidTenantKey(t) {
 			return nil, fmt.Errorf("-memory-flush-dir: %q is not a tenant key", t)
 		}
-		if !filepath.IsAbs(dir) {
+		if dir != "" && !filepath.IsAbs(dir) {
 			return nil, fmt.Errorf("-memory-flush-dir: %q is not an absolute path", dir)
 		}
 		if _, dup := out[t]; dup {
 			return nil, fmt.Errorf("-memory-flush-dir: tenant %q is listed twice", t)
 		}
-		out[t] = filepath.Clean(dir)
+		if dir != "" {
+			dir = filepath.Clean(dir)
+		}
+		out[t] = dir
 	}
 	return out, nil
 }
@@ -96,14 +130,17 @@ func parseFlushDirs(s string) (map[string]string, error) {
 // never removes, and running it twice changes nothing.
 func seedAccess(ctx context.Context, svc *access.Service, tenants []string, flush map[string]string, grantsFile string, logger zerolog.Logger) error {
 	for _, t := range tenants {
-		if err := svc.EnsureTenant(ctx, t, flush[t]); err != nil {
+		if err := svc.EnsureTenant(ctx, t, ""); err != nil {
 			return err
 		}
 	}
-	for t, dir := range flush {
-		if err := svc.EnsureTenant(ctx, t, dir); err != nil {
-			return err
-		}
+	// All flush directories at once: the overlap check sees the final set.
+	if err := svc.SeedFlushDirs(ctx, flush); err != nil {
+		return fmt.Errorf("-memory-flush-dir: %w", err)
+	}
+	if err := svc.FlushDirOverlap(); err != nil {
+		// A store from before overlaps were refused: say so, keep serving.
+		logger.Warn().Err(err).Msg("tenants share memory through their flush directories")
 	}
 	if grantsFile == "" {
 		return nil
@@ -182,15 +219,16 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 	}
 	var sink mcpserver.MemoryFileSink
 	if tenant.FlushDir != "" {
-		sink = &memfiles.Writer{Dir: tenant.FlushDir}
+		sink = memfiles.WriterFor(tenant.FlushDir)
 	}
 	h := mcpserver.NewReadOnly(mcpserver.Deps{
 		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key)},
 		Logger:      t.logger,
 		SkillsMap:   t.skillsMap,
-		Memory:      t.memory,
+		Memory:      scopeMemory(t.memory, engine.TenantVisibility(tenant.Key)),
 		MemoryMap:   engine.TenantMapLabel(tenant.Key),
 		MemoryFiles: &mcpserver.MemoryFiles{Sink: sink},
+		NoUpdate:    true,
 	})
 	t.handlers[tenant.Key] = cachedHandler{flushDir: tenant.FlushDir, h: h}
 	return h
@@ -212,11 +250,7 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.handlerFor(tenant).ServeHTTP(w, r)
 		return
 	}
-	auth := r.Header.Get("Authorization")
-	tok := ""
-	if strings.HasPrefix(auth, "Bearer ") {
-		tok = strings.TrimSpace(auth[len("Bearer "):])
-	}
+	tok := httpguard.BearerToken(r)
 	agent, ok := t.svc.Authenticate(r.Context(), tok)
 	if !ok || !agent.Allows(key) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="x-ray"`)
@@ -280,9 +314,20 @@ func (m *syncManager) reconcile(ctx context.Context) {
 		return
 	}
 	want := map[string]string{}
+	live := map[string]bool{}
 	for _, t := range tenants {
+		live[t.Key] = true
 		if t.FlushDir != "" {
 			want[t.Key] = t.FlushDir
+		}
+	}
+	// A tenant deleted by another process or replica: stop serving its memory
+	// here. Only the registry entry goes; the store's rows are removed at the
+	// next start, when the tenants and notes are read in a safe order.
+	for _, l := range m.reg.Labels() {
+		if key, ok := strings.CutPrefix(l, engine.TenantLabelPrefix); ok && !live[key] {
+			m.reg.ForgetMap(l)
+			m.logger.Info().Str("map", l).Msg("memory of a deleted tenant no longer served")
 		}
 	}
 	m.mu.Lock()
@@ -300,7 +345,9 @@ func (m *syncManager) reconcile(ctx context.Context) {
 		}
 		cctx, cancel := context.WithCancel(ctx)
 		m.running[key] = &runningSync{dir: dir, cancel: cancel}
-		ms := &memorySync{reg: m.reg, tenant: key, dir: dir, sink: &memfiles.Writer{Dir: dir}, logger: m.logger}
+		key := key
+		ms := &memorySync{reg: m.reg, tenant: key, dir: dir, sink: memfiles.WriterFor(dir), logger: m.logger,
+			alive: func() bool { _, ok := m.svc.Tenant(context.Background(), key); return ok }}
 		go ms.run(cctx, m.every)
 	}
 }

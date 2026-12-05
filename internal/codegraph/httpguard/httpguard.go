@@ -133,8 +133,8 @@ func Wrap(next http.Handler, cfg Config) http.Handler {
 }
 
 func authorized(r *http.Request, want [32]byte, sessions *Sessions) bool {
-	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
-		return matches(strings.TrimSpace(h[7:]), want)
+	if tok, ok := Bearer(r); ok {
+		return matches(tok, want)
 	}
 	_, ok := sessions.Get(r)
 	return ok
@@ -172,4 +172,22 @@ func hostname(hostport string) string {
 		h = host
 	}
 	return strings.ToLower(strings.Trim(h, "[]"))
+}
+
+// BearerToken is the token of an Authorization: Bearer header, the scheme in
+// any case (RFC 7235), or "" without one. Every layer reads it the same way, so
+// a header one layer accepts is never refused by another (audit T11).
+func BearerToken(r *http.Request) string {
+	tok, _ := Bearer(r)
+	return tok
+}
+
+// Bearer is BearerToken that also says whether the request carried the Bearer
+// scheme at all, so a caller can refuse a bad bearer header instead of falling
+// back to a session cookie.
+func Bearer(r *http.Request) (string, bool) {
+	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:]), true
+	}
+	return "", false
 }

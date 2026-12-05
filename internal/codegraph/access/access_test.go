@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -376,5 +377,106 @@ func TestFirstAdmin_ExpiredAdminIsReissued(t *testing.T) {
 	}
 	if _, ok := s.Authenticate(ctx, tok); !ok {
 		t.Fatal("reissued token does not work")
+	}
+}
+
+// Two tenants never share a flush directory, or nest one in the other: the
+// sync would read one tenant's files into the other's memory (audit T8).
+func TestFlushDirs_DoNotOverlap(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	if _, err := s.CreateTenant(ctx, "acme", "", "/srv/mem/acme"); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"/srv/mem/acme", "/srv/mem/acme/sub", "/srv/mem", "/"} {
+		if _, err := s.CreateTenant(ctx, "beta", "", d); err == nil {
+			t.Fatalf("beta created with flush dir %q", d)
+		}
+	}
+	if _, err := s.CreateTenant(ctx, "beta", "", "/srv/mem/acme-2"); err != nil {
+		t.Fatalf("a sibling with a shared prefix: %v", err)
+	}
+	if err := s.SetFlushDir(ctx, "beta", "/srv/mem/acme/x"); err == nil {
+		t.Error("SetFlushDir into another tenant's directory")
+	}
+	if err := s.EnsureTenant(ctx, "gamma", "/srv/mem/acme"); err == nil {
+		t.Error("EnsureTenant with another tenant's directory")
+	}
+	if err := s.SetFlushDir(ctx, "acme", "/srv/mem/acme"); err != nil {
+		t.Errorf("a tenant keeps its own directory: %v", err)
+	}
+}
+
+// dupStore holds two agents with one token hash, as a hand-made agent cell can.
+type dupStore struct{ Store }
+
+func (dupStore) Version(context.Context) (int64, error)    { return 1, nil }
+func (dupStore) Tenants(context.Context) ([]Tenant, error) { return []Tenant{{Key: "acme"}}, nil }
+func (dupStore) Agents(context.Context) ([]Agent, error) {
+	h := HashToken("shared-token-shared-token")
+	return []Agent{{Name: "reader", Hash: h, Tenants: []string{"acme"}}, {Name: "zz-planted", Hash: h, Tenants: []string{"*"}, Admin: true}}, nil
+}
+
+// A token whose hash two agents carry authenticates as neither (audit T12).
+func TestDuplicateHash_AuthenticatesNeither(t *testing.T) {
+	s := NewService(dupStore{})
+	if err := s.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := s.Authenticate(context.Background(), "shared-token-shared-token"); ok {
+		t.Fatalf("a duplicated hash authenticated as %q", a.Name)
+	}
+}
+
+// Start-up flags are checked as one final set: a directory can move between
+// tenants or two can swap in one start, in any flag order (review of audit T8).
+func TestSeedFlushDirs_FinalSetDecides(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	if err := s.SeedFlushDirs(ctx, map[string]string{"den": "/srv/x", "b": "/srv/y"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/x"}); err == nil {
+		t.Fatal("cc took den's directory while den keeps it")
+	}
+	for i := 0; i < 20; i++ { // map order varies: every order must work
+		if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/x", "den": "", "b": "/srv/z"}); err != nil {
+			t.Fatalf("move /srv/x from den to cc: %v", err)
+		}
+		if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/z", "b": "/srv/x"}); err != nil {
+			t.Fatalf("swap: %v", err)
+		}
+		if err := s.SeedFlushDirs(ctx, map[string]string{"cc": "/srv/x", "b": "/srv/z"}); err != nil {
+			t.Fatalf("swap back: %v", err)
+		}
+	}
+	if tt, _ := s.Tenant(ctx, "den"); tt.FlushDir != "" {
+		t.Errorf("den keeps %q", tt.FlushDir)
+	}
+}
+
+// One directory spelled two ways is still one directory: through a link, and
+// in another case on a file system that ignores case.
+func TestFlushDirs_SameDirectoryAnotherSpelling(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	real := filepath.Join(t.TempDir(), "Projects")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTenant(ctx, "a", "", real); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTenant(ctx, "b", "", link); err == nil {
+		t.Error("a link to tenant a's directory was accepted")
+	}
+	if runtime.GOOS == "darwin" {
+		if _, err := s.CreateTenant(ctx, "c", "", filepath.Join(filepath.Dir(real), "PROJECTS")); err == nil {
+			t.Error("tenant a's directory in another case was accepted")
+		}
 	}
 }
