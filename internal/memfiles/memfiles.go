@@ -102,6 +102,7 @@ var (
 // directory sync of a tenant both write the index; two Writers would hold two
 // locks and could lose each other's line (audit T8).
 func WriterFor(dir string) *Writer {
+	dir = filepath.Clean(dir)
 	writersMu.Lock()
 	defer writersMu.Unlock()
 	if w := writers[dir]; w != nil {

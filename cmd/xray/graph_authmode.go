@@ -110,8 +110,8 @@ func authOnly(svc *access.Service, next http.Handler) http.Handler {
 			a  access.Agent
 			ok bool
 		)
-		if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-			a, ok = svc.Authenticate(r.Context(), strings.TrimSpace(auth[7:]))
+		if tok, bearer := httpguard.Bearer(r); bearer {
+			a, ok = svc.Authenticate(r.Context(), tok)
 		} else if !tenantRoute {
 			if ses, live := sessions.Get(r); live {
 				a, ok = svc.ByHash(r.Context(), ses.Subject)

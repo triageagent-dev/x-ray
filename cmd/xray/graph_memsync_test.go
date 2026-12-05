@@ -16,6 +16,12 @@ import (
 
 func syncFixture(t *testing.T) (*memorySync, string, *engine.Registry) {
 	t.Helper()
+	m, mem, reg, _ := syncFixtureStore(t)
+	return m, mem, reg
+}
+
+func syncFixtureStore(t *testing.T) (*memorySync, string, *engine.Registry, engine.NotesStore) {
+	t.Helper()
 	emb := hashEmbedder{dims: 16}
 	reg := engine.NewRegistry(emb, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
 	st, err := engine.OpenSQLiteNotes(filepath.Join(t.TempDir(), "x.db"))
@@ -38,7 +44,7 @@ func syncFixture(t *testing.T) (*memorySync, string, *engine.Registry) {
 	write("a.md", "---\nname: a\ndescription: \"First memory\"\nmetadata:\n  type: feedback\n  originSessionId: s1\n---\n\nBody of a.\n")
 	write("b.md", "# Plain note\n\nBody of b.\n")
 	write("bad name.md", "ignored")
-	return &memorySync{reg: reg, tenant: "den", dir: dir, sink: &memfiles.Writer{Dir: dir}, logger: zerolog.Nop()}, mem, reg
+	return &memorySync{reg: reg, tenant: "den", dir: dir, sink: &memfiles.Writer{Dir: dir}, logger: zerolog.Nop()}, mem, reg, st
 }
 
 func nodeOf(t *testing.T, reg *engine.Registry, key string) (string, map[string]string) {
@@ -159,5 +165,33 @@ func TestMemorySync_DeletedTenantIsNotRecreated(t *testing.T) {
 		if l == "mem.den" {
 			t.Fatal("a scan for a deleted tenant created its memory map")
 		}
+	}
+}
+
+// The real delete: the tenant goes and the sync's context is cancelled while a
+// scan runs. The cleanup must still remove the map, from memory and from the
+// store, though its own context is already cancelled (review of audit T14).
+func TestMemorySync_DeletedTenantCleanupSurvivesCancel(t *testing.T) {
+	m, _, reg, st := syncFixtureStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	deleted := false
+	m.alive = func() bool {
+		if !deleted {
+			// The first Remember goes through; then the tenant is deleted and
+			// its sync cancelled, as tenant_delete does.
+			deleted = true
+			return true
+		}
+		cancel()
+		return false
+	}
+	_, _ = m.scan(ctx)
+	for _, l := range reg.Labels() {
+		if l == "mem.den" {
+			t.Fatal("the deleted tenant's memory map is still registered")
+		}
+	}
+	if d, err := st.Load(context.Background(), "mem.den"); err != nil || d != nil {
+		t.Fatalf("the deleted tenant's rows are still in the store: %v %v", d != nil, err)
 	}
 }

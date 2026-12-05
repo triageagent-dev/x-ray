@@ -133,14 +133,14 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		return nil, err
 	}
 	accessCfg, err := access.configAuth(*addr, logger, *requireToken)
+	if err != nil {
+		return nil, err
+	}
 	// Local and open: no auth mode, a loopback address, and no other Host
 	// accepted. -allowed-hosts means something other than this machine's own
 	// clients reaches the port (a reverse proxy, a tunnel), so the tenant path
 	// alone no longer names the caller (audit T6).
 	localOpen := !*requireToken && httpguard.IsLoopback(*addr) && len(accessCfg.AllowedHosts) == 0
-	if err != nil {
-		return nil, err
-	}
 
 	embedder, err := index.NewEmbedder(ctx, *endpoint, *model, *dims, *maxInputChars, logger)
 	if err != nil {
@@ -289,7 +289,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	if !*writable && !(*requireToken || accessCfg.Token != "" || localOpen) {
 		plainMemory = nil
 	}
-	if memory != nil {
+	if memory != nil && plainMemory == nil {
+		logger.Warn().Str("map", *memoryMap).Msg("remember is off on the plain /mcp: a public address with no token and no -writable (tenant endpoints keep it)")
+	} else if memory != nil {
 		logger.Info().Str("map", *memoryMap).Str("defaultTTL", mcpserver.FormatTTL(noteTTL)).Msgf("memory: notes map %q, default ttl %s", *memoryMap, mcpserver.FormatTTL(noteTTL))
 	} else if *memoryMap != "" {
 		logger.Info().Msg("remember disabled: snapshot dir is read-only (run with -writable to enable); recall still serves the notes map if it is shipped")
@@ -545,7 +547,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		Int("totalNodes", totalNodes).Int("totalEdges", totalEdges).
 		Int("graphTTLMin", *graphTTLMin).Int("routeFanout", *fanout).
 		Bool("writable", *writable).Str("skillsMap", *skillsMap).
-		Str("memoryMap", *memoryMap).Bool("remember", memory != nil).
+		Str("memoryMap", *memoryMap).Bool("remember", plainMemory != nil).
 		Msg("serving from snapshots; embedder used for queries only")
 
 	var root http.Handler = mux

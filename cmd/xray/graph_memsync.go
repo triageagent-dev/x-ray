@@ -69,8 +69,8 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 		return c, err
 	}
 	for _, path := range files {
-		if err := ctx.Err(); err != nil {
-			return c, err
+		if ctx.Err() != nil {
+			break // cancelled: still run the deleted-tenant cleanup below
 		}
 		base := filepath.Base(path)
 		if base == "MEMORY.md" {
@@ -147,12 +147,17 @@ func (m *memorySync) scan(ctx context.Context) (syncCounts, error) {
 	}
 	if m.gone() {
 		// Deleted while this scan ran: whatever it wrote goes with the tenant.
-		if _, err := m.reg.RemoveNotesMap(ctx, label); err != nil {
+		// Deleting the tenant also cancels ctx, so the cleanup runs on a
+		// context of its own, or the store would refuse it and the rows return
+		// on the next start.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := m.reg.RemoveNotesMap(cctx, label); err != nil {
 			return c, err
 		}
 		return syncCounts{}, nil
 	}
-	return c, nil
+	return c, ctx.Err()
 }
 
 // run scans once and then every interval (0 = once only) until ctx is done.
