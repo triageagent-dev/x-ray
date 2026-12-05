@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/rs/zerolog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,7 +34,58 @@ import (
 // carry their vectors — so the embedder is used only to embed queries (search
 // and routing). Repos are baked into snapshots by `xray graph snapshot`; there is
 // no -repo flag and no update/reindex control plane (snapshots are immutable).
+// snapshotServer is a built serve-snapshots server: its handler, ready to
+// listen, and what it must close.
+type snapshotServer struct {
+	handler http.Handler
+	addr    string
+	reg     *engine.Registry
+	logger  zerolog.Logger
+	close   func()
+}
+
 func runServeSnapshots(argv []string) error {
+	ctx := context.Background()
+	s, err := buildServeSnapshots(ctx, argv)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	srv := &http.Server{Addr: s.addr, Handler: s.handler}
+
+	// Graceful shutdown: on SIGINT/SIGTERM, flush every dirty worked copy back to
+	// its snapshot so edits made since the last eviction survive the restart.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		s.logger.Info().Msg("shutdown: flushing dirty worked copies")
+		s.reg.FlushAll(ctx)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// buildServeSnapshots parses the flags and assembles the server without
+// listening, so a test can serve the same handler (the tenant isolation suite).
+func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer, err error) {
+	var closers []func()
+	closeAll := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
+	defer func() {
+		if err != nil {
+			closeAll()
+		}
+	}()
 	fs := flag.NewFlagSet("serve-snapshots", flag.ExitOnError)
 	snapDir := fs.String("snapshot-dir", "", "directory of <label>.graph.gob.gz snapshots to serve (required)")
 	addr := fs.String("addr", "127.0.0.1:8085", "MCP HTTP listen address; loopback by default — give a host (\":8085\" for every interface, as the container does) to expose it, and set -auth-token-file when you do")
@@ -68,31 +120,30 @@ func runServeSnapshots(argv []string) error {
 	_ = fs.Parse(argv)
 
 	if *snapDir == "" && *storeKind != "cells" {
-		return fmt.Errorf("-snapshot-dir is required (build snapshots with `xray graph snapshot`); with -store cells maps may come from mental_map cells instead")
+		return nil, fmt.Errorf("-snapshot-dir is required (build snapshots with `xray graph snapshot`); with -store cells maps may come from mental_map cells instead")
 	}
 
 	logger := newLogger(*logLevel)
-	ctx := context.Background()
 
 	keys, err := loadSnapshotKeys(*keyPath, *recipient)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	accessCfg, err := access.configAuth(*addr, logger, *requireToken)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	embedder, err := index.NewEmbedder(ctx, *endpoint, *model, *dims, *maxInputChars, logger)
 	if err != nil {
-		return fmt.Errorf("embedder: %w", err)
+		return nil, fmt.Errorf("embedder: %w", err)
 	}
 	embedder.SetMaxInputTokens(*maxInputTokens)
 	fp := engine.EmbedFingerprint{Model: *model, Dims: *dims, MaxInputChars: *maxInputChars, MaxInputTokens: *maxInputTokens}
 
 	noteTTL, err := mcpserver.ParseTTL(*memoryTTL)
 	if err != nil {
-		return fmt.Errorf("-memory-ttl: %w", err)
+		return nil, fmt.Errorf("-memory-ttl: %w", err)
 	}
 
 	graphTTL := time.Duration(*graphTTLMin) * time.Minute
@@ -129,13 +180,13 @@ func runServeSnapshots(argv []string) error {
 		kind = "sqlite"
 	}
 	if kind != "" && kind != "sqlite" && kind != "cells" {
-		return fmt.Errorf("-store %q: use sqlite or cells", kind)
+		return nil, fmt.Errorf("-store %q: use sqlite or cells", kind)
 	}
 	if kind == "sqlite" && *storePath == "" {
-		return fmt.Errorf("-store sqlite needs -store-path")
+		return nil, fmt.Errorf("-store sqlite needs -store-path")
 	}
 	if kind == "cells" && *storePath != "" {
-		return fmt.Errorf("-store cells keeps everything in the cluster: do not give -store-path")
+		return nil, fmt.Errorf("-store cells keeps everything in the cluster: do not give -store-path")
 	}
 	var store engine.NotesStore
 	var accessBackend tenantacc.Store
@@ -145,21 +196,21 @@ func runServeSnapshots(argv []string) error {
 	case "sqlite":
 		sn, err := engine.OpenSQLiteNotes(*storePath)
 		if err != nil {
-			return fmt.Errorf("-store-path: %w", err)
+			return nil, fmt.Errorf("-store-path: %w", err)
 		}
-		defer sn.Close()
+		closers = append(closers, func() { sn.Close() })
 		store = sn
 		as, err := tenantacc.OpenSQLite(*storePath)
 		if err != nil {
-			return fmt.Errorf("access store: %w", err)
+			return nil, fmt.Errorf("access store: %w", err)
 		}
-		defer as.Close()
+		closers = append(closers, func() { as.Close() })
 		accessBackend = as
 		logger.Info().Str("path", *storePath).Msg("store: SQLite; notes maps persist as rows, not as files")
 	case "cells":
 		kc, ns, err := clusterClient(*storeNS)
 		if err != nil {
-			return fmt.Errorf("-store cells: %w", err)
+			return nil, fmt.Errorf("-store cells: %w", err)
 		}
 		cellClient, cellNS = kc, ns
 		store = cellstore.NewNotes(kc, ns)
@@ -174,33 +225,33 @@ func runServeSnapshots(argv []string) error {
 	var accessSvc *tenantacc.Service
 	seedTenants, err := parseTenants(*tenantsFlag)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	seedFlush, err := parseFlushDirs(*flushDirs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if kind == "" && (len(seedTenants) > 0 || len(seedFlush) > 0 || *grantsFile != "" || *requireToken) {
-		return fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, and -require-token need a store (-store-path or -store cells): tenants and agents live in the store")
+		return nil, fmt.Errorf("-tenants, -memory-flush-dir, -agent-grants-file, and -require-token need a store (-store-path or -store cells): tenants and agents live in the store")
 	}
 	var hideTenants func(string) bool
 	if accessBackend != nil {
 		accessSvc = tenantacc.NewService(accessBackend)
 		if err := accessSvc.Load(ctx); err != nil {
-			return fmt.Errorf("access store: %w", err)
+			return nil, fmt.Errorf("access store: %w", err)
 		}
 		if err := seedAccess(ctx, accessSvc, seedTenants, seedFlush, *grantsFile, logger); err != nil {
-			return err
+			return nil, err
 		}
 		// A fresh store (or one whose every admin has expired) gets an admin.
 		// Its token is printed once, here, and only its hash is kept.
 		firstTTL, err := tenantacc.ParseTTL(*tokenTTL)
 		if err != nil {
-			return fmt.Errorf("-agent-token-ttl: %w", err)
+			return nil, fmt.Errorf("-agent-token-ttl: %w", err)
 		}
 		tok, err := accessSvc.EnsureAdmin(ctx, firstTTL)
 		if err != nil {
-			return fmt.Errorf("first admin: %w", err)
+			return nil, fmt.Errorf("first admin: %w", err)
 		}
 		if tok != "" {
 			fmt.Fprintf(os.Stderr, "\nX-Ray: no working admin agent, so agent %q was given a new token.\n"+
@@ -231,10 +282,10 @@ func runServeSnapshots(argv []string) error {
 	if *snapDir != "" {
 		matches, err = filepath.Glob(filepath.Join(*snapDir, "*.graph.gob.gz"))
 		if err != nil {
-			return fmt.Errorf("glob snapshots: %w", err)
+			return nil, fmt.Errorf("glob snapshots: %w", err)
 		}
 		if len(matches) == 0 && kind != "cells" {
-			return fmt.Errorf("no *.graph.gob.gz snapshots in %s — build them with `xray graph snapshot`", *snapDir)
+			return nil, fmt.Errorf("no *.graph.gob.gz snapshots in %s — build them with `xray graph snapshot`", *snapDir)
 		}
 	}
 	registered := 0
@@ -255,7 +306,7 @@ func runServeSnapshots(argv []string) error {
 		// The store's maps replace any file of the same label; then the files
 		// named for import are copied in once, if the store does not hold them.
 		if err := reg.LoadStoredNotes(ctx); err != nil {
-			return err
+			return nil, err
 		}
 		imports := splitList(*storeImport)
 		if len(imports) == 0 && *memoryMap != "" {
@@ -266,7 +317,7 @@ func runServeSnapshots(argv []string) error {
 		}
 		for _, label := range imports {
 			if _, err := reg.ImportNotesFile(ctx, label); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if registered == 0 {
@@ -274,7 +325,7 @@ func runServeSnapshots(argv []string) error {
 		}
 	}
 	if registered == 0 && kind != "cells" {
-		return fmt.Errorf("no usable snapshots in %s (all failed fingerprint/format checks)", *snapDir)
+		return nil, fmt.Errorf("no usable snapshots in %s (all failed fingerprint/format checks)", *snapDir)
 	}
 
 	// Snapshots are registered header-only (bodies load lazily on first use), so
@@ -321,7 +372,7 @@ func runServeSnapshots(argv []string) error {
 		}
 		defTTL, err := tenantacc.ParseTTL(*tokenTTL)
 		if err != nil {
-			return fmt.Errorf("-agent-token-ttl: %w", err)
+			return nil, fmt.Errorf("-agent-token-ttl: %w", err)
 		}
 		admin := tenantadmin.Handler(accessSvc, tenantadmin.Hooks{
 			DefaultTokenTTL: defTTL,
@@ -484,23 +535,5 @@ func runServeSnapshots(argv []string) error {
 		root = authOnly(accessSvc, mux)
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
-	srv := &http.Server{Addr: *addr, Handler: httpguard.Wrap(root, accessCfg)}
-
-	// Graceful shutdown: on SIGINT/SIGTERM, flush every dirty worked copy back to
-	// its snapshot so edits made since the last eviction survive the restart.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		logger.Info().Msg("shutdown: flushing dirty worked copies")
-		reg.FlushAll(ctx)
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-	}()
-
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return &snapshotServer{handler: httpguard.Wrap(root, accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
 }
