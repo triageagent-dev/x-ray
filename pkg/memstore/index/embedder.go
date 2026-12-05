@@ -343,7 +343,7 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return cutOnRune(s, n) + "…"
 }
 
 func (e *Embedder) embedVertex(ctx context.Context, text string, taskType string) ([]float32, int64, error) {

@@ -243,7 +243,7 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return capBytes(s, n) + "…"
 }
 
 // embeddingRequest is the OpenAI-compatible request body.

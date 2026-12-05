@@ -131,3 +131,15 @@ func TestEmbed_WhenTheTokenizerFailsTheByteCappedTextIsSent(t *testing.T) {
 		}
 	}
 }
+
+// The log preview of an over-cap or cut input ends on a whole character.
+func TestTruncate_LogPreviewCutsOnRuneBoundary(t *testing.T) {
+	for _, in := range []string{strings.Repeat("ї", 10), strings.Repeat("😀", 10)} {
+		if got := strings.TrimSuffix(truncate(in, 5), "…"); !utf8.ValidString(got) || len(got) > 5 {
+			t.Fatalf("truncate(%q, 5) = %q, want at most 5 bytes of whole characters", in, got)
+		}
+	}
+	if got := truncate("abcdefgh", 5); got != "abcde…" {
+		t.Fatalf("got %q", got)
+	}
+}
