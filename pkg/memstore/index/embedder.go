@@ -168,7 +168,7 @@ func (e *Embedder) inputText(text string) string {
 	if e == nil || len(text) <= e.maxInputChars {
 		return text
 	}
-	return text[:e.maxInputChars]
+	return cutOnRune(text, e.maxInputChars)
 }
 
 // EmbedDocument returns the embedding vector for a document to be indexed.
