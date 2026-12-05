@@ -178,3 +178,21 @@ jobs:
           echo 'the first admin flag and mount must be wired when enabled, and absent by default' >&2
           exit 1
         fi
+
+    # Replicas of the memory server get the leader election and the mesh; the
+    # `xray graph` servers (serve, serve-snapshots) define neither flag, so their replicas must not.
+    - name: Render the replicated charts
+      run: |
+        set -euo pipefail
+        helm template xray charts/xray -n xray --set replicaCount=2 > /tmp/memory-ha.yaml
+        grep -q -- '- --leader-elect' /tmp/memory-ha.yaml
+        grep -q -- '- --mesh-tls-dir=' /tmp/memory-ha.yaml
+        grep -q 'name: xray-mesh-tls' /tmp/memory-ha.yaml
+        for mode in serve-snapshots serve; do
+          helm template xray charts/xray -n xray --set replicaCount=2 \
+            --set-json "args=[\"graph\",\"${mode}\",\"-addr=:80\"]" > /tmp/graph-ha.yaml
+          if grep -q -e '- --leader-elect' -e '- --mesh-' -e 'xray-mesh' -e 'coordination.k8s.io' /tmp/graph-ha.yaml; then
+            echo "the graph ${mode} render carries a flag or object only the memory server has" >&2
+            exit 1
+          fi
+        done

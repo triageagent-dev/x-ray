@@ -12,7 +12,8 @@ extraVolumeMounts: []
 
 # Elect one replica, with a Kubernetes Lease, for the work that must run once
 # (sweeps that delete expired memory, cell write-backs; ADR-068). On by itself
-# when replicaCount is above 1; set true to elect with a single replica.
+# when replicaCount is above 1 and the server is the memory server (`xray serve`,
+# not an `xray graph` mode); set true to elect with a single replica.
 leaderElect: false
 
 # The first admin's token of `xray graph serve-snapshots` (ADR-069): the chart
@@ -33,7 +34,8 @@ firstAdmin:
 # The replica mesh (ADR-068): replicas share their counters, daily token spend,
 # logins, OAuth client registrations and authorization codes over mutual TLS, with
 # a self-signed certificate the chart generates. On by itself when replicaCount is
-# above 1; set enabled to run it with one replica.
+# above 1 and the server is the memory server (not an `xray graph` mode);
+# set enabled to run it with one replica.
 mesh:
   enabled: false
   port: 8085
