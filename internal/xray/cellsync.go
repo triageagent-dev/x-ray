@@ -210,7 +210,7 @@ func (s *CellSyncer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		s.removeMapCell(cell)
 	}
 
-	d, err := s.syncCellDecision(ctx, cell)
+	d, err := s.syncCellDecision(ctx, cell, true)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("cell", cell.Name).Msg("reconcile failed; will retry")
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
@@ -227,13 +227,16 @@ func (s *CellSyncer) SyncCell(ctx context.Context, cell *mcell.MemoryCell) error
 }
 
 func (s *CellSyncer) syncCell(ctx context.Context, cell *mcell.MemoryCell) error {
-	_, err := s.syncCellDecision(ctx, cell)
+	_, err := s.syncCellDecision(ctx, cell, false)
 	return err
 }
 
 // syncCellDecision brings one cell into the store and the vector index as
-// cellsync.Decide says, and returns what it decided.
-func (s *CellSyncer) syncCellDecision(ctx context.Context, cell *mcell.MemoryCell) (cellsync.Decision, error) {
+// cellsync.Decide says, and returns what it decided. watched is true for a cell
+// read in event order (the reconcile): only then does the store take its
+// resourceVersion as a newer cell version. A cell from a list may be older than
+// what a live update already delivered, so it is mirrored without one.
+func (s *CellSyncer) syncCellDecision(ctx context.Context, cell *mcell.MemoryCell, watched bool) (cellsync.Decision, error) {
 	// Graph-carrying cell (Data["graph"]): register its gob as an in-memory map so
 	// search_graph et al. can query it — no OCI image-volume, no restart. The cell's
 	// text still indexes normally below (it's the map's human-facing description);
@@ -282,7 +285,13 @@ func (s *CellSyncer) syncCellDecision(ctx context.Context, cell *mcell.MemoryCel
 	}
 
 	// Follow what the cluster holds: the store (keyword index, change events).
-	s.memory.MirrorCell(cell)
+	mirrored := cell
+	if !watched {
+		listed := *cell
+		listed.ResourceVersion = ""
+		mirrored = &listed
+	}
+	s.memory.MirrorCell(mirrored)
 
 	if d.ClearEmbedding {
 		// A private cell is never embedded into the shared vector index. One that

@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -742,4 +743,102 @@ func TestMirrorCell_TakesGitOpsRestoreOfConsolidatedCell(t *testing.T) {
 		return changed
 	}, "doc-1", "doc-2")
 	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
+}
+
+// TestSeedAll_AListTakenBeforeARetireDoesNotResurrectTheCell: SeedAll lists the
+// cells at its start while live updates run (at startup and when a replica
+// takes the lease). A cell retired in between arrives late as the stale list
+// copy, with a resourceVersion the store has not seen and an older stamp; it
+// must not make the cell active again. Only the watch path takes a restore.
+func TestSeedAll_AListTakenBeforeARetireDoesNotResurrectTheCell(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	var staleList []mcell.MemoryCell
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := cl.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if l, ok := list.(*mcell.MemoryCellList); ok && staleList != nil {
+				l.Items = staleList // the list as it was taken before the retire
+			}
+			return nil
+		},
+	}).Build()
+	mem := NewMemoryStore()
+	syncer := NewCellSyncer(c, mem, zerolog.Nop())
+
+	cell := &mcell.MemoryCell{Spec: mcell.MemoryCellSpec{
+		ID: "doc-1", Kind: "stable_fact", Scope: "public", Subject: "policy", Title: "Access policy",
+		Content: "Access to production requires a ticket.", Status: "active",
+		UpdatedAt: metav1.NewTime(time.Now().Add(-time.Hour)),
+	}}
+	cell.Name, cell.Namespace = cellResourceName("doc-1"), "ns"
+	require.NoError(t, c.Create(ctx, cell))
+	key := k8stypes.NamespacedName{Namespace: "ns", Name: cell.Name}
+	req := ctrl.Request{NamespacedName: key}
+
+	_, err := syncer.Reconcile(ctx, req) // the watch delivers the manifest
+	require.NoError(t, err)
+	listed := &mcell.MemoryCellList{}
+	require.NoError(t, c.List(ctx, listed, client.InNamespace("ns")))
+	staleList = listed.Items // SeedAll's list, taken now
+
+	require.NotNil(t, mem.Expire("doc-1")) // the retire, here
+	retired := &mcell.MemoryCell{}
+	require.NoError(t, c.Get(ctx, key, retired))
+	retired.Spec.Status = "stale"
+	retired.Spec.UpdatedAt = metav1.NewTime(time.Now())
+	require.NoError(t, c.Update(ctx, retired)) // its write, a new resourceVersion
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "stale", mem.GetItem("doc-1").Status)
+
+	require.NoError(t, syncer.SeedAll(ctx, "ns")) // the stale list copy arrives late
+	assert.Equal(t, "stale", mem.GetItem("doc-1").Status, "the stale list copy must not resurrect the cell")
+}
+
+// TestReconcile_TakesGitOpsRestoreOfRetiredCell: the restore reaches the store
+// through the reconcile, the path that passes the resourceVersion. A retire is
+// written and read back, then Flux puts the manifest back (active, its older
+// updatedAt, a new resourceVersion); the next reconcile must make it active.
+func TestReconcile_TakesGitOpsRestoreOfRetiredCell(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	mem := NewMemoryStore()
+	syncer := NewCellSyncer(c, mem, zerolog.Nop())
+
+	manifest := mcell.MemoryCellSpec{
+		ID: "doc-1", Kind: "stable_fact", Scope: "public", Subject: "policy", Title: "Access policy",
+		Content: "Access to production requires a ticket.", Status: "active",
+		UpdatedAt: metav1.NewTime(time.Now().Add(-time.Hour)),
+	}
+	cell := &mcell.MemoryCell{Spec: manifest}
+	cell.Name, cell.Namespace = cellResourceName("doc-1"), "ns"
+	require.NoError(t, c.Create(ctx, cell))
+	key := k8stypes.NamespacedName{Namespace: "ns", Name: cell.Name}
+	req := ctrl.Request{NamespacedName: key}
+	_, err := syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NotNil(t, mem.Expire("doc-1")) // the retire and its write
+	retired := &mcell.MemoryCell{}
+	require.NoError(t, c.Get(ctx, key, retired))
+	retired.Spec.Status = "stale"
+	retired.Spec.UpdatedAt = metav1.NewTime(time.Now())
+	require.NoError(t, c.Update(ctx, retired))
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "stale", mem.GetItem("doc-1").Status)
+
+	restored := &mcell.MemoryCell{}
+	require.NoError(t, c.Get(ctx, key, restored))
+	restored.Spec = manifest // Flux puts the manifest back
+	require.NoError(t, c.Update(ctx, restored))
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status, "the restore must reach the store through the reconcile")
 }
