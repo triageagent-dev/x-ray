@@ -93,7 +93,7 @@ func newQueryEmbedCache(backend queryEmbedBackend, capacity, maxChars int) *quer
 // queries identical after truncation key to the same cache entry.
 func (c *queryEmbedCache) truncateKey(text string) string {
 	if c.maxChars > 0 && len(text) > c.maxChars {
-		return text[:c.maxChars]
+		return cutOnRune(text, c.maxChars)
 	}
 	return text
 }

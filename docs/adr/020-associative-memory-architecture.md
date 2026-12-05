@@ -32,6 +32,8 @@ Use an **in-process HNSW graph** as the unified memory substrate, backed by **Ku
 
 ## Memory Kind Taxonomy
 
+> **Superseded in part by [ADR-037](037-scope-as-privacy-axis.md).** The `agent_note` kind below is retired (a note is `kind=note` with `scope=private`), and `scope` is `public` or `private`, not `global|domain|service`.
+
 Each MemoryCell has a `kind` field that maps to a real cognitive category. Kinds determine how the model reasons about an item, how long it lives, and where it appears in the Voronoi graph UI.
 
 | Kind | Meaning | Expires? |

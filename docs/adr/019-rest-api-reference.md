@@ -248,6 +248,8 @@ Returns `200 ok` when the server is up.
 
 ---
 
+> **Superseded in part by [ADR-037](037-scope-as-privacy-axis.md).** The `agent_note` kind named in the `kind` values and in the page table below is retired; a note is `kind=note` with `scope=private`.
+
 ## MemoryItem Schema
 
 ```jsonc

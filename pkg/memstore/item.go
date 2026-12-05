@@ -33,6 +33,11 @@ type Item struct {
 	// zero just like content and tags. Never persisted.
 	LinksSet bool `json:"-"`
 
+	// ResourceVersion is the Kubernetes resourceVersion of the cell this item
+	// was read from. Mirror uses it, with equality only, to tell a new version
+	// of the cell from one it has already taken. Never persisted.
+	ResourceVersion string `json:"-"`
+
 	// lex is the item's precomputed lexical-search cache (see lexicalCache). It
 	// is replaced whole, never mutated in place, so a shallow copy shares it
 	// safely, and it never reaches a cell.

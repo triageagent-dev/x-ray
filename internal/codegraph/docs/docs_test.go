@@ -3,6 +3,7 @@ package docs
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestParse_NoDuplicateOverview_WhenPreambleIsFrontMatter(t *testing.T) {
@@ -110,4 +111,22 @@ func TestFencedHeadingStaysInBody(t *testing.T) {
 		}
 	}
 	t.Fatal("Real Section not found")
+}
+
+func TestCapChars_CutsOnRuneBoundary(t *testing.T) {
+	for _, tc := range []struct{ name, in string }{
+		{"ukrainian_2_byte", strings.Repeat("ї", 10)},
+		{"emoji_4_byte", strings.Repeat("😀", 10)},
+	} {
+		got := capChars(tc.in, 5) // 5 falls inside a rune for both
+		if !utf8.ValidString(got) || len(got) > 5 {
+			t.Fatalf("%s: got %q (%d bytes), want valid UTF-8 of at most 5 bytes", tc.name, got, len(got))
+		}
+	}
+	if got := capChars("abcdefgh", 5); got != "abcde" {
+		t.Fatalf("ASCII: got %q, want abcde", got)
+	}
+	if got := capChars("abc", 5); got != "abc" {
+		t.Fatalf("short: got %q", got)
+	}
 }

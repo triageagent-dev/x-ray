@@ -84,8 +84,10 @@ type SearchConfig struct {
 	SubjectRouting bool
 }
 
-// Searcher is hybrid search over a Store: lexical first, semantic fused in
-// when the lexical answer is not confident, then reranked.
+// Searcher is hybrid search over a Store: keyword and semantic results fused,
+// then reranked. With AlwaysFuse off (the zero value) a confident lexical answer
+// skips the semantic channel; the xray server sets AlwaysFuse unless
+// --search-lexical-shortcircuit is given.
 type Searcher struct {
 	cfg   SearchConfig
 	store *Store

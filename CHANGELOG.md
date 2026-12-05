@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- **A voice session can follow links between memory cells.** The voice tool `get_memory_context` is the MCP tool of the same name: from an anchor cell it returns the cells it reaches over links (same `anchor` and `max_depth`, 3 hops by default and 8 at most, shared cells only, bodies compressed like `search_memory`'s, at most 20 cells per answer with a `truncated` flag when more matched). A document assistant whose sections link to the next one (`precedes`) no longer has to guess neighbour ids. It follows `voiceConfig.enabledTools` like the other read tools.
+
+### Fixed
+- Text cut for the embedder (the input cap, the query-cache key, and a code-graph doc section body) now ends on a whole UTF-8 character, so Ukrainian or emoji text is no longer left with a broken last character. The limits and the ASCII result are unchanged.
+- **The voice model is no longer told to call tools that do not exist.** After ADR-051 folded `get_pinned_items` and `get_agent_notes` into `fetch_memory` and `list_memory`, the pinned-items system-prompt line and the `upsert_memory` and `delete_memory` descriptions still named the old tools, so the model got `unknown tool` or guessed; the default voice system prompt named `get_memory_items`. They now name `fetch_memory` (no ids returns the pinned items) and `list_memory(kind="note")`. A test checks every tool name in the default prompt, prompt additions and tool descriptions is registered.
+- **The search docs and comments match the code.** The spec and the Graphiti plan no longer describe the removed cross-encoder reranker, and the search comments no longer say lexical-first (the default fuses both channels).
+- **ADR-016, ADR-019 and ADR-020 point to ADR-037** for the retired `agent_note` kind and for `scope`, which is `public` or `private`, not `global|domain|service`.
+- **A GitOps restore of a retired `MemoryCell` reaches the running replicas.** `Store.Mirror` dropped any incoming cell stamped older than the in-memory item, to protect a local change not yet written back. A cell retired by `supersede_memory`, `expire_memory` or `consolidate_memory apply=true`, then restored by Flux to its manifest (`active`, the manifest's older `updatedAt`), stayed retired in every running replica until it restarted. An item that holds no change of its own (its content is the last the cluster said) now takes a cell with a new `resourceVersion` whatever its stamp; a local change not yet written back stays protected. A caller of `Mirror` that sets no `Item.ResourceVersion` sees no change.
+
 ## [2.12.1] - 2026-12-04
 
 ### Changed

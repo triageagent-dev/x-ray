@@ -158,11 +158,11 @@ The two lists are combined by reciprocal rank, `1/(60+rank)` summed over the lis
 
 ### Shaping
 
-The fused pool, over-fetched to four times the limit (at most 60), is shaped before it is cut. Near-duplicate facts of the four kinds above collapse to the best-ranked one, which reports how many it absorbed in `collapsed`. The pool is then re-ranked: each item scores its rank times a boost of 1.7 for an active watch item that has not expired, times a mild recency factor that falls from 1 to 0.85 with a seven-day half-life. It reorders close results; it does not override relevance. `--search-recall-shaping=false` returns the fused order. When a cross-encoder is installed it orders the pool in place of the re-rank.
+The fused pool, over-fetched to four times the limit (at most 60), is shaped before it is cut. Near-duplicate facts of the four kinds above collapse to the best-ranked one, which reports how many it absorbed in `collapsed`. The pool is then re-ranked: each item scores its rank times a boost of 1.7 for an active watch item that has not expired, times a mild recency factor that falls from 1 to 0.85 with a seven-day half-life. It reorders close results; it does not override relevance. `--search-recall-shaping=false` returns the fused order.
 
 Kind-filtered semantic search scans the items of that kind exactly instead of asking the graph for nearest neighbours and dropping the wrong kinds, which returned nothing for a kind that is a small share of the store. Query embeddings are cached in a bounded LRU, so a repeated search does not call the embedder again.
 
-Searches scope to a subject and also return public items with no subject. The store also has opt-in hooks for one-hop link expansion, source collapse and a cross-encoder rerank; they are Go calls for programs that embed the package, with no flag or chart value.
+Searches scope to a subject and also return public items with no subject. The store also has opt-in hooks for one-hop link expansion and source collapse; they are Go calls for programs that embed the package, with no flag or chart value.
 
 ### Result limits
 
@@ -307,7 +307,7 @@ Each session reads the `system_configuration` cell at its start, so edits apply 
 | sessionResumption | Resume the upstream session on a GoAway or a dropped connection; overrides `--voice-session-resumption` when set |
 | contextTriggerTokens, contextTargetTokens | Turn on context window compression: the trigger (5000-128000) and, below it, the size the window is cut to; they override `--voice-context-trigger-tokens` and `--voice-context-target-tokens` when the trigger is set |
 
-The voice tools are `search_memory`, `list_memory`, `get_memory`, `fetch_memory`, `recent_memory`, `upsert_memory`, `save_memory`, `delete_memory` and `end_session`. Voice writes are private to the user. In voice, `get_memory` also returns the graph's regions with their item counts and, for items tagged `doc:<id>`, documents, sections and up to 50 titles (ADR-035). When a map is loaded the graph tools are available to the model too.
+The voice tools are `search_memory`, `list_memory`, `get_memory`, `get_memory_context`, `fetch_memory`, `recent_memory`, `upsert_memory`, `save_memory`, `delete_memory` and `end_session`. `get_memory_context` is the MCP tool of the same name: the same `anchor` and `max_depth`, the same depth caps, shared cells only, at most 20 cells per answer (`truncated` and `total` say when more matched); pass the id of a cell found by search, since a subject or a title fragment can match many cells. Voice writes are private to the user. In voice, `get_memory` also returns the graph's regions with their item counts and, for items tagged `doc:<id>`, documents, sections and up to 50 titles (ADR-035). When a map is loaded the graph tools are available to the model too.
 
 ### Session longevity
 

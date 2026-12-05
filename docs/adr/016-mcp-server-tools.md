@@ -7,6 +7,8 @@ X-Ray exposes an MCP (Model Context Protocol) server on `:8083` for external LLM
 agents to access and write memory. This ADR documents all available tools, their
 parameters, and key behaviours so integrators do not need to read the source.
 
+> **Superseded in part by [ADR-037](037-scope-as-privacy-axis.md).** The `agent_note` kind is retired (a note is `kind=note` with `scope=private`), and `scope` is `public` or `private`, not `global|domain|service`. Where this ADR says otherwise, ADR-037 and the code govern.
+
 ## Tools
 
 ### `get_knowledge_context`

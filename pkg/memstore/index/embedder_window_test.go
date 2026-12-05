@@ -123,3 +123,24 @@ func TestEmbedder_WhenTheTokenizerFailsTheByteCappedTextIsSent(t *testing.T) {
 		assert.False(t, usage[0].failed, "status %d", status)
 	}
 }
+
+func TestInputText_CutsOnRuneBoundary(t *testing.T) {
+	e := &Embedder{maxInputChars: 5}
+	for _, in := range []string{strings.Repeat("ї", 10), strings.Repeat("😀", 10)} {
+		got := e.inputText(in)
+		assert.True(t, utf8.ValidString(got), "%q", got)
+		assert.LessOrEqual(t, len(got), 5)
+	}
+	assert.Equal(t, "abcde", e.inputText("abcdefgh"))
+	assert.Equal(t, "abc", e.inputText("abc"))
+}
+
+func TestTruncateKey_CutsOnRuneBoundary(t *testing.T) {
+	c := &queryEmbedCache{maxChars: 5}
+	for _, in := range []string{strings.Repeat("ї", 10), strings.Repeat("😀", 10)} {
+		got := c.truncateKey(in)
+		assert.True(t, utf8.ValidString(got), "%q", got)
+		assert.LessOrEqual(t, len(got), 5)
+	}
+	assert.Equal(t, "abcde", c.truncateKey("abcdefgh"))
+}
