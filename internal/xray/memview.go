@@ -187,7 +187,7 @@ func itemOfCell(cell *mcell.MemoryCell) memstore.Item {
 	if spec.Status == "" || spec.Status == "indexed" {
 		spec.Status = "active"
 	}
-	return memstore.Item{MemoryCellSpec: spec, CellOriginated: true}
+	return memstore.Item{MemoryCellSpec: spec, CellOriginated: true, ResourceVersion: cell.ResourceVersion}
 }
 
 func metaTimeToTimePtr(t *metav1.Time) *time.Time {

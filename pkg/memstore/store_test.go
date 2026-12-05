@@ -350,6 +350,109 @@ func TestStore_MirrorKeepsOriginAndSkipsNoOps(t *testing.T) {
 	assert.False(t, s.Mirror(Item{}), "an item without an id is ignored")
 }
 
+// A GitOps controller restores a retired cell to its manifest: status active,
+// the manifest's original (older) updatedAt, a new resourceVersion. A store
+// that only mirrors the cluster takes it back; one holding a local change not
+// yet written back keeps the change.
+func TestStore_MirrorTakesGitOpsRestoreOfRetiredCell(t *testing.T) {
+	manifest := mk("doc", "stable_fact", "policy", "the manifest text")
+	manifest.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+	manifest.ResourceVersion = "100"
+
+	t.Run("retired by this replica, write landed", func(t *testing.T) {
+		s := NewStore()
+		require.True(t, s.Mirror(manifest))
+		require.True(t, s.Expire("doc"))
+		landed := manifest // our Persist: retired content, stamped a little later
+		landed.Status = "stale"
+		landed.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Second))
+		landed.ResourceVersion = "101"
+		assert.False(t, s.Mirror(landed), "our own write coming back changes nothing")
+
+		restored := manifest
+		restored.ResourceVersion = "102"
+		assert.True(t, s.Mirror(restored), "the restore of a retired cell reaches the store")
+		got, _ := s.Get("doc")
+		assert.True(t, got.IsActive())
+	})
+
+	t.Run("retired by another replica", func(t *testing.T) {
+		s := NewStore()
+		require.True(t, s.Mirror(manifest))
+		retired := manifest
+		retired.Status = "superseded"
+		retired.UpdatedAt = metav1.NewTime(time.Now())
+		retired.ResourceVersion = "101"
+		require.True(t, s.Mirror(retired))
+
+		restored := manifest
+		restored.ResourceVersion = "102"
+		assert.True(t, s.Mirror(restored))
+		got, _ := s.Get("doc")
+		assert.True(t, got.IsActive())
+	})
+}
+
+func TestStore_MirrorKeepsLocalChangeNotYetWrittenBack(t *testing.T) {
+	manifest := mk("doc", "stable_fact", "policy", "the manifest text")
+	manifest.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+	manifest.ResourceVersion = "100"
+
+	s := NewStore()
+	require.True(t, s.Mirror(manifest))
+	require.True(t, s.Expire("doc"))
+
+	// The leader writes an embedding back: a new resourceVersion, the old content.
+	writeBack := manifest
+	writeBack.Embedding = "AAAA"
+	writeBack.ResourceVersion = "101"
+	assert.False(t, s.Mirror(writeBack), "a write-back of the old content must not undo the local retire")
+	got, _ := s.Get("doc")
+	assert.False(t, got.IsActive())
+
+	// The same holds for an older edit from the cluster while the change is pending.
+	older := manifest
+	older.Content = "an older edit"
+	older.ResourceVersion = "102"
+	assert.False(t, s.Mirror(older))
+	got, _ = s.Get("doc")
+	assert.False(t, got.IsActive())
+}
+
+// A removed cell must not leave its seen entry behind, whichever way it goes.
+func TestStore_SeenIsClearedWhenACellLeavesTheStore(t *testing.T) {
+	mirrored := func() *Store {
+		s := NewStore()
+		for i, id := range []string{"a", "b"} {
+			it := mk(id, "stable_fact", "policy", "text "+id)
+			it.ResourceVersion = fmt.Sprint(100 + i)
+			require.True(t, s.Mirror(it))
+		}
+		require.Len(t, s.seen, 2)
+		return s
+	}
+
+	s := mirrored()
+	require.True(t, s.Delete("a"))
+	assert.NotContains(t, s.seen, "a")
+	assert.Contains(t, s.seen, "b")
+
+	s = mirrored()
+	s.mu.Lock()
+	s.ForgetLocked(func(Item) bool { return true })
+	s.mu.Unlock()
+	assert.Empty(t, s.seen, "ForgetLocked")
+
+	s = mirrored()
+	require.True(t, s.Expire("a"))
+	assert.Equal(t, 1, s.PruneExcept(map[string]struct{}{"b": {}}))
+	assert.NotContains(t, s.seen, "a", "PruneExcept")
+
+	s = mirrored()
+	s.Restore([]Item{mk("c", "stable_fact", "policy", "text c")})
+	assert.Empty(t, s.seen, "Restore")
+}
+
 // ── private scope ───────────────────────────────────────────────────────
 
 func TestStore_PrivateItemsReachOnlyTheirOwner(t *testing.T) {
