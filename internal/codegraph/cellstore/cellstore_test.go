@@ -468,3 +468,75 @@ func TestFirstAdminOnCells_AFailedRecordIsMadeUpAtTheNextStart(t *testing.T) {
 		t.Fatalf("the restart must record the token admin holds: %v %v", used, err)
 	}
 }
+
+// Two replicas over the same cluster: a change on one must not be undone by a
+// change on the other before its copy catches up.
+func TestAccessOnCells_StaleReplicaDoesNotUndoARotation(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	a := access.NewService(NewAccess(c, "xray"))
+	b := access.NewService(NewAccess(c, "xray"))
+	_ = a.Load(ctx)
+	for _, k := range []string{"acme", "beta"} {
+		if _, err := a.CreateTenant(ctx, k, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, change := range map[string]func(*access.Service) error{
+		"grant":      func(s *access.Service) error { return s.Grant(ctx, "bot", "beta", false) },
+		"set expiry": func(s *access.Service) error { _, err := s.SetExpiry(ctx, "bot", time.Hour); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, err := a.CreateAgent(ctx, "bot", []string{"acme"}, false, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = a.DeleteAgent(ctx, "bot") })
+			if err := b.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := a.RotateAgent(ctx, "bot", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := change(b); err != nil { // b's copy still has the old hash
+				t.Fatal(err)
+			}
+			for _, s := range []*access.Service{a, b} {
+				if err := s.Load(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := s.Authenticate(ctx, old); ok {
+					t.Fatal("the token that was rotated away works again")
+				}
+				if _, ok := s.Authenticate(ctx, cur); !ok {
+					t.Fatal("the current token stopped working")
+				}
+			}
+		})
+	}
+}
+
+func TestAccessOnCells_UpdateRetriesOnConflict(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	st := NewAccess(c, "xray")
+	if err := st.PutAgent(ctx, access.Agent{Name: "bot", Hash: "h0", Tenants: []string{"acme"}}); err != nil {
+		t.Fatal(err)
+	}
+	raced := false
+	err := st.UpdateAgent(ctx, "bot", func(g *access.Agent) {
+		if !raced { // another replica writes between this read and this write
+			raced = true
+			_ = st.PutAgent(ctx, access.Agent{Name: "bot", Hash: "h1", Tenants: []string{"acme"}})
+		}
+		g.Tenants = append(g.Tenants, "beta")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ags, _ := st.Agents(ctx)
+	if len(ags) != 1 || ags[0].Hash != "h1" || len(ags[0].Tenants) != 2 {
+		t.Fatalf("the racing write was overwritten: %+v", ags)
+	}
+}

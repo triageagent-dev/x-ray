@@ -7,6 +7,7 @@
 
 ### Fixed
 - `/mcp/t/<tenant>` answers a caller who may not use the tenant (no token, a wrong token, or a token not granted it) with the same 404 as an unknown tenant, so the path no longer tells whether a tenant name exists. It was 401 for an existing tenant and 404 for an unknown one.
+- With more than one replica, `agent_rotate`, `agent_set_ttl` and `agent_grant` no longer write back a replica's stale copy of the agent record. A grant or an expiry change on one replica within the poll interval of a rotation on another used to restore the old token hash: the rotated-away token worked again and the new one stopped. The store now reads the record and writes it back in one step (a transaction in SQLite, the resource version in cells) and a change to an agent that no longer exists fails instead of creating it.
 
 ### Documentation
 - The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.

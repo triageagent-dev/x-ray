@@ -540,3 +540,90 @@ func TestFirstAdmin_DeletedAdminDoesNotReviveTheFileToken(t *testing.T) {
 		}
 	}
 }
+
+// Two replicas share one store and each keeps its own copy of the agents. A
+// change made on one must not be undone by a change made on the other before
+// its copy catches up (a lost update): the rotated-away token must stay dead.
+func TestStaleReplica_ChangesDoNotUndoEachOther(t *testing.T) {
+	ctx := context.Background()
+	steps := map[string]func(a, b *Service, old string) (string, error){
+		"rotate then grant": func(a, b *Service, old string) (string, error) {
+			tok, err := a.RotateAgent(ctx, "bot", 0)
+			if err != nil {
+				return "", err
+			}
+			return tok, b.Grant(ctx, "bot", "beta", false)
+		},
+		"rotate then set expiry": func(a, b *Service, old string) (string, error) {
+			tok, err := a.RotateAgent(ctx, "bot", 0)
+			if err != nil {
+				return "", err
+			}
+			_, err = b.SetExpiry(ctx, "bot", time.Hour)
+			return tok, err
+		},
+		"revoke then rotate": func(a, b *Service, old string) (string, error) {
+			if err := a.Grant(ctx, "bot", "acme", true); err != nil {
+				return "", err
+			}
+			tok, err := b.RotateAgent(ctx, "bot", 0)
+			return tok, err
+		},
+	}
+	for name, step := range steps {
+		t.Run(name, func(t *testing.T) {
+			a, path := newSvc(t)
+			st, err := OpenSQLite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			b := NewService(st)
+			for _, k := range []string{"acme", "beta"} {
+				if _, err := a.CreateTenant(ctx, k, "", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, err := a.CreateAgent(ctx, "bot", []string{"acme"}, false, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Load(ctx); err != nil { // b now holds the agent, as after a poll
+				t.Fatal(err)
+			}
+			cur, err := step(a, b, old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Whatever the order, once both have caught up the old token is dead.
+			for _, s := range []*Service{a, b} {
+				if err := s.Load(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := s.Authenticate(ctx, old); ok {
+					t.Fatal("the token that was rotated away works again")
+				}
+				ag, ok := s.Authenticate(ctx, cur)
+				if !ok {
+					t.Fatal("the current token stopped working")
+				}
+				if name == "revoke then rotate" && ag.Allows("acme") {
+					t.Fatal("a revoked tenant came back")
+				}
+				if name == "rotate then grant" && !ag.Allows("beta") {
+					t.Fatal("the grant was lost")
+				}
+				if name == "rotate then set expiry" && ag.ExpiresAt.IsZero() {
+					t.Fatal("the expiry was lost")
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateAgent_MissingAgentIsAnError(t *testing.T) {
+	s, _ := newSvc(t)
+	if err := s.Grant(context.Background(), "ghost", "acme", true); err == nil {
+		t.Fatal("changing an agent that does not exist must fail, not create it")
+	}
+}

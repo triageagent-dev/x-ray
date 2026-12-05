@@ -78,6 +78,11 @@ type Store interface {
 	DeleteTenant(ctx context.Context, key string) error
 	Agents(ctx context.Context) ([]Agent, error)
 	PutAgent(ctx context.Context, a Agent) error
+	// UpdateAgent reads the agent from the store, applies f and writes it back
+	// as one step that fails rather than overwrite a concurrent change. It is
+	// how a replica changes one field without writing back its own stale copy
+	// of the others (the token hash above all).
+	UpdateAgent(ctx context.Context, name string, f func(*Agent)) error
 	DeleteAgent(ctx context.Context, name string) error
 	Close() error
 }
@@ -417,17 +422,12 @@ func (s *Service) RotateAgent(ctx context.Context, name string, ttl time.Duratio
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	a, ok := s.agents[name]
-	if !ok {
-		return "", fmt.Errorf("no agent %q", name)
-	}
 	tok, h, err := newToken()
 	if err != nil {
 		return "", err
 	}
-	a.Hash = h
-	a.ExpiresAt = s.expiry(ttl)
-	if err := s.store.PutAgent(ctx, a); err != nil {
+	exp := s.expiry(ttl)
+	if err := s.store.UpdateAgent(ctx, name, func(a *Agent) { a.Hash, a.ExpiresAt = h, exp }); err != nil {
 		return "", err
 	}
 	return tok, nil
@@ -446,12 +446,8 @@ func (s *Service) SetExpiry(ctx context.Context, name string, ttl time.Duration)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	a, ok := s.agents[name]
-	if !ok {
-		return time.Time{}, fmt.Errorf("no agent %q", name)
-	}
-	a.ExpiresAt = s.expiry(ttl)
-	return a.ExpiresAt, s.store.PutAgent(ctx, a)
+	exp := s.expiry(ttl)
+	return exp, s.store.UpdateAgent(ctx, name, func(a *Agent) { a.ExpiresAt = exp })
 }
 
 // Grant adds or removes (revoke) a tenant on an agent.
@@ -459,16 +455,16 @@ func (s *Service) Grant(ctx context.Context, name, tenant string, revoke bool) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.reloadDeferred(ctx)
-	a, ok := s.agents[name]
-	if !ok {
-		return fmt.Errorf("no agent %q", name)
-	}
 	if !revoke {
 		if err := s.checkTenants([]string{tenant}); err != nil {
 			return err
 		}
-		a.Tenants = dedupe(append(append([]string{}, a.Tenants...), tenant))
-	} else {
+	}
+	return s.store.UpdateAgent(ctx, name, func(a *Agent) {
+		if !revoke {
+			a.Tenants = dedupe(append(append([]string{}, a.Tenants...), tenant))
+			return
+		}
 		var keep []string
 		for _, t := range a.Tenants {
 			if t != tenant {
@@ -476,11 +472,7 @@ func (s *Service) Grant(ctx context.Context, name, tenant string, revoke bool) e
 			}
 		}
 		a.Tenants = keep
-	}
-	if err := s.store.PutAgent(ctx, a); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
 // DeleteAgent removes an agent. The last admin cannot be removed: nobody would

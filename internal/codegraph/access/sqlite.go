@@ -3,6 +3,7 @@ package access
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -167,27 +168,67 @@ func (s *SQLite) Agents(ctx context.Context) ([]Agent, error) {
 }
 
 func (s *SQLite) PutAgent(ctx context.Context, a Agent) error {
+	return s.write(ctx, func(tx *sql.Tx) error { return putAgentTx(ctx, tx, a) })
+}
+
+// UpdateAgent reads the agent and writes it back in one transaction.
+func (s *SQLite) UpdateAgent(ctx context.Context, name string, f func(*Agent)) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
-		admin := 0
-		if a.Admin {
-			admin = 1
+		var a Agent
+		var admin, at, exp int64
+		err := tx.QueryRowContext(ctx, `SELECT name, hash, admin, created_at, expires_at FROM access_agents WHERE name = ?`, name).
+			Scan(&a.Name, &a.Hash, &admin, &at, &exp)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("no agent %q", name)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO access_agents (name, hash, admin, created_at, expires_at) VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(name) DO UPDATE SET hash = excluded.hash, admin = excluded.admin, expires_at = excluded.expires_at`,
-			a.Name, a.Hash, admin, createdUnix(a.CreatedAt), expiresUnix(a.ExpiresAt)); err != nil {
+		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM access_grants WHERE agent = ?`, a.Name); err != nil {
+		a.Admin, a.CreatedAt = admin != 0, time.Unix(at, 0).UTC()
+		if exp != 0 {
+			a.ExpiresAt = time.Unix(exp, 0).UTC()
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT tenant FROM access_grants WHERE agent = ? ORDER BY tenant`, name)
+		if err != nil {
 			return err
 		}
-		for _, t := range a.Tenants {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO access_grants (agent, tenant) VALUES (?, ?)`, a.Name, t); err != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var t string
+			if err := rows.Scan(&t); err != nil {
 				return err
 			}
+			a.Tenants = append(a.Tenants, t)
 		}
-		return nil
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		f(&a)
+		return putAgentTx(ctx, tx, a)
 	})
+}
+
+func putAgentTx(ctx context.Context, tx *sql.Tx, a Agent) error {
+	admin := 0
+	if a.Admin {
+		admin = 1
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO access_agents (name, hash, admin, created_at, expires_at) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET hash = excluded.hash, admin = excluded.admin, expires_at = excluded.expires_at`,
+		a.Name, a.Hash, admin, createdUnix(a.CreatedAt), expiresUnix(a.ExpiresAt)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM access_grants WHERE agent = ?`, a.Name); err != nil {
+		return err
+	}
+	for _, t := range a.Tenants {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO access_grants (agent, tenant) VALUES (?, ?)`, a.Name, t); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *SQLite) DeleteAgent(ctx context.Context, name string) error {
