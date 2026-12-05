@@ -341,8 +341,8 @@ func defSearchMemory(memory *MemoryStore, userHash string, headroomLimit int, lo
 			if sharedKind == "note" {
 				sharedKind = ""
 			}
-			// Search runs lexical first and fuses semantic only when lexical
-			// confidence is low (ADR-030) — the keyword-first fast path lives inside.
+			// Search fuses the keyword and semantic channels by RRF (ADR-030);
+			// the keyword-first short-circuit is off unless --search-lexical-shortcircuit.
 			items := memory.Search(ctx, query, sharedKind, "", limit)
 			// Merge the user's own private notes when authenticated and no shared-only
 			// kind filter is in effect. Scoped to subject=userHash, so isolation holds.
@@ -351,9 +351,8 @@ func defSearchMemory(memory *MemoryStore, userHash string, headroomLimit int, lo
 				if noteLimit < 3 {
 					noteLimit = 3
 				}
-				// Ranked search scoped to the user: lexical first, semantic fused in
-				// when the keywords are not a confident match, so a spoken question
-				// finds a note that only shares its meaning.
+				// Ranked search scoped to the user: keyword and semantic results fused,
+				// so a spoken question finds a note that only shares its meaning.
 				notes := memory.Search(ctx, query, "note", userHash, noteLimit)
 				seen := make(map[string]struct{}, len(items))
 				for _, it := range items {

@@ -158,11 +158,11 @@ The two lists are combined by reciprocal rank, `1/(60+rank)` summed over the lis
 
 ### Shaping
 
-The fused pool, over-fetched to four times the limit (at most 60), is shaped before it is cut. Near-duplicate facts of the four kinds above collapse to the best-ranked one, which reports how many it absorbed in `collapsed`. The pool is then re-ranked: each item scores its rank times a boost of 1.7 for an active watch item that has not expired, times a mild recency factor that falls from 1 to 0.85 with a seven-day half-life. It reorders close results; it does not override relevance. `--search-recall-shaping=false` returns the fused order. When a cross-encoder is installed it orders the pool in place of the re-rank.
+The fused pool, over-fetched to four times the limit (at most 60), is shaped before it is cut. Near-duplicate facts of the four kinds above collapse to the best-ranked one, which reports how many it absorbed in `collapsed`. The pool is then re-ranked: each item scores its rank times a boost of 1.7 for an active watch item that has not expired, times a mild recency factor that falls from 1 to 0.85 with a seven-day half-life. It reorders close results; it does not override relevance. `--search-recall-shaping=false` returns the fused order.
 
 Kind-filtered semantic search scans the items of that kind exactly instead of asking the graph for nearest neighbours and dropping the wrong kinds, which returned nothing for a kind that is a small share of the store. Query embeddings are cached in a bounded LRU, so a repeated search does not call the embedder again.
 
-Searches scope to a subject and also return public items with no subject. The store also has opt-in hooks for one-hop link expansion, source collapse and a cross-encoder rerank; they are Go calls for programs that embed the package, with no flag or chart value.
+Searches scope to a subject and also return public items with no subject. The store also has opt-in hooks for one-hop link expansion and source collapse; they are Go calls for programs that embed the package, with no flag or chart value.
 
 ### Result limits
 
