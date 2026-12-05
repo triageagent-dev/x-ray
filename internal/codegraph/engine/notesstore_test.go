@@ -418,6 +418,9 @@ func TestStartupImport_TenantMemoryFile(t *testing.T) {
 	res, err := r.Resolve(ctx, "mem.cc", "")
 	if err != nil || len(res) != 1 || res[0].Graph.Stats().Nodes != 1 {
 		t.Fatalf("mem.cc after import: %v %+v", err, res)
+	}
+}
+
 func TestRemoveNotesMap_RemovesRowsOfAMapThisProcessNeverLoaded(t *testing.T) {
 	ctx := context.Background()
 	db := filepath.Join(t.TempDir(), "x.db")

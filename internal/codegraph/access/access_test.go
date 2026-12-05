@@ -478,6 +478,9 @@ func TestFlushDirs_SameDirectoryAnotherSpelling(t *testing.T) {
 		if _, err := s.CreateTenant(ctx, "c", "", filepath.Join(filepath.Dir(real), "PROJECTS")); err == nil {
 			t.Error("tenant a's directory in another case was accepted")
 		}
+	}
+}
+
 // Two replicas share one store and each keeps its own copy of the agents. A
 // change made on one must not be undone by a change made on the other before
 // its copy catches up (a lost update): the rotated-away token must stay dead.
