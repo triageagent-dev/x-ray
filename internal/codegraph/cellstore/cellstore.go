@@ -480,21 +480,28 @@ func (a *Access) DeleteTenant(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	for _, g := range agents {
+	drop := func(ts []string) ([]string, bool) {
 		var keep []string
 		changed := false
-		for _, t := range g.Tenants {
+		for _, t := range ts {
 			if t == key {
 				changed = true
 				continue
 			}
 			keep = append(keep, t)
 		}
-		if changed {
-			g.Tenants = keep
-			if err := a.PutAgent(ctx, g); err != nil {
-				return err
-			}
+		return keep, changed
+	}
+	for _, g := range agents {
+		if _, changed := drop(g.Tenants); !changed {
+			continue
+		}
+		// Change the agent in place, read fresh under a conflict retry: writing
+		// back the listed copy whole would undo a rotation or grant another
+		// replica made in between, and bring the old token hash back.
+		err := a.UpdateAgent(ctx, g.Name, func(cur *access.Agent) { cur.Tenants, _ = drop(cur.Tenants) })
+		if err != nil && !strings.Contains(err.Error(), "no agent") {
+			return err
 		}
 	}
 	return a.del(ctx, tenantCell(key))

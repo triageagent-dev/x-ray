@@ -363,3 +363,58 @@ func TestAccessOnCells_UpdateRetriesOnConflict(t *testing.T) {
 		t.Fatalf("the racing write was overwritten: %+v", ags)
 	}
 }
+
+// Deleting a tenant changes each agent granted it in place: a rotation another
+// replica makes between the agent list and the write is kept, so the old token
+// hash does not come back.
+func TestAccessOnCells_DeleteTenantKeepsAConcurrentRotation(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	if err := mcell.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	base := fake.NewClientBuilder().WithScheme(s).Build()
+	other := access.NewService(NewAccess(base, "xray"))
+	_ = other.Load(ctx)
+	for _, k := range []string{"acme", "beta"} {
+		if _, err := other.CreateTenant(ctx, k, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, err := other.CreateAgent(ctx, "bot", []string{"acme", "beta"}, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cur string
+	rotated := false
+	// The deleting replica lists the agents; right after, the other rotates bot.
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			err := cl.List(ctx, l, opts...)
+			if !rotated {
+				rotated = true
+				if cur, err = other.RotateAgent(ctx, "bot", 0); err != nil {
+					return err
+				}
+			}
+			return err
+		},
+	})
+	if err := NewAccess(c, "xray").DeleteTenant(ctx, "beta"); err != nil {
+		t.Fatal(err)
+	}
+	check := access.NewService(NewAccess(base, "xray"))
+	if err := check.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := check.Authenticate(ctx, old); ok {
+		t.Fatal("tenant_delete brought the rotated-away token back")
+	}
+	a, ok := check.Authenticate(ctx, cur)
+	if !ok {
+		t.Fatal("the rotated token stopped working")
+	}
+	if a.Allows("beta") || !a.Allows("acme") {
+		t.Fatalf("grants after delete: %v", a.Tenants)
+	}
+}
