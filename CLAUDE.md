@@ -4,9 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-**X-Ray** is an agentic memory substrate for local and Kubernetes-native use, written in Go. It keeps authored memory (typed items, `MemoryCell` objects in a cluster) and derived memory (a code graph, `xray graph`), searches both by keyword and by meaning (HNSW), and serves them over MCP, REST and Gemini Live voice, with OAuth-based authentication (GitHub, Entra, Google).
+**X-Ray** is an agentic memory substrate for local and Kubernetes-native use, written in Go. It keeps authored memory (typed items, `MemoryCell` objects in a cluster) and derived memory (a code graph, `xray graph`), and searches both by keyword and by meaning (HNSW). The binary has two servers:
 
-**The web UI is part of the binary.** It lives in `ui/` (a Next.js static export), `make ui` builds it and stages it in `internal/webui/web/`, and `//go:embed` compiles it into `xray`, which serves it at `/` on the same origin as the API. `make build UI=0` builds without it (no Node needed) and the binary then serves the API alone. The code graph has its own, smaller embedded page at `/ui` (`xray graph serve`).
+- **`xray serve`, the memory server** (`cmd/xray/main.go`, `internal/xray/`): MCP, REST `/v1`, server-sent events and Gemini Live voice, with GitHub, Entra or Google sign-in and OAuth 2.1 for MCP. The Helm chart runs it by default.
+- **`xray graph serve-snapshots`, the tenant memory server** (`cmd/xray/graph_servesnapshots.go`, `internal/codegraph/`): code maps plus one private memory per tenant (`mem.<tenant>` at `/mcp/t/<tenant>`), with notes, tenants and agents in SQLite (`-store-path`) or `MemoryCell`s (`-store cells`). Locally on loopback the path names the tenant and no token is asked; with `-require-token` every route needs an agent token (only its hash is stored) and a browser signs in at `/login` (ADR-069, ADR-070, ADR-071). No voice, no REST, no OAuth.
+
+It also ships as Go packages (`pkg/memory`, `pkg/codegraph`, `pkg/memstore`, `pkg/xray`), so the docs cover three ways to run it: locally, on Kubernetes, and as a Go package.
+
+**The web UI is part of the binary.** It lives in `ui/` (a Next.js static export), `make ui` builds it and stages it in `internal/webui/web/`, and `//go:embed` compiles it into `xray`, which serves it at `/` on the same origin as the API. `make build UI=0` builds without it (no Node needed) and the binary then serves the API alone. The code graph has its own, smaller embedded page at `/ui` (`xray graph serve` and `serve-snapshots`).
 
 **Key distinguishing characteristics:**
 - Single binary `xray` — API, controller, voice, MCP and the code graph (`xray graph`) in one binary; the web UI embedded (`ui/`, Node 22 to build it). Two builds: static (`make build`) and CGO with the Tree-sitter parser (`make graph-build`)
@@ -19,7 +24,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 xray/
 ├── cmd/xray/                # Main binary entry point
 │   ├── main.go              # Server initialization, k8s Secret watch, voice setup
-│   └── graph*.go            # `xray graph <sub>`: serve, snapshot, serve-snapshots, search, impact, ...
+│   ├── graph*.go            # `xray graph <sub>`: serve, snapshot, serve-snapshots, search, impact, ...
+│   ├── graph_servesnapshots.go # the tenant memory server: buildServeSnapshots builds the handler
+│   ├── graph_tenants.go     # /mcp/t/<tenant> router, scoped map visibility, memory-dir sync
+│   └── graph_authmode.go    # -require-token: agent tokens, /login sessions, per-agent UI visibility
 ├── internal/
 │   ├── xray/                # Core server logic
 │   │   ├── server.go        # HTTP API routes (Huma framework), session mgmt, SSE
@@ -31,6 +39,10 @@ xray/
 │   │   ├── auth.go          # Session store & OAuth session management
 │   │   ├── mcpserver.go     # Optional MCP server for external tool access
 │   ├── codegraph/           # Code graph (`xray graph`): parser, engine, graph, index, mcpserver, httpguard, ...
+│   │   ├── access/          # Tenants and agents: token hashes, grants, expiry, first admin; the SQLite store
+│   │   ├── cellstore/       # -store cells: notes, tenants and agents as MemoryCells
+│   │   ├── tenantadmin/     # /mcp/admin tools
+│   │   └── httpguard/       # Host/Origin guard, bearer check, /login sessions
 │   ├── webui/               # Embeds the UI export, serves it with a per-document CSP
 │   ├── config/              # Configuration & Kubernetes Secret watchers
 │   └── version/             # Version injection via ldflags
@@ -283,12 +295,12 @@ upgrade, so voice does not work there: use `make run` and the embedded UI for it
 
 ## Notes for Future Work
 
-- Memory is in-process only (no persistence across pod restarts unless seeded from k8s CRDs)
+- `xray serve` keeps memory in process only without a cluster (no persistence across restarts unless seeded from `MemoryCell`s); the tenant memory server persists in SQLite or cells
+- Neither store is encrypted at rest; age encrypts snapshot files only (`-snapshot-key`, `-snapshot-recipient`)
 - MCP server (`--mcp-address`) optional; disabled by leaving empty
 - Embedding model selection (`--embedding-model`) shared across Vertex AI and gateway modes
 - Version embedding requires `.ko.yaml` ldflags template (Makefile `push` target updates this correctly)
 - Voice session config (system prompt, enabled tools, voice name, model) is loaded from `system_configuration` memory cell at session start — no restart needed to update
-- **TODO: Voice tool content budget** — see `docs/adr/018-voice-tool-content-budget.md`. Files to touch: (1) `api/v1/memorycell_types.go` — add `MaxItemContentChars int` to `VoiceSessionConfig`; (2) `cmd/xray/main.go` — add `--voice-item-content-limit` flag, pass to `NewVoiceManager`; (3) `internal/xray/voice.go` — add `maxItemContent int` to `VoiceManager`, return from `loadSessionConfig` (CR wins over flag when non-zero); (4) `internal/xray/voice_tools.go` — pass limit into `buildVoiceTools` → `defSearchMemory`, apply truncation cap, reword `list_memory` description to require `kind` and steer model toward `search_memory`; (5) `charts/xray/values.yaml` — add `voice.itemContentLimit: 500`.
 - **DONE: OTEL tracing added to voice sessions** — see `docs/adr/007-otel-tracing-voice-sessions.md`. Files to touch: (1) create `internal/observability/otel.go` with `ConfigureOTel(endpoint, projectName string)`; (2) add `--otel-endpoint` and `--otel-project` flags + call `ConfigureOTel` in `cmd/xray/main.go` var block before `NewServer`; (3) add `tracing.endpoint` / `tracing.projectName` to `charts/xray/values.yaml`; (4) add `voice.session` and `llm.gemini_realtime` spans in `internal/xray/voice.go`; (5) add `tool.<name>` spans in `internal/xray/voice_tools.go`.
 
 <!-- code graph MCP tools -->

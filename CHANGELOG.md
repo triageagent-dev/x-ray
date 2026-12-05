@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Documentation
+- The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.
+
 ## [2.13.0] - 2026-12-05
 
 ### Added

@@ -1,10 +1,10 @@
 # X-Ray
 
-An **agentic memory substrate** for local and **Kubernetes-native** use. It holds two kinds of memory behind one **MCP** endpoint: authored memory, typed items that agents and people write and that live as `MemoryCell` custom resources, and derived memory, a graph of code, documentation and manifests built from files that already exist. Both are searched by keyword and by meaning, and served over MCP, **REST** and **Gemini Live voice**. One Go binary. It runs no model-driven background work: consolidating memory is the job of the agent that uses it.
+An **agentic memory substrate** for local and **Kubernetes-native** use. It holds two kinds of memory behind one **MCP** endpoint: authored memory, typed items that agents and people write and that live as `MemoryCell` custom resources, and derived memory, a graph of code, documentation and manifests built from files that already exist. Both are searched by keyword and by meaning. One Go binary with two servers: the **memory server** (`xray serve`) serves them over MCP, **REST** and **Gemini Live voice** with GitHub, Entra or Google sign-in, and the **tenant memory server** (`xray graph serve-snapshots`) serves code maps and one private memory per tenant over MCP, locally on a SQLite file or in a cluster with agent tokens ([Tenant memory server](#tenant-memory-server)). It runs no model-driven background work: consolidating memory is the job of the agent that uses it.
 
 ## Architecture
 
-X-Ray is one binary that holds two kinds of memory. The **memory server** holds authored memory: items that agents and people write, kept as `MemoryCell` objects. `xray graph` holds derived memory: a graph of code, documentation and Kubernetes manifests, rebuilt from sources that already exist. The server reads the same snapshots, so one endpoint answers `search_memory` and `search_graph` ([Code graph](#code-graph)). Either half runs without the other, on a laptop or in a cluster.
+X-Ray is one binary that holds two kinds of memory. The **memory server** holds authored memory: items that agents and people write, kept as `MemoryCell` objects. `xray graph` holds derived memory: a graph of code, documentation and Kubernetes manifests, rebuilt from sources that already exist. The server reads the same snapshots, so one endpoint answers `search_memory` and `search_graph` ([Code graph](#code-graph)). Either half runs without the other, on a laptop or in a cluster. The tenant memory server is described in its own section ([Tenant memory server](#tenant-memory-server)); the rest of this specification is the memory server unless it says otherwise.
 
 Data crosses three boundaries: from clients into the HTTP and MCP servers, from the server to the Kubernetes API through a controller-runtime cache, and from the server to model providers for embeddings and voice. With a cluster, the `MemoryCell` objects are the store. Without one, the server runs on process memory alone and warns at start.
 
@@ -28,7 +28,7 @@ Data crosses three boundaries: from clients into the HTTP and MCP servers, from 
 ### Out of scope
 
 - Model-driven background work. The server makes no model call except to embed text and to hold a voice session. Consolidation, summarising and generalising belong to the agent, which writes the result back with `upsert_memory`.
-- Anything beyond the API and the web UI it serves: sign-in providers other than GitHub, Microsoft Entra and Google, and tenant switching ([Web UI](#web-ui)).
+- Anything beyond the API and the web UI it serves: sign-in providers other than GitHub, Microsoft Entra and Google, and tenant switching in the memory server's UI ([Web UI](#web-ui)); tenants live in the tenant memory server.
 
 ## Memory model
 
@@ -463,6 +463,46 @@ The memory server's own access rules ([Access](#access)) apply when it serves ma
 ### In a cluster
 
 Two ways to run maps. The memory server takes them as cells that carry a graph or point at one in a registry (`data.graphRef`), or as files in `--mental-maps-dir`; it needs that flag, even for an empty directory, to turn the map registry on. There is one chart. A maps image is a scratch image holding the snapshots under `/maps`; the build target never pushes it.
+
+## Tenant memory server
+
+`xray graph serve-snapshots` is the second server in the binary. It serves code maps from snapshots and, given a store, keeps notes, tenants and agents (ADR-069, ADR-070, ADR-071). It runs no voice, no REST `/v1` and no OAuth: the caller is a tenant path on loopback, or an agent token. It runs locally on a SQLite file, or on Kubernetes on `MemoryCell` objects (`charts/xray/examples/values-snapshots-cells.yaml`).
+
+### Store
+
+| Flag | Store |
+|---|---|
+| `-store-path <file>` | SQLite (pure Go, no cgo). The folder is created `0700` and the file `0600`. Notes serve from memory; the file is read once at start and written on every change. `-store-import` copies notes maps from their snapshot files on the first start |
+| `-store cells` | `MemoryCell` objects in `-store-namespace` (default the pod's namespace). A note cell is always `private`. Maps come from `mental_map` cells, inline or a digest-pinned OCI `graphRef`, read every `-map-cells-interval` (30 s) |
+| neither | Notes are written into their snapshot files in `-snapshot-dir`; there are no tenants or agents |
+
+The stores are not encrypted. `-snapshot-key` and `-snapshot-recipient` encrypt snapshot files with age, not the store.
+
+### Tenants
+
+A tenant is a name. Its memory is the notes map `mem.<tenant>`, served at `/mcp/t/<tenant>` with `remember`, `recall` and `forget`, beside the read tools over the shared maps; `update_code_graph` is not served there. Agents that share a tenant share its memory, and an agent of another tenant cannot read it: an unknown tenant answers 404, a tenant the token is not granted 401, and errors, map lists and the UI name only the maps the caller can see.
+
+`-memory-flush-dir <tenant>=<dir>` writes the tenant's memories as Claude Code's Markdown memory files under `<dir>` and reads the directory back every `-memory-sync-interval` (10 s), so a file edited outside X-Ray reaches the map. `remember` with `project` and `name` saves one Claude Code memory and replaces it on a second save; with neither it saves a free note. `-tenants` creates tenants at start; normally they are created while the server runs.
+
+### Agents and tokens
+
+An agent is a record: a name, the SHA-256 of its token, its tenant grants (a list, or `*` for all), an admin flag and an expiry. The token is shown once, when the agent is created or rotated, and never stored. A new token lasts `-agent-token-ttl` (90 days) unless its creator names a ttl or `never`.
+
+A store with no working admin gets the agent `admin` at start, and its token is printed once to stderr. Later starts change nothing while an admin works. `xray graph agent-token -store-path <file> -admin` makes an admin from the command line.
+
+An admin agent's token opens `/mcp/admin`: `tenant_list`, `tenant_create`, `tenant_delete`, `tenant_set_flush_dir`, `agent_list`, `agent_create`, `agent_grant`, `agent_revoke_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete`.
+
+### Modes
+
+| Mode | When | Callers |
+|---|---|---|
+| Local open | A loopback `-addr` (the default `127.0.0.1:8085`) and no `-require-token` | The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain `/mcp` serves the shared maps and notes, not tenant memory |
+| Auth | `-require-token` | Every route but `/healthz` needs an agent token. `/mcp/t/<tenant>` needs a grant for that tenant, `/mcp/admin` the admin flag, the plain `/mcp` and `/metrics` an agent granted `*` |
+| Shared token | Another address with `-auth-token-file` | One bearer token for every route. Tenant memory is hidden from the UI |
+
+On a loopback address only `localhost`, `127.0.0.1` and `::1` are accepted as `Host` (`-allowed-hosts` adds names). On any address a browser request from another origin is refused (`-allowed-origins` adds origins).
+
+In auth mode a browser signs in at `/login`: the token goes in a POST body, never a URL, and the cookie `xray_session` holds a random session id, never the token. A session lasts 12 hours and is checked against the token's hash on every request, so a rotated or deleted agent is signed out at once; `POST /logout` ends it. A session opens the UI only: `/mcp/t/` and `/mcp/admin` always need the bearer token. The UI and its live feed show an agent the shared maps and the memory of its tenants, and an agent granted `*` everything; the feed drops the query text for an agent that does not see every map.
 
 ## Retention
 

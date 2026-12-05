@@ -158,13 +158,14 @@ pre .token.comment { color: #8C877C; font-style: italic; }
     <a href="#s7"><span class="n">07</span>Voice<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
     <a href="#s8"><span class="n">08</span>Web UI<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
     <a href="#s9"><span class="n">09</span>Code graph<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
-    <a href="#s10"><span class="n">10</span>Retention<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
-    <a href="#s11"><span class="n">11</span>Replicas<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
-    <a href="#s12"><span class="n">12</span>Configuration<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
+    <a href="#s10"><span class="n">10</span>Tenant memory server<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
+    <a href="#s11"><span class="n">11</span>Retention<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
+    <a href="#s12"><span class="n">12</span>Replicas<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
+    <a href="#s13"><span class="n">13</span>Configuration<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
   </nav>
   <h2 class="group">Notes</h2>
   <nav>
-    <a href="#s13"><span class="n">13</span>FAQ<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
+    <a href="#s14"><span class="n">14</span>FAQ<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
   </nav>
 </aside>
 
@@ -172,7 +173,7 @@ pre .token.comment { color: #8C877C; font-style: italic; }
 <header>
   <p class="eyebrow">Specification</p>
   <h1>X-Ray</h1>
-  <p class="standfirst">An <strong>agentic memory substrate</strong> for local and <strong>Kubernetes-native</strong> use. It holds two kinds of memory behind one <strong>MCP</strong> endpoint: authored memory, typed items that agents and people write and that live as <code>MemoryCell</code> custom resources, and derived memory, a graph of code, documentation and manifests built from files that already exist. Both are searched by keyword and by meaning, and served over MCP, <strong>REST</strong> and <strong>Gemini Live voice</strong>. One Go binary. It runs no model-driven background work: consolidating memory is the job of the agent that uses it.</p>
+  <p class="standfirst">An <strong>agentic memory substrate</strong> for local and <strong>Kubernetes-native</strong> use. It holds two kinds of memory behind one <strong>MCP</strong> endpoint: authored memory, typed items that agents and people write and that live as <code>MemoryCell</code> custom resources, and derived memory, a graph of code, documentation and manifests built from files that already exist. Both are searched by keyword and by meaning. One Go binary with two servers: the <strong>memory server</strong> (<code>xray serve</code>) serves them over MCP, <strong>REST</strong> and <strong>Gemini Live voice</strong> with GitHub, Entra or Google sign-in, and the <strong>tenant memory server</strong> (<code>xray graph serve-snapshots</code>) serves code maps and one private memory per tenant over MCP, locally on a SQLite file or in a cluster with agent tokens (<a href="#s10">section 10</a>). It runs no model-driven background work: consolidating memory is the job of the agent that uses it.</p>
 </header>
   <figure class="figscroll">
     <svg viewBox="0 -96 880 480" role="img" aria-label="X-Ray architecture: REST and UI, voice and MCP clients reach the HTTP and MCP servers; the memory store reads cells from the cell cache, which watches MemoryCell objects in the Kubernetes API; embeddings and voice call out to model providers.">
@@ -237,7 +238,7 @@ pre .token.comment { color: #8C877C; font-style: italic; }
 <!-- 01 -->
 <section id="s1">
   <div class="sechead"><span class="ord">01</span><h2>Architecture</h2></div>
-  <p>X-Ray is one binary that holds two kinds of memory. The <strong>memory server</strong> holds authored memory: items that agents and people write, kept as <code>MemoryCell</code> objects. <code>xray graph</code> holds derived memory: a graph of code, documentation and Kubernetes manifests, rebuilt from sources that already exist. The server reads the same snapshots, so one endpoint answers <code>search_memory</code> and <code>search_graph</code> (<a href="#s9">section 09</a>). Either half runs without the other, on a laptop or in a cluster.</p>
+  <p>X-Ray is one binary that holds two kinds of memory. The <strong>memory server</strong> holds authored memory: items that agents and people write, kept as <code>MemoryCell</code> objects. <code>xray graph</code> holds derived memory: a graph of code, documentation and Kubernetes manifests, rebuilt from sources that already exist. The server reads the same snapshots, so one endpoint answers <code>search_memory</code> and <code>search_graph</code> (<a href="#s9">section 09</a>). Either half runs without the other, on a laptop or in a cluster. The tenant memory server is described in its own section (<a href="#s10">section 10</a>); the rest of this specification is the memory server unless it says otherwise.</p>
   <p>Data crosses three boundaries: from clients into the HTTP and MCP servers, from the server to the Kubernetes API through a controller-runtime cache, and from the server to model providers for embeddings and voice. With a cluster, the <code>MemoryCell</code> objects are the store. Without one, the server runs on process memory alone and warns at start.</p>
   <h3>Listeners</h3>
   <div class="tablewrap"><table>
@@ -257,7 +258,7 @@ pre .token.comment { color: #8C877C; font-style: italic; }
   <h3>Out of scope</h3>
   <ul>
     <li>Model-driven background work. The server makes no model call except to embed text and to hold a voice session. Consolidation, summarising and generalising belong to the agent, which writes the result back with <code>upsert_memory</code>.</li>
-    <li>Anything beyond the API and the web UI it serves: sign-in providers other than GitHub, Microsoft Entra and Google, and tenant switching (<a href="#s8">section 08</a>).</li>
+    <li>Anything beyond the API and the web UI it serves: sign-in providers other than GitHub, Microsoft Entra and Google, and tenant switching in the memory server's UI (<a href="#s8">section 08</a>); tenants live in the tenant memory server (<a href="#s10">section 10</a>).</li>
   </ul>
 </section>
 
@@ -293,7 +294,7 @@ spec:
     <tr><td class="k">confidence, status</td><td><code>high</code>, <code>medium</code> or <code>low</code>; and a status, <code>active</code> on creation</td></tr>
     <tr><td class="k">tags</td><td>Free labels. A tag selects a UI category when a deployment defines one</td></tr>
     <tr><td class="k">eventDate</td><td>When the item happened, RFC 3339 or a bare date</td></tr>
-    <tr><td class="k">staleAfter</td><td>Deadline at which the server deletes the item (<a href="#s10">section 10</a>)</td></tr>
+    <tr><td class="k">staleAfter</td><td>Deadline at which the server deletes the item (<a href="#s11">section 11</a>)</td></tr>
     <tr><td class="k">origin</td><td>Who wrote it: <code>human</code>, <code>observed</code>, <code>verified</code> or <code>derived</code> (<a href="#provenance">below</a>)</td></tr>
     <tr><td class="k">supersedes, evidenceRefs</td><td>Ids of the items this one absorbed, and the ids of the cells or events it was drawn from</td></tr>
     <tr><td class="k">links</td><td>Typed edges to other cells: <code>toId</code>, <code>relation</code>, <code>weight</code>, <code>evidenceRefs</code></td></tr>
@@ -480,7 +481,7 @@ spec:
     <tr><td class="k">GET /v1/voice</td><td>session</td><td>WebSocket upgrade for a voice session</td></tr>
   </table></div>
   <h3>Live events</h3>
-  <p><code>GET /v1/memory/events</code> carries two event types: a <em>hit</em> (the item ids, query, kinds and, for shared items, tags of a recall that just ran) and a <em>change</em> (an upsert or delete). A recall publishes a hit when it is made by <code>search_memory</code> or <code>get_memory_context</code> over MCP, or by the voice search and list tools. Private items are never named: a hit lists the shared items a search returned, and a private change goes only to its owner. A client connected to one replica sees the events of that replica (<a href="#s11">section 11</a>).</p>
+  <p><code>GET /v1/memory/events</code> carries two event types: a <em>hit</em> (the item ids, query, kinds and, for shared items, tags of a recall that just ran) and a <em>change</em> (an upsert or delete). A recall publishes a hit when it is made by <code>search_memory</code> or <code>get_memory_context</code> over MCP, or by the voice search and list tools. Private items are never named: a hit lists the shared items a search returned, and a private change goes only to its owner. A client connected to one replica sees the events of that replica (<a href="#s12">section 12</a>).</p>
   <h3>How a recall shows up</h3>
   <figure><img src="img/recall.svg" alt="The memory map, lit by recalls: cells glow and fade back, a blue fibre lights the recalled region, the recalled cells fire with spike rings, and a pulse of light runs along their links." style="max-width:100%;height:auto"><figcaption>Figure 3. The memory map, one kind of region lit after another by recalls, looping.</figcaption></figure>
   <p>The web UI turns a hit into light, the way optogenetics does: a neuron made to carry a light-gated channel fires when blue light reaches it. The kinds in the event, and the tags for a kind split by tag (ADR-035), name the region, so a blue fibre lights it even when the recalled cell is not one of the nodes drawn. The cells in the region wash blue in the order the light reaches them, nearest the fibre first. The recalled cells fire hardest, with a double flare, three spike rings and an afterglow of a few seconds. A pulse of light then runs from each recalled cell along its links to the memories it connects to. It is laid over the category-coloured flash the graph already draws, and a repeat hit fires again. The region treatment is one fast attack and a smooth decay, about two pulses a second at most, because flicker over a large area is a photosensitivity risk; reduced motion gets one slow wash. The embedded web UI listens to this stream; a Triage deployment carries the same events over a WebSocket.</p>
@@ -679,7 +680,37 @@ spec:
 
 <!-- 10 -->
 <section id="s10">
-  <div class="sechead"><span class="ord">10</span><h2>Retention</h2></div>
+  <div class="sechead"><span class="ord">10</span><h2>Tenant memory server</h2></div>
+  <p><code>xray graph serve-snapshots</code> is the second server in the binary. It serves code maps from snapshots and, given a store, keeps notes, tenants and agents (ADR-069, ADR-070, ADR-071). It runs no voice, no REST <code>/v1</code> and no OAuth: the caller is a tenant path on loopback, or an agent token. It runs locally on a SQLite file, or on Kubernetes on <code>MemoryCell</code> objects (<code>charts/xray/examples/values-snapshots-cells.yaml</code>).</p>
+  <h3>Store</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Flag</th><th>Store</th></tr>
+    <tr><td class="k"><code>-store-path &lt;file&gt;</code></td><td>SQLite (pure Go, no cgo). The folder is created <code>0700</code> and the file <code>0600</code>. Notes serve from memory; the file is read once at start and written on every change. <code>-store-import</code> copies notes maps from their snapshot files on the first start</td></tr>
+    <tr><td class="k"><code>-store cells</code></td><td><code>MemoryCell</code> objects in <code>-store-namespace</code> (default the pod's namespace). A note cell is always <code>private</code>. Maps come from <code>mental_map</code> cells, inline or a digest-pinned OCI <code>graphRef</code>, read every <code>-map-cells-interval</code> (30 s)</td></tr>
+    <tr><td class="k">neither</td><td>Notes are written into their snapshot files in <code>-snapshot-dir</code>; there are no tenants or agents</td></tr>
+  </table></div>
+  <p>The stores are not encrypted. <code>-snapshot-key</code> and <code>-snapshot-recipient</code> encrypt snapshot files with age, not the store.</p>
+  <h3>Tenants</h3>
+  <p>A tenant is a name. Its memory is the notes map <code>mem.&lt;tenant&gt;</code>, served at <code>/mcp/t/&lt;tenant&gt;</code> with <code>remember</code>, <code>recall</code> and <code>forget</code>, beside the read tools over the shared maps; <code>update_code_graph</code> is not served there. Agents that share a tenant share its memory, and an agent of another tenant cannot read it: an unknown tenant answers 404, a tenant the token is not granted 401, and errors, map lists and the UI name only the maps the caller can see.</p>
+  <p><code>-memory-flush-dir &lt;tenant&gt;=&lt;dir&gt;</code> writes the tenant's memories as Claude Code's Markdown memory files under <code>&lt;dir&gt;</code> and reads the directory back every <code>-memory-sync-interval</code> (10 s), so a file edited outside X-Ray reaches the map. <code>remember</code> with <code>project</code> and <code>name</code> saves one Claude Code memory and replaces it on a second save; with neither it saves a free note. <code>-tenants</code> creates tenants at start; normally they are created while the server runs.</p>
+  <h3>Agents and tokens</h3>
+  <p>An agent is a record: a name, the SHA-256 of its token, its tenant grants (a list, or <code>*</code> for all), an admin flag and an expiry. The token is shown once, when the agent is created or rotated, and never stored. A new token lasts <code>-agent-token-ttl</code> (90 days) unless its creator names a ttl or <code>never</code>.</p>
+  <p>A store with no working admin gets the agent <code>admin</code> at start, and its token is printed once to stderr. Later starts change nothing while an admin works. <code>xray graph agent-token -store-path &lt;file&gt; -admin</code> makes an admin from the command line.</p>
+  <p>An admin agent's token opens <code>/mcp/admin</code>: <code>tenant_list</code>, <code>tenant_create</code>, <code>tenant_delete</code>, <code>tenant_set_flush_dir</code>, <code>agent_list</code>, <code>agent_create</code>, <code>agent_grant</code>, <code>agent_revoke_grant</code>, <code>agent_rotate</code>, <code>agent_set_ttl</code>, <code>agent_delete</code>.</p>
+  <h3>Modes</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Mode</th><th>When</th><th>Callers</th></tr>
+    <tr><td class="k">Local open</td><td>A loopback <code>-addr</code> (the default <code>127.0.0.1:8085</code>) and no <code>-require-token</code></td><td>The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain <code>/mcp</code> serves the shared maps and notes, not tenant memory</td></tr>
+    <tr><td class="k">Auth</td><td><code>-require-token</code></td><td>Every route but <code>/healthz</code> needs an agent token. <code>/mcp/t/&lt;tenant&gt;</code> needs a grant for that tenant, <code>/mcp/admin</code> the admin flag, the plain <code>/mcp</code> and <code>/metrics</code> an agent granted <code>*</code></td></tr>
+    <tr><td class="k">Shared token</td><td>Another address with <code>-auth-token-file</code></td><td>One bearer token for every route. Tenant memory is hidden from the UI</td></tr>
+  </table></div>
+  <p>On a loopback address only <code>localhost</code>, <code>127.0.0.1</code> and <code>::1</code> are accepted as <code>Host</code> (<code>-allowed-hosts</code> adds names). On any address a browser request from another origin is refused (<code>-allowed-origins</code> adds origins).</p>
+  <p>In auth mode a browser signs in at <code>/login</code>: the token goes in a POST body, never a URL, and the cookie <code>xray_session</code> holds a random session id, never the token. A session lasts 12 hours and is checked against the token's hash on every request, so a rotated or deleted agent is signed out at once; <code>POST /logout</code> ends it. A session opens the UI only: <code>/mcp/t/</code> and <code>/mcp/admin</code> always need the bearer token. The UI and its live feed show an agent the shared maps and the memory of its tenants, and an agent granted <code>*</code> everything; the feed drops the query text for an agent that does not see every map.</p>
+</section>
+
+<!-- 11 -->
+<section id="s11">
+  <div class="sechead"><span class="ord">11</span><h2>Retention</h2></div>
   <p>Memory decays by deadline. The only background work in the server is the deletion of expired items, and it makes no model call.</p>
   <ul>
     <li><strong>Default deadlines.</strong> A newly created <code>event</code> gets 30 days, a <code>recent_change</code> or <code>note</code> 90 days, a <code>hypothesis</code> one day and an <code>unknown</code> seven, unless the caller sets <code>staleAfter</code>. Other kinds never expire by default. The defaults are fixed in code. Restating a hypothesis or unknown (the write merges into the existing cell) renews its deadline.</li>
@@ -689,9 +720,9 @@ spec:
   <p>A delete of a cell that another replica already removed counts as done, so the sweep is safe on several replicas.</p>
 </section>
 
-<!-- 11 -->
-<section id="s11">
-  <div class="sechead"><span class="ord">11</span><h2>Replicas</h2></div>
+<!-- 12 -->
+<section id="s12">
+  <div class="sechead"><span class="ord">12</span><h2>Replicas</h2></div>
     <p>With more than one replica the chart turns on <code>--leader-elect</code> and the replica mesh (ADR-068). With one replica neither is on and nothing changes. Cells, sessions and tokens are shared through the cluster; the mesh closes the gap until the next write, for state a request may need on another replica.</p>
   <div class="tablewrap"><table>
     <tr><th>State</th><th>Across replicas</th></tr>
@@ -712,9 +743,9 @@ spec:
   <p>The mesh: replicas find each other through a headless Service and talk over mutual TLS, with a certificate the chart generates and keeps across upgrades (<code>--mesh-tls-dir</code>, <code>--mesh-address</code>, <code>--mesh-port</code>, <code>--mesh-service</code>). It is best effort: what travels is level state that is resent on connect and every 30 seconds, or can be read back from the cell. A connection is accepted only from a pod the Service resolves to, and an authorization code carries a MAC under the OAuth signing secret. Run X-Ray in a namespace of its own and limit the mesh port to the release's pods with a NetworkPolicy. Two replicas that restate the same fact at the same moment may each create a cell until the watch catches up. A leader that stops without handing the lease back is waited out: another replica leads after about 15 to 20 seconds.</p>
 </section>
 
-<!-- 12 -->
-<section id="s12">
-  <div class="sechead"><span class="ord">12</span><h2>Configuration</h2></div>
+<!-- 13 -->
+<section id="s13">
+  <div class="sechead"><span class="ord">13</span><h2>Configuration</h2></div>
   <p>Flags set the baseline. The configuration cell and the chart's <code>values.yaml</code> override or supply them as noted. <code>xray -help</code> lists every flag.</p>
   <div class="tablewrap"><table>
     <tr><th>Group</th><th>Flags</th></tr>
@@ -748,9 +779,9 @@ spec:
   <p>The chart installs the <code>MemoryCell</code> CRD from its <code>crds</code> directory on first install. Helm does not upgrade CRDs, so apply a changed CRD by hand.</p>
 </section>
 
-<!-- 13 -->
-<section id="s13">
-  <div class="sechead"><span class="ord">13</span><h2>FAQ</h2></div>
+<!-- 14 -->
+<section id="s14">
+  <div class="sechead"><span class="ord">14</span><h2>FAQ</h2></div>
 
   <details class="faq"><summary>Does it need a Kubernetes cluster?</summary>
   <p>No. Without a kubeconfig the server runs on process memory and warns at start, and items live until the process stops. With a cluster, items persist as cells and survive restarts. A program can also embed the memory store and the code graph as Go packages and need no server at all (<a href="#s5">section 05</a>).</p>
@@ -781,7 +812,7 @@ spec:
   </details>
 
   <details class="faq"><summary>Can I run more than one replica?</summary>
-  <p>Cells and their change events follow the cluster across replicas, but voice quota counters and search-hit pulses are per pod (<a href="#s11">section 11</a>). Run one replica until those cross replicas.</p>
+  <p>Cells and their change events follow the cluster across replicas, but voice quota counters and search-hit pulses are per pod (<a href="#s12">section 12</a>). Run one replica until those cross replicas.</p>
   </details>
 
   <details class="faq"><summary>Can I run only the code graph?</summary>
