@@ -496,7 +496,7 @@ An admin agent's token opens `/mcp/admin`: `tenant_list`, `tenant_create`, `tena
 
 | Mode | When | Callers |
 |---|---|---|
-| Local open | A loopback `-addr` (the default `127.0.0.1:8085`) and no `-require-token` | The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain `/mcp` serves the shared maps and notes, not tenant memory |
+| Local open | A loopback `-addr` (the default `127.0.0.1:8085`), no `-require-token` and no `-allowed-hosts` (a proxy in front means other callers) | The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain `/mcp` serves the shared maps and notes, not tenant memory |
 | Auth | `-require-token` | Every route but `/healthz` needs an agent token. `/mcp/t/<tenant>` needs a grant for that tenant, `/mcp/admin` the admin flag, the plain `/mcp` and `/metrics` an agent granted `*` |
 | Shared token | Another address with `-auth-token-file` | One bearer token for every route. Tenant memory is hidden from the UI |
 

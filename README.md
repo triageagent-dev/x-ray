@@ -93,7 +93,7 @@ claude mcp add --transport http xray-memory http://127.0.0.1:8085/mcp/t/cc
 ```
 
 - **The store.** `-store-path` is a SQLite file (folder `0700`, file `0600`) holding the notes, the tenants and the agents. Without it notes are written into their snapshot files and there are no tenants.
-- **Tenants.** `/mcp/t/<tenant>` serves that tenant's memory, the map `mem.<tenant>`. On loopback with no `-require-token` the path names the tenant and no token is asked. `-memory-flush-dir cc=<dir>` writes the tenant's memories as Claude Code's Markdown files and reads the files back, so the memory Claude Code already has arrives on the first start.
+- **Tenants.** `/mcp/t/<tenant>` serves that tenant's memory, the map `mem.<tenant>`. On loopback with no `-require-token` and no `-allowed-hosts` the path names the tenant and no token is asked. `-memory-flush-dir cc=<dir>` writes the tenant's memories as Claude Code's Markdown files and reads the files back, so the memory Claude Code already has arrives on the first start.
 - **The UI.** `http://127.0.0.1:8085/ui` shows every map and every tenant's memory.
 - **Code maps.** A `<label>.graph.gob.gz` in `-snapshot-dir` is a map. Serving needs no cgo (`make build` gives `bin/xray`, which serves the same flags); building a map does. `-snapshot-key` opens age-encrypted maps.
 - **The first admin.** The first start with a store prints an `admin` token once to stderr; only its hash is kept. It opens `/mcp/admin`, where tenants and agents are created while the server runs.

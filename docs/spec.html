@@ -700,7 +700,7 @@ spec:
   <h3>Modes</h3>
   <div class="tablewrap"><table>
     <tr><th>Mode</th><th>When</th><th>Callers</th></tr>
-    <tr><td class="k">Local open</td><td>A loopback <code>-addr</code> (the default <code>127.0.0.1:8085</code>) and no <code>-require-token</code></td><td>The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain <code>/mcp</code> serves the shared maps and notes, not tenant memory</td></tr>
+    <tr><td class="k">Local open</td><td>A loopback <code>-addr</code> (the default <code>127.0.0.1:8085</code>), no <code>-require-token</code> and no <code>-allowed-hosts</code> (a proxy in front means other callers)</td><td>The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain <code>/mcp</code> serves the shared maps and notes, not tenant memory</td></tr>
     <tr><td class="k">Auth</td><td><code>-require-token</code></td><td>Every route but <code>/healthz</code> needs an agent token. <code>/mcp/t/&lt;tenant&gt;</code> needs a grant for that tenant, <code>/mcp/admin</code> the admin flag, the plain <code>/mcp</code> and <code>/metrics</code> an agent granted <code>*</code></td></tr>
     <tr><td class="k">Shared token</td><td>Another address with <code>-auth-token-file</code></td><td>One bearer token for every route. Tenant memory is hidden from the UI</td></tr>
   </table></div>
