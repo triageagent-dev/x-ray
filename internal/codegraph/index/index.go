@@ -228,6 +228,11 @@ func (ix *Index) rebuildANNLocked() {
 		g.Insert(annNode{QN: nd.QN, Vec: vector.F32(nd.Vec)})
 		n++
 	}
+	if n == 0 {
+		// An empty HNSW panics on Search; with no ANN index Search scans exactly.
+		ix.ann = nil
+		return
+	}
 	ix.ann = g
 	ix.logger.Debug().Int("vectors", n).Msg("built HNSW index")
 }
@@ -321,6 +326,26 @@ func (ix *Index) Build(ctx context.Context) error {
 	ix.mu.Unlock()
 	ix.logger.Info().Int("cache_hits", hits).Int("embedded", len(vecs)).Msg("recall index embedded")
 	return nil
+}
+
+// Reindex points every node at the cached vector of its text and rebuilds both
+// search indexes, without calling the embedder. It returns how many nodes have
+// no cached vector: they stay out of the ANN index until Build embeds them, while
+// the keyword channel has them at once.
+func (ix *Index) Reindex() int {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	missing := 0
+	for _, n := range ix.g.Nodes() {
+		if vec, ok := ix.cache[nodeText(n)]; ok {
+			ix.g.SetVec(n.QN, vec)
+			continue
+		}
+		missing++
+	}
+	ix.rebuildANNLocked()
+	ix.rebuildLexLocked()
+	return missing
 }
 
 // EmbedMissing fills in vectors for any node currently lacking one, reusing the

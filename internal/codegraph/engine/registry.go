@@ -74,7 +74,7 @@ type Registry struct {
 	notesLive    func(ctx context.Context, label string) bool // when set, a reload registers a map it does not hold only if this says its tenant is live (SetNotesLive)
 	notesLocksMu sync.Mutex
 	notesLocks   map[string]*sync.RWMutex // one per notes map (notesLock): Remember and Forget hold it shared; a reload from the notes store and RemoveNotesMap hold it exclusively
-	sweepMu      sync.Mutex               // serializes expiry sweeps so two searches finding the same dead note rebuild once, not twice
+	sweepLocks   map[string]*sync.Mutex   // one per map (sweepLock), guarded by notesLocksMu: serializes that map's expiry sweeps so two searches finding the same dead note rebuild once, and orders them with its reload and removal
 	logger       zerolog.Logger
 
 	// notesSeen is each notes map's store version as last loaded by this process; guarded by seenMu.

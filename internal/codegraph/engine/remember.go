@@ -365,7 +365,7 @@ func (r *Registry) SweepMemory(ctx context.Context, label string, now time.Time)
 }
 
 // sweepExpired is the sweep on one entry: a scan for dead notes, then — only
-// when there are any — one Remove, one flush. Serialized by sweepMu so two
+// when there are any — one Remove, one flush. Serialized per map by its sweep lock so two
 // readers who found the same dead note do not both rebuild; the second scan
 // finds nothing. Read-only registries never reach here (load gates on
 // writable), because a sweep is a write to the snapshot.
@@ -380,8 +380,9 @@ func (r *Registry) sweepExpired(ctx context.Context, e *projectEntry, now time.T
 	if len(dead) == 0 {
 		return 0, nil
 	}
-	r.sweepMu.Lock()
-	defer r.sweepMu.Unlock()
+	sl := r.sweepLock(e.label)
+	sl.Lock()
+	defer sl.Unlock()
 	if r.entry(e.label) != e { // RemoveNotesMap took the map while this sweep waited; flushing would write it back
 		return 0, nil
 	}

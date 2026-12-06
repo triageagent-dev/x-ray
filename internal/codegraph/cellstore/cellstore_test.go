@@ -17,6 +17,7 @@ import (
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"reflect"
@@ -1237,4 +1238,172 @@ func TestNotesReload_RegistersAMapOnlyForALiveTenant(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantTexts(t, notesIn(t, ctx, b, "mem.gone"), "left behind")
+}
+
+// blockQueryEmb blocks EmbedQuery (the routing summary embed of a newly registered map) for texts containing match.
+type blockQueryEmb struct {
+	stubEmb
+	on      *atomic.Bool
+	match   string
+	entered chan struct{}
+	block   chan struct{}
+}
+
+func (e blockQueryEmb) EmbedQuery(ctx context.Context, t string) ([]float32, error) {
+	if e.on.Load() && strings.Contains(t, e.match) {
+		select {
+		case e.entered <- struct{}{}:
+		default:
+		}
+		<-e.block
+	}
+	return e.stubEmb.EmbedQuery(ctx, t)
+}
+
+// A reload stuck in one map's embed must not hold up tenant_delete of another map.
+func TestNotesReload_AStuckMapDoesNotStallAnotherTenantsDelete(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	fp := engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}
+	a := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, zerologNop())
+	a.SetNotesStore(NewNotes(c, "xray"))
+	on := new(atomic.Bool)
+	emb := blockQueryEmb{on: on, match: "mem.x", entered: make(chan struct{}, 1), block: make(chan struct{})}
+	b := engine.NewRegistry(emb, fp, 1, 0, false, zerologNop())
+	b.SetNotesStore(NewNotes(c, "xray"))
+	if _, err := a.Remember(ctx, "mem.y", engine.Note{Text: "in y", Key: "p/y", TTL: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Remember(ctx, "mem.x", engine.Note{Text: "in x", Key: "p/x", TTL: -1}); err != nil {
+		t.Fatal(err)
+	}
+	on.Store(true)
+	reloaded := make(chan struct{})
+	go func() { _ = b.ReloadStoredNotes(ctx); close(reloaded) }()
+	select {
+	case <-emb.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reload never reached the summary embed of mem.x")
+	}
+	removed := make(chan error, 1)
+	go func() { _, err := b.RemoveNotesMap(ctx, "mem.y"); removed <- err }()
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		close(emb.block)
+		<-reloaded
+		t.Fatal("tenant_delete of mem.y waited for mem.x's stuck embed")
+	}
+	close(emb.block)
+	<-reloaded
+}
+
+// A replica that already holds a tenant's map must stop applying it once the tenant is gone,
+// or rows a late write puts back reach a re-created tenant of the same key.
+func TestNotesReload_AHeldMapOfADeletedTenantIsDropped(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	fp := engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}
+	a := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, zerologNop())
+	a.SetNotesStore(NewNotes(c, "xray"))
+	b := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, zerologNop())
+	b.SetNotesStore(NewNotes(c, "xray"))
+	live := new(atomic.Bool)
+	live.Store(true)
+	b.SetNotesLive(func(_ context.Context, label string) bool { return label != "mem.acme" || live.Load() })
+	if _, err := a.Remember(ctx, "mem.acme", engine.Note{Text: "before delete", Key: "p/one", TTL: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	live.Store(false) // tenant acme deleted (b's access service knows); a late write on a puts a row back
+	if _, err := a.Remember(ctx, "mem.acme", engine.Note{Text: "written back after delete", Key: "p/late", TTL: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReloadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range b.Labels() {
+		if l == "mem.acme" {
+			got := notesIn(t, ctx, b, "mem.acme")
+			t.Fatalf("b still serves the deleted tenant's map after a reload: %v", got)
+		}
+	}
+}
+
+// searchHas reports whether a search over label returns a hit whose file holds key.
+func searchHas(t *testing.T, ctx context.Context, r *engine.Registry, label, query, key string) bool {
+	t.Helper()
+	res, err := r.ResolveMap(ctx, label)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", label, err)
+	}
+	hits, err := res.Index.Search(ctx, query, nil, "", index.Select{}, 10)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	for _, h := range hits {
+		if strings.Contains(h.File, key) || strings.Contains(h.QN, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// After a reload with the embedder down, a forgotten note must stop matching and a new one must match.
+// Case a: every stored row carries its vector (what a cells writer stores). Case b: one row has no vector.
+func TestNotesReload_SearchFollowsAReloadWithTheEmbedderDown(t *testing.T) {
+	for _, stripped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("vectorless=%v", stripped), func(t *testing.T) {
+			ctx := context.Background()
+			c, _ := fakeCluster(t)
+			fp := engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}
+			a := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, zerologNop())
+			a.SetNotesStore(NewNotes(c, "xray"))
+			fail, n := false, 0
+			b := engine.NewRegistry(failEmb{fail: &fail, n: &n}, fp, 1, 0, false, zerologNop())
+			b.SetNotesStore(NewNotes(c, "xray"))
+			if _, err := a.Remember(ctx, "mem.s", engine.Note{Text: "zebra crossing rules for the old office", Key: "p/old", TTL: -1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.LoadStoredNotes(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !searchHas(t, ctx, b, "mem.s", "zebra crossing", "p/old") {
+				t.Fatal("setup: b cannot find the first note")
+			}
+			if _, err := a.ForgetKey(ctx, "mem.s", "p/old"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.Remember(ctx, "mem.s", engine.Note{Text: "walrus parking policy for the new office", Key: "p/new", TTL: -1}); err != nil {
+				t.Fatal(err)
+			}
+			if stripped {
+				st := NewNotes(c, "xray")
+				d, err := st.Load(ctx, "mem.s")
+				if err != nil || d == nil {
+					t.Fatalf("load: %v", err)
+				}
+				d.Cache = nil
+				if err := st.Sync(ctx, "mem.s", *d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fail = true
+			_ = b.ReloadStoredNotes(ctx)
+			stale := searchHas(t, ctx, b, "mem.s", "zebra crossing", "p/old")
+			fresh := searchHas(t, ctx, b, "mem.s", "walrus parking", "p/new")
+			t.Logf("embedder down, vectorless=%v: forgotten note still found=%v, new note found=%v", stripped, stale, fresh)
+			if stale || !fresh {
+				t.Fail()
+			}
+		})
+	}
 }

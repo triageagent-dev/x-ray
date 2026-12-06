@@ -11,6 +11,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
 	"reflect"
 	"strings"
 	"sync"
@@ -260,6 +261,24 @@ func (r *Registry) SetNotesLive(live func(ctx context.Context, label string) boo
 	r.notesLive = live
 }
 
+// sweepLock is the sweep lock of one map. Per map, so a reload or a removal that
+// waits on one map's store or embedder holds up no other map's sweep, reload or
+// tenant_delete.
+func (r *Registry) sweepLock(label string) *sync.Mutex {
+	k := strings.ToLower(strings.TrimSpace(label))
+	r.notesLocksMu.Lock()
+	defer r.notesLocksMu.Unlock()
+	if r.sweepLocks == nil {
+		r.sweepLocks = map[string]*sync.Mutex{}
+	}
+	l := r.sweepLocks[k]
+	if l == nil {
+		l = &sync.Mutex{}
+		r.sweepLocks[k] = l
+	}
+	return l
+}
+
 // notesLock is the lock of one notes map. Each map has its own, so a write
 // stuck in its embed or a reload of one tenant's memory never holds up the
 // remember and forget of another.
@@ -287,8 +306,9 @@ func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, erro
 	nl := r.notesLock(label)
 	nl.Lock() // a reload that read the rows before this cannot register the map again
 	defer nl.Unlock()
-	r.sweepMu.Lock() // nor can a sweep in flight flush them back
-	defer r.sweepMu.Unlock()
+	sl := r.sweepLock(label) // nor can a sweep in flight flush them back
+	sl.Lock()
+	defer sl.Unlock()
 	r.mu.Lock()
 	st := r.notesStore
 	e := r.entries[label]
@@ -307,10 +327,19 @@ func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, erro
 		delete(r.entries, label)
 	}
 	r.mu.Unlock()
+	r.forgetSeen(label)
 	if err := st.Delete(ctx, label); err != nil {
 		return e != nil, err
 	}
 	return e != nil, nil
+}
+
+// forgetSeen drops the store version recorded for label, so a map that is gone
+// leaves nothing behind in the poll's bookkeeping.
+func (r *Registry) forgetSeen(label string) {
+	r.seenMu.Lock()
+	delete(r.notesSeen, label)
+	r.seenMu.Unlock()
 }
 
 // ForgetMap drops a map from the registry without touching the store or any
@@ -387,23 +416,31 @@ func (r *Registry) ReloadStoredNotes(ctx context.Context) error {
 		}
 	}
 	r.seenMu.Unlock()
+	// Each moved map reloads on its own goroutine, under its own locks, so one map
+	// stuck on the store or the embedder delays only its own reload.
+	var wg sync.WaitGroup
 	for label, ver := range cur {
 		if seen[label] == ver {
 			continue
 		}
-		if err := r.reloadNotesMap(ctx, label); errors.Is(err, errNotesNotLive) {
-			continue // not seen: registered once the tenant is live here
-		} else if err != nil {
-			r.logger.Warn().Err(err).Str("map", label).Msg("notes store: reload failed; retrying")
-			continue
-		}
-		r.seenMu.Lock()
-		if r.notesSeen == nil {
-			r.notesSeen = map[string]string{}
-		}
-		r.notesSeen[label] = ver
-		r.seenMu.Unlock()
+		wg.Add(1)
+		go func(label, ver string) {
+			defer wg.Done()
+			if err := r.reloadNotesMap(ctx, label); errors.Is(err, errNotesNotLive) {
+				return // not seen: registered once the tenant is live here
+			} else if err != nil {
+				r.logger.Warn().Err(err).Str("map", label).Msg("notes store: reload failed; retrying")
+				return
+			}
+			r.seenMu.Lock()
+			if r.notesSeen == nil {
+				r.notesSeen = map[string]string{}
+			}
+			r.notesSeen[label] = ver
+			r.seenMu.Unlock()
+		}(label, ver)
 	}
+	wg.Wait()
 	return nil
 }
 
@@ -422,13 +459,14 @@ func (r *Registry) reloadNotesMap(ctx context.Context, label string) error {
 }
 
 // swapStoredNotes reads label's rows and applies them, under the map's notes
-// lock and sweepMu held exclusively. It returns the indexer whose new notes still need embedding.
+// lock and its sweep lock held exclusively. It returns the indexer whose new notes still need embedding.
 func (r *Registry) swapStoredNotes(ctx context.Context, label string) (*Indexer, error) {
 	nl := r.notesLock(label)
 	nl.Lock()
 	defer nl.Unlock()
-	r.sweepMu.Lock()
-	defer r.sweepMu.Unlock()
+	sl := r.sweepLock(label)
+	sl.Lock()
+	defer sl.Unlock()
 	r.mu.RLock()
 	st, live := r.notesStore, r.notesLive
 	r.mu.RUnlock()
@@ -439,10 +477,20 @@ func (r *Registry) swapStoredNotes(ctx context.Context, label string) (*Indexer,
 		stored = e.storeBacked
 		e.mu.RUnlock()
 	}
-	if !stored && live != nil && !live(ctx, label) {
+	if live != nil && !live(ctx, label) {
 		// A deleted tenant's rows stay in the store until the next start, and a
-		// write of another replica can put them back: register them only for a
+		// write of another replica can put them back: apply them only for a
 		// tenant this process knows, or a new tenant of the same key reads them.
+		// A map held here for a tenant that is gone is dropped, as the memory
+		// sync's reconcile does, and the store is left as it is.
+		if e != nil && stored {
+			r.mu.Lock()
+			if r.entries[e.label] == e {
+				delete(r.entries, e.label)
+			}
+			r.mu.Unlock()
+			r.forgetSeen(label)
+		}
 		return nil, errNotesNotLive
 	}
 	d, err := st.Load(ctx, label)
@@ -474,9 +522,9 @@ func (r *Registry) swapStoredNotes(ctx context.Context, label string) (*Indexer,
 }
 
 // applyNotes makes the map's notes equal d, touching only the notes that
-// differ, and seeds the stored vectors first so nothing is embedded again. A
-// note with no stored vector is embedded later by embedPendingNotes, outside
-// the notes locks.
+// differ, seeds the stored vectors first so nothing is embedded again, rebuilds
+// both search indexes and publishes the change. A note with no stored vector is
+// embedded later by embedPendingNotes, outside the notes locks.
 func (ixr *Indexer) applyNotes(d NotesData) error {
 	ixr.mu.Lock()
 	defer ixr.mu.Unlock()
@@ -484,40 +532,50 @@ func (ixr *Indexer) applyNotes(d NotesData) error {
 		return fmt.Errorf("notes map has %d repos, want 1", len(ixr.repos))
 	}
 	rs := ixr.repos[0]
-	changed := false
+	var paths []string
 	for rel, res := range d.Files {
 		if cur, ok := rs.files[rel]; !ok || !reflect.DeepEqual(cur, res) {
 			rs.files[rel] = res
-			changed = true
+			paths = append(paths, repoRelPath(rs.label, rel))
 		}
 	}
 	for rel := range rs.files {
 		if _, ok := d.Files[rel]; !ok {
 			delete(rs.files, rel)
-			changed = true
+			paths = append(paths, repoRelPath(rs.label, rel))
 		}
 	}
-	if !changed {
+	if len(paths) == 0 {
 		return nil
 	}
 	ixr.ix.LoadCache(d.Cache)
 	ixr.buildGraphLocked()
-	ixr.embedPending = true
+	// Both indexes follow the new graph now, from the stored vectors, whatever the
+	// embedder does: a forgotten note stops matching and a new one matches by its
+	// words at once, and by meaning as soon as it has a vector.
+	ixr.embedPending = ixr.ix.Reindex() > 0
+	hub.PublishChange(hub.ChangeEvent{Op: "update", Paths: paths})
 	return nil
 }
 
-// embedPendingNotes embeds the notes applyNotes left without a vector, under
-// the map's own lock only. On failure the map stays pending, so the next
+// embedPendingNotes embeds the notes applyNotes left without a vector, without
+// holding the map's lock. On failure the map stays pending, so the next
 // reload embeds it even though its rows no longer differ.
 func (ixr *Indexer) embedPendingNotes(ctx context.Context) error {
 	ixr.mu.Lock()
-	defer ixr.mu.Unlock()
-	if !ixr.embedPending {
+	pending := ixr.embedPending
+	ixr.mu.Unlock()
+	if !pending {
 		return nil
 	}
+	// The embed runs without the map's lock: a hung embedder holds up neither a
+	// write to this map nor a sweep waiting for it. The index takes its own lock
+	// to read the graph and to store vectors, and the graph has its own.
 	if err := ixr.ix.EmbedMissing(ctx); err != nil {
 		return fmt.Errorf("re-embed: %w", err)
 	}
+	ixr.mu.Lock()
+	defer ixr.mu.Unlock()
 	ixr.embedPending = false
 	ixr.lastBuilt = time.Now()
 	return nil
