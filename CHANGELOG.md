@@ -5,6 +5,9 @@
 ### Fixed
 - **`/mcp/t/<tenant>` no longer tells a caller which tenant names exist.** A valid token got 401 for an existing tenant it was not granted and 404 for an unknown one; without `-require-token` even a request with no token saw 401 and 404 apart, because the router looked the tenant up before the token. The router now checks the token first: no token, or a wrong or expired one, gets 401 with the `Bearer` challenge on every tenant path, as `-require-token` already answers in front of it (RFC 6750); a valid token gets the same 404 for an unknown tenant and for one it is not granted (ADR-069, decision 7).
 
+### Documentation
+- **ADR-069 and ADR-071 name what was built.** ADR-069 says that `--tenant-grants-file`, `tenantGrants`, `--mcp-agent-tokens-secret` and `notes.<key>` do not exist, and ADR-071 no longer says the `sqlite` backend refuses `--leader-elect` (that flag and the replica mesh exist only in `xray serve`). The message for a store whose `admin` is not an admin gives the fix for each backend: `xray graph agent-token` with `-store-path`, `-name` and `-tenants` on SQLite, deleting that agent's MemoryCell on cells. The help of `-tenants`, `-require-token` and `-memory-flush-dir` says they need a store, `-store-path` or `-store cells`, as the server checks; it said `-store-path`.
+
 ## [2.13.1] - 2026-12-05
 
 ### Changed
