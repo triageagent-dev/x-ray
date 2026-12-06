@@ -643,7 +643,7 @@ func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, e
 		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
 	}
 	if !a.Admin {
-		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; create an admin with `xray graph agent-token -admin`", FirstAdminName)
+		return "", fmt.Errorf("no admin agent exists and the name %q belongs to an agent that is not one; on SQLite create an admin with `xray graph agent-token -store-path <file> -name <other-name> -tenants '*' -admin`; on -store cells delete that agent's MemoryCell (label xray.triageagent.dev/store=agent); then restart", FirstAdminName)
 	}
 	return s.RotateAgent(ctx, FirstAdminName, ttl)
 }
