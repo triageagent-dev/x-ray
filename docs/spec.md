@@ -480,7 +480,7 @@ The stores are not encrypted. `-snapshot-key` and `-snapshot-recipient` encrypt 
 
 ### Tenants
 
-A tenant is a name. Its memory is the notes map `mem.<tenant>`, served at `/mcp/t/<tenant>` with `remember`, `recall` and `forget`, beside the read tools over the shared maps; `update_code_graph` is not served there. Agents that share a tenant share its memory, and an agent of another tenant cannot read it: an unknown tenant answers 404, a tenant the token is not granted 401, and errors, map lists and the UI name only the maps the caller can see.
+A tenant is a name. Its memory is the notes map `mem.<tenant>`, served at `/mcp/t/<tenant>` with `remember`, `recall` and `forget`, beside the read tools over the shared maps; `update_code_graph` is not served there. Agents that share a tenant share its memory, and an agent of another tenant cannot read it: a request with no token, or a wrong or expired one, answers 401 on any tenant path, and a valid token gets the same 404 for an unknown tenant and for one it is not granted, and errors, map lists and the UI name only the maps the caller can see.
 
 `-memory-flush-dir <tenant>=<dir>` writes the tenant's memories as Claude Code's Markdown memory files under `<dir>` and reads the directory back every `-memory-sync-interval` (10 s), so a file edited outside X-Ray reaches the map. `remember` with `project` and `name` saves one Claude Code memory and replaces it on a second save; with neither it saves a free note. `-tenants` creates tenants at start; normally they are created while the server runs.
 

@@ -236,25 +236,29 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 
 func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/mcp/t/"), "/")
-	if !access.ValidTenantKey(key) {
+	granted := t.open
+	if !t.open {
+		// The token is checked before the path, so the answer to a failed sign-in
+		// does not depend on the tenant: no token, or a wrong or expired one, is
+		// 401 with the same challenge authOnly sends in front of this router, on
+		// every tenant path (RFC 6750 section 3.1), and a client knows to sign in again.
+		agent, ok := t.svc.Authenticate(r.Context(), httpguard.BearerToken(r))
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="x-ray"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		granted = agent.Allows(key)
+	}
+	var tenant access.Tenant
+	known := access.ValidTenantKey(key)
+	if known {
+		tenant, known = t.svc.Tenant(r.Context(), key)
+	}
+	if !known || !granted {
+		// A signed-in caller gets one 404 for a tenant that does not exist and one
+		// it may not use, so a valid token learns no tenant name (ADR-069, decision 7).
 		http.NotFound(w, r)
-		return
-	}
-	tenant, ok := t.svc.Tenant(r.Context(), key)
-	if !ok {
-		// An unknown tenant is 404 whatever the caller sent, so a probe learns nothing.
-		http.NotFound(w, r)
-		return
-	}
-	if t.open {
-		t.handlerFor(tenant).ServeHTTP(w, r)
-		return
-	}
-	tok := httpguard.BearerToken(r)
-	agent, ok := t.svc.Authenticate(r.Context(), tok)
-	if !ok || !agent.Allows(key) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="x-ray"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	t.handlerFor(tenant).ServeHTTP(w, r)

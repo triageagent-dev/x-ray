@@ -179,8 +179,8 @@ func TestAdminCreatesTenantsAndAgentsWhileRunning(t *testing.T) {
 	if _, isErr := root.call("tenant_create", map[string]any{"tenant": "beta"}); isErr {
 		t.Fatal("create beta")
 	}
-	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 401 {
-		t.Fatal("a token opened a tenant it was not granted")
+	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 404 {
+		t.Fatal("a token opened a tenant it was not granted, or was told the tenant exists")
 	}
 	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/admin", token: made.Token}); c.init() != 401 {
 		t.Fatal("a non-admin token opened the admin endpoint")
@@ -192,7 +192,7 @@ func TestAdminCreatesTenantsAndAgentsWhileRunning(t *testing.T) {
 		t.Fatal("grant not live")
 	}
 	root.call("agent_revoke_grant", map[string]any{"agent": "acme-bot", "tenant": "beta"})
-	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 401 {
+	if c := (&mcpClient{t: t, url: srv.URL + "/mcp/t/beta", token: made.Token}); c.init() != 404 {
 		t.Fatal("revoke not live")
 	}
 	out, _ = root.call("agent_rotate", map[string]any{"agent": "acme-bot"})
@@ -364,5 +364,109 @@ func TestScopedResolver_NamesOnlyVisibleMaps(t *testing.T) {
 	}
 	if err != nil && strings.Contains(err.Error(), "mem.") {
 		t.Fatalf("/graph default map error names a tenant's memory: %v", err)
+	}
+}
+
+// A tenant path answers a failed sign-in the same way on every path: no token, or
+// a wrong or expired one, is 401 with a challenge whatever the path names (RFC
+// 6750 section 3.1), and a valid token gets one 404 for a tenant that does not
+// exist and one it may not use (ADR-069, decision 7).
+func TestTenantRouter_SignInFailsWith401AndUngrantedLooksLikeUnknown(t *testing.T) {
+	ctx := context.Background()
+	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := access.NewService(st)
+	_ = svc.Load(ctx)
+	_, _ = svc.CreateTenant(ctx, "alpha", "", "")
+	_, _ = svc.CreateTenant(ctx, "secret", "", "")
+	tokA, err := svc.CreateAgent(ctx, "agent-a", []string{"alpha"}, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokAll, err := svc.CreateAgent(ctx, "root", []string{"*"}, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokOld, err := svc.CreateAgent(ctx, "old", []string{"*"}, false, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	router := newTenantRouter(svc, reg, reg, "", zerolog.Nop())
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`
+	call := func(path, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", path, strings.NewReader(init))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w
+	}
+	same := func(name string, got, want *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code != want.Code || got.Body.String() != want.Body.String() || got.Header().Get("WWW-Authenticate") != want.Header().Get("WWW-Authenticate") {
+			t.Errorf("%s: %d %q %q, want %d %q %q", name, got.Code, got.Header().Get("WWW-Authenticate"), got.Body.String(),
+				want.Code, want.Header().Get("WWW-Authenticate"), want.Body.String())
+		}
+	}
+	for _, path := range []string{"/mcp/t/secret", "/mcp/t/no-such-tenant", "/mcp/t/NOT_VALID!"} {
+		none := call(path, "")
+		if none.Code != 401 || none.Header().Get("WWW-Authenticate") != `Bearer realm="x-ray"` {
+			t.Errorf("%s with no token: %d %q, want 401 with a challenge", path, none.Code, none.Header().Get("WWW-Authenticate"))
+		}
+		for name, tok := range map[string]string{"wrong": "xat_not-a-real-token", "expired": tokOld} {
+			got := call(path, tok)
+			if got.Code != 401 || got.Header().Get("WWW-Authenticate") != `Bearer realm="x-ray"` {
+				t.Errorf("%s with a %s token: %d %q, want 401 with a challenge", path, name, got.Code, got.Header().Get("WWW-Authenticate"))
+			}
+		}
+		same(path+" with no token, against an existing tenant", none, call("/mcp/t/secret", ""))
+	}
+	unknown := call("/mcp/t/no-such-tenant", tokA)
+	if unknown.Code != 404 {
+		t.Fatalf("a valid token on an unknown tenant must be 404, got %d", unknown.Code)
+	}
+	same("a valid token on a tenant it was not granted", call("/mcp/t/secret", tokA), unknown)
+	same("a valid token on an invalid tenant key", call("/mcp/t/NOT_VALID!", tokAll), unknown)
+	if c := call("/mcp/t/alpha", tokA).Code; c != 200 {
+		t.Fatalf("a granted token must reach its tenant, got %d", c)
+	}
+	if c := call("/mcp/t/secret", tokAll).Code; c != 200 {
+		t.Fatalf("a token granted every tenant must reach it, got %d", c)
+	}
+}
+
+// Local open mode asks no token: the path names the tenant, an unknown one is
+// 404 and a known one opens.
+func TestTenantRouter_OpenModeServesByPathAndUnknownIs404(t *testing.T) {
+	ctx := context.Background()
+	st, err := access.OpenSQLite(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := access.NewService(st)
+	_ = svc.Load(ctx)
+	_, _ = svc.CreateTenant(ctx, "alpha", "", "")
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	router := newTenantRouter(svc, reg, reg, "", zerolog.Nop())
+	router.open = true
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`
+	for path, want := range map[string]int{"/mcp/t/alpha": 200, "/mcp/t/no-such-tenant": 404, "/mcp/t/NOT_VALID!": 404} {
+		r := httptest.NewRequest("POST", path, strings.NewReader(init))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("open mode %s: %d, want %d", path, w.Code, want)
+		}
 	}
 }
