@@ -88,7 +88,7 @@
 | Input/output guardrail classifier | None present | |
 | Snapshot-server limits | Embedding input cap `-embedding-max-input-chars` default 8192; remembered-note embedding text cut to 1200 characters; recall limit capped; no per-agent or per-tenant rate limit or quota; no request body size cap | |
 | Egress: Vertex AI / Gemini API | Gemini Live WebSocket and embeddings; Workload Identity or API key | |
-| Egress: embedding endpoint | `--embedding-endpoint` (chart: http://localhost:8090), no authentication | |
+| Egress: embedding endpoint | `--embedding-endpoint` (chart: http://localhost:8090); optional credentials from env `EMBEDDING_API_KEY` (Bearer) and `EMBEDDING_HEADERS` (chart: Secret `embedding.secretName`), sent to that host only | No credentials when both are unset |
 | Egress: remote MCP servers | URLs from `mcp.servers` in `system_configuration`; bearer token from a named Secret | |
 | Egress: OTLP | `--otel-endpoint` (gRPC), optional bearer token from Secret; spans carry session id, hashed user id, transcripts and tool arguments (clipped) | Disabled when the flag is empty |
 | Egress: OCI registry (snapshot server) | Registry host named by a `mental_map` cell's `graphRef` (digest-pinned); credentials from the Google keychain (Workload Identity or metadata server), the dockerconfigjson Secret named by `-registry-pull-secret`, or the process docker config | Pull timeout 2 min; artifact file cap 256 MiB |

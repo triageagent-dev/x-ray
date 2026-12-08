@@ -20,6 +20,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 	"github.com/triageagent-dev/x-ray/v2/internal/tokencap"
 )
 
@@ -58,12 +59,17 @@ func NewEmbedder(_ context.Context, endpoint, model string, outputDims, maxInput
 	if maxInputChars <= 0 {
 		maxInputChars = defaultMaxInputChars
 	}
+	client, headers, err := embedclient.New(endpoint, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	embedclient.LogSetup(logger, endpoint, headers)
 	return &Embedder{
 		endpoint:      strings.TrimRight(endpoint, "/"),
 		model:         model,
 		outputDims:    outputDims,
 		maxInputChars: maxInputChars,
-		client:        &http.Client{Timeout: 30 * time.Second},
+		client:        client,
 		cache:         make(map[string][]float32),
 		logger:        logger,
 	}, nil
@@ -319,7 +325,7 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, er
 		return nil, fmt.Errorf("read embedding response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("embedding request failed (status %d): %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("embedding request failed (status %d): %s%s", resp.StatusCode, embedclient.Redact(body), embedclient.Hint(resp.StatusCode))
 	}
 
 	var embResp embeddingResponse

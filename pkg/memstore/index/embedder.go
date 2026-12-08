@@ -16,6 +16,7 @@ import (
 	"github.com/rs/zerolog"
 	"google.golang.org/genai"
 
+	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 	"github.com/triageagent-dev/x-ray/v2/internal/tokencap"
 )
 
@@ -126,13 +127,19 @@ func NewEmbedder(ctx context.Context, endpoint, model, project, location string,
 		logger:        logger,
 	}
 	if endpoint == "" {
+		embedclient.WarnIgnored(logger)
 		gc, err := newVertexEmbedClient(ctx, project, location)
 		if err != nil {
 			return nil, fmt.Errorf("init Vertex AI embedder: %w", err)
 		}
 		e.genai = gc
 	} else {
-		e.client = &http.Client{Timeout: 30 * time.Second}
+		c, headers, err := embedclient.New(e.endpoint, 30*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		embedclient.LogSetup(logger, e.endpoint, headers)
+		e.client = c
 	}
 	return e, nil
 }
@@ -451,7 +458,7 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, in
 		return nil, 0, fmt.Errorf("read embedding response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("embedding request failed (status %d): %s", resp.StatusCode, string(body))
+		return nil, 0, fmt.Errorf("embedding request failed (status %d): %s%s", resp.StatusCode, embedclient.Redact(body), embedclient.Hint(resp.StatusCode))
 	}
 
 	var embResp embeddingResponse

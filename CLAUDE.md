@@ -223,7 +223,7 @@ make version           # Show computed version string
 - `--http-address`: HTTP listen address (default `:8080`)
 - `--log-level`: debug/info/warn/error
 - `--namespace`: Kubernetes namespace for Secret watch (default `xray`)
-- `--embedding-endpoint`: OpenAI-compatible gateway for embeddings (optional)
+- `--embedding-endpoint`: OpenAI-compatible gateway for embeddings (optional); credentials from env `EMBEDDING_API_KEY` (Bearer) and `EMBEDDING_HEADERS` (`name=value,…`)
 - `--embedding-model`: Embedding model name (default `bge-small-en-v1.5`)
 - `--semantic-score-gap`: semantic relevance cutoff, absolute cosine gap below the top hit (default `0`, no cutoff; `0.02` was the previous default)
 - `--search-lexical-shortcircuit`: let a full-coverage keyword hit skip semantic retrieval (default `false`; always fuses keyword and semantic results by RRF)

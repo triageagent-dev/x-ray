@@ -150,7 +150,7 @@ func main() {
 	flag.StringVar(&mcpTokenSecret, "mcp-token-secret", "", "k8s Secret name containing MCP Bearer token (key: token)")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level (trace, debug, info, warn, error)")
 	flag.StringVar(&namespace, "namespace", "xray", "Kubernetes namespace")
-	flag.StringVar(&embedEndpoint, "embedding-endpoint", "", "OpenAI-compatible embedding endpoint (enables HNSW semantic memory)")
+	flag.StringVar(&embedEndpoint, "embedding-endpoint", "", "OpenAI-compatible embedding endpoint (enables HNSW semantic memory); credentials: env EMBEDDING_API_KEY (sent as a Bearer token) and EMBEDDING_HEADERS (name=value,…)")
 	flag.StringVar(&embedModel, "embedding-model", "gemini-embedding-001", "Embedding model name")
 	flag.IntVar(&embedDims, "embedding-dims", 128, "Reduced output dimensionality (Vertex AI native, or gateway via OpenAI \"dimensions\" param for MRL models; 0 = model default)")
 	flag.IntVar(&embedMaxInputChars, "embedding-max-input-chars", 0, "Hard cap on embed input length in chars before the API call (0 = default 8000, ~2000 tokens). Set below the model's token window × ~4 for small-context gateway/sidecar models; bytes per token vary with the text, so this is a bound, and --embedding-max-input-tokens is the fit.")
