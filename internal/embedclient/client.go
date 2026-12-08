@@ -3,6 +3,7 @@
 package embedclient
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"golang.org/x/net/http/httpguts"
@@ -23,7 +26,8 @@ import (
 const (
 	// APIKeyEnv is the endpoint's API key, sent as "Authorization: Bearer
 	// <key>": the scheme OpenAI-compatible servers check (LiteLLM virtual keys,
-	// vLLM and llama.cpp --api-key, OpenRouter). A leading "Bearer " is dropped.
+	// vLLM and llama.cpp --api-key, OpenRouter). A leading "Bearer" scheme is
+	// dropped.
 	APIKeyEnv = "EMBEDDING_API_KEY"
 	// HeadersEnv holds any other headers the endpoint needs, in the format of
 	// OTEL_EXPORTER_OTLP_HEADERS: "name1=value1,name2=value2", values
@@ -36,9 +40,15 @@ const (
 // maxErrorBody caps the endpoint's response body quoted in an error.
 const maxErrorBody = 512
 
-// reserved are headers the client or the transport sets itself: overriding
-// them breaks the request (Content-Type, Accept-Encoding) or its framing.
-var reserved = []string{"Host", "Content-Length", "Content-Type", "Accept-Encoding", "Transfer-Encoding", "Connection", "Upgrade", "Te", "Trailer"}
+// minMasked is the shortest header value Redact masks when the header's name
+// does not look like a credential (an org or tenant id): masking a shorter one
+// would garble the error. The API key and credential-named headers are masked
+// at any length.
+const minMasked = 8
+
+// reserved are headers that would break the request (Content-Type,
+// Content-Encoding, Accept-Encoding, Expect) or its framing and proxying.
+var reserved = []string{"Host", "Content-Length", "Content-Type", "Accept-Encoding", "Transfer-Encoding", "Connection", "Content-Encoding", "Expect", "Keep-Alive", "Proxy-Connection", "Proxy-Authorization", "Upgrade", "Te", "Trailer"}
 
 // New returns a client with the given timeout for endpoint, and the names (not
 // the values) of the headers it adds, for the startup log. The headers come
@@ -54,8 +64,8 @@ func New(endpoint string, timeout time.Duration) (*http.Client, []string, error)
 		return c, nil, err
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		return nil, nil, fmt.Errorf("embedding endpoint %q has no host to send %s/%s to", endpoint, APIKeyEnv, HeadersEnv)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return nil, nil, fmt.Errorf("embedding endpoint %q is not an http:// or https:// URL with a host to send %s/%s to", Display(endpoint), APIKeyEnv, HeadersEnv)
 	}
 	c.Transport = withHeaders{h: h, origin: origin(u), next: http.DefaultTransport}
 	names := make([]string, 0, len(h))
@@ -71,11 +81,7 @@ func New(endpoint string, timeout time.Duration) (*http.Client, []string, error)
 // over plain http to a host other than loopback.
 func LogSetup(logger zerolog.Logger, endpoint string, headers []string) {
 	u, err := url.Parse(endpoint)
-	shown := "(unparsable)"
-	if err == nil {
-		// Never the raw string: userinfo or a query can carry a credential.
-		shown = (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
-	}
+	shown := Display(endpoint)
 	if len(headers) == 0 {
 		logger.Info().Str("endpoint", shown).Msgf("embedder: no credentials for the embedding endpoint (%s and %s unset)", APIKeyEnv, HeadersEnv)
 		return
@@ -84,6 +90,24 @@ func LogSetup(logger zerolog.Logger, endpoint string, headers []string) {
 	if err == nil && strings.EqualFold(u.Scheme, "http") && !loopback(u.Hostname()) {
 		logger.Warn().Str("endpoint", shown).Msg("embedder: credentials go over plain http to a host other than loopback")
 	}
+}
+
+// Display is the endpoint for logs and errors: scheme, host and path only,
+// because userinfo or a query can carry a credential.
+func Display(endpoint string) string {
+	if endpoint == "" {
+		return "" // Vertex AI mode: no endpoint configured
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "(unparsable)"
+	}
+	if u.Host == "" {
+		// "localhost:8090" parses as scheme "localhost"; its opaque part may be
+		// "user:pass@host", so it is not shown.
+		return "(no scheme://host)"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
 // WarnIgnored warns when credentials are set but the embedder does not use
@@ -102,16 +126,22 @@ func Hint(status int) string {
 	return fmt.Sprintf("; check %s (sent as a Bearer token) and %s (name=value,…)", APIKeyEnv, HeadersEnv)
 }
 
-// Redact returns the endpoint's response body for an error message: every
-// configured credential value masked, cut to 512 bytes. A gateway may echo the
-// key it received in a 401 body, and errors reach the logs.
+// Redact returns the endpoint's response body for an error message with the
+// configured credentials masked, cut to 512 bytes. A gateway may echo the key
+// it received in a 401 body, and errors reach the logs.
 func Redact(body []byte) string {
-	s := string(body)
+	var pairs []string
 	for _, v := range secrets() {
-		s = strings.ReplaceAll(s, v, "[redacted]")
+		pairs = append(pairs, v, "[redacted]")
 	}
+	// One pass, longest secret first, so a mask is never masked again.
+	s := strings.NewReplacer(pairs...).Replace(string(body))
 	if len(s) > maxErrorBody {
-		s = s[:maxErrorBody] + "…(truncated)"
+		cut := maxErrorBody
+		for i := 1; i < utf8.UTFMax && cut > 0 && !utf8.RuneStart(s[cut]); i++ {
+			cut--
+		}
+		s = s[:cut] + "…(truncated)"
 	}
 	return s
 }
@@ -124,10 +154,18 @@ func secrets() []string {
 		out = append(out, key)
 	}
 	if h, err := headersFromEnv(); err == nil {
-		for _, vs := range h {
+		for name, vs := range h {
 			for _, v := range vs {
-				if v != "" {
-					out = append(out, v)
+				if !credential(name) {
+					if len(v) >= minMasked {
+						out = append(out, v)
+					}
+					continue
+				}
+				out = append(out, v)
+				// "Bearer sk-…": a body may echo only the token, the last field.
+				if f := strings.Fields(v); len(f) > 1 {
+					out = append(out, f[len(f)-1])
 				}
 			}
 		}
@@ -136,16 +174,51 @@ func secrets() []string {
 	return out
 }
 
-func apiKey() string {
-	key := strings.TrimSpace(os.Getenv(APIKeyEnv))
-	if len(key) > 7 && strings.EqualFold(key[:7], "bearer ") {
-		key = strings.TrimSpace(key[7:])
+// credential reports whether a header name looks like it carries a secret.
+func credential(name string) bool {
+	n := strings.ToLower(name)
+	for _, w := range []string{"auth", "key", "token", "secret", "password", "credential", "cookie", "session", "signature"} {
+		if strings.Contains(n, w) {
+			return true
+		}
 	}
-	return key
+	return false
+}
+
+// Scrub returns err with the request URL of a transport error shown as
+// Display shows it: the http client hides only a userinfo password, and a
+// username or query can carry a credential.
+func Scrub(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		ue.URL = Display(ue.URL)
+	}
+	return err
+}
+
+// apiKey is EMBEDDING_API_KEY without a leading "Bearer" scheme, whatever
+// whitespace follows it; a value that is only the scheme is empty.
+func apiKey() string {
+	return dropBearer(strings.TrimSpace(os.Getenv(APIKeyEnv)))
+}
+
+// dropBearer removes a leading "Bearer" scheme followed by any whitespace; a
+// value that is only the scheme becomes empty.
+func dropBearer(v string) string {
+	if len(v) < 6 || !strings.EqualFold(v[:6], "bearer") {
+		return v
+	}
+	if r, _ := utf8.DecodeRuneInString(v[6:]); len(v) == 6 || unicode.IsSpace(r) {
+		return strings.TrimSpace(v[6:])
+	}
+	return v
 }
 
 func headersFromEnv() (http.Header, error) {
 	h := http.Header{}
+	if strings.TrimSpace(os.Getenv(APIKeyEnv)) != "" && apiKey() == "" {
+		return nil, fmt.Errorf("%s holds only the Bearer scheme, no token", APIKeyEnv)
+	}
 	if key := apiKey(); key != "" {
 		if !httpguts.ValidHeaderFieldValue(key) {
 			return nil, fmt.Errorf("%s has an invalid value (a control character such as a newline)", APIKeyEnv)
@@ -156,22 +229,28 @@ func headersFromEnv() (http.Header, error) {
 	if raw == "" {
 		return h, nil
 	}
-	for i, pair := range strings.Split(raw, ",") {
+	entry := 0
+	for _, pair := range strings.Split(raw, ",") {
 		if strings.TrimSpace(pair) == "" {
 			continue
 		}
+		entry++
 		name, value, ok := strings.Cut(pair, "=")
 		name = strings.TrimSpace(name)
 		if !ok || !httpguts.ValidHeaderFieldName(name) {
 			// The entry is not echoed: a mistyped one can be the secret itself.
-			return nil, fmt.Errorf("%s: entry %d is not name=value with a valid header name", HeadersEnv, i+1)
+			return nil, fmt.Errorf("%s: entry %d is not name=value with a valid header name", HeadersEnv, entry)
 		}
 		if slices.Contains(reserved, http.CanonicalHeaderKey(name)) {
 			return nil, fmt.Errorf("%s: header %s is set by the client and cannot be overridden", HeadersEnv, name)
 		}
 		value, err := url.PathUnescape(strings.TrimSpace(value))
+		value = strings.TrimSpace(value)
 		if err != nil || value == "" || !httpguts.ValidHeaderFieldValue(value) {
 			return nil, fmt.Errorf("%s: header %s has an empty or invalid value", HeadersEnv, name)
+		}
+		if strings.EqualFold(name, "Authorization") && dropBearer(value) == "" {
+			return nil, fmt.Errorf("%s: header %s holds only the Bearer scheme, no token", HeadersEnv, name)
 		}
 		if h.Get(name) != "" {
 			return nil, fmt.Errorf("%s: header %s is set twice (or also by %s)", HeadersEnv, name, APIKeyEnv)

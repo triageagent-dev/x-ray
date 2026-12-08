@@ -38,6 +38,7 @@ import (
 	graphmcp "github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/viewer"
 	arconfig "github.com/triageagent-dev/x-ray/v2/internal/config"
+	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 	"github.com/triageagent-dev/x-ray/v2/internal/observability"
 	"github.com/triageagent-dev/x-ray/v2/internal/version"
 	"github.com/triageagent-dev/x-ray/v2/internal/webui"
@@ -343,7 +344,7 @@ func main() {
 			memory = xray.NewMemoryStore()
 		} else {
 			embedder.SetMaxInputTokens(embedMaxInputTokens)
-			log.Info().Str("endpoint", embedEndpoint).Str("project", gcpProject).Str("model", embedModel).Float64("score_gap", semanticScoreGap).Bool("lexical_shortcircuit", searchLexicalShortCircuit).Msg("HNSW semantic memory enabled")
+			log.Info().Str("endpoint", embedclient.Display(embedEndpoint)).Str("project", gcpProject).Str("model", embedModel).Float64("score_gap", semanticScoreGap).Bool("lexical_shortcircuit", searchLexicalShortCircuit).Msg("HNSW semantic memory enabled")
 			memory = xray.NewMemoryStoreWithEmbedder(embedder, logger)
 			memory.SetSemanticScoreGap(float32(semanticScoreGap))
 			memory.SetLexicalShortCircuit(searchLexicalShortCircuit)

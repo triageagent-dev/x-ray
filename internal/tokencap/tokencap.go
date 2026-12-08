@@ -122,12 +122,12 @@ func (c *Cap) count(ctx context.Context, text string) (int, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/tokenize", bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("create tokenize request: %w", err)
+		return 0, fmt.Errorf("create tokenize request: %w", embedclient.Scrub(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("tokenize request: %w", err)
+		return 0, fmt.Errorf("tokenize request: %w", embedclient.Scrub(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)

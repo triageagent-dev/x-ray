@@ -35,3 +35,19 @@ func TestFit_401NamesTheCredentialsAndRedactsAnEchoedKey(t *testing.T) {
 		t.Fatalf("the error does not name the credential variables: %v", err)
 	}
 }
+
+// A count that cannot be built or fails before any answer does not quote the
+// endpoint's userinfo or query.
+func TestFit_RequestErrorsHideUserinfoAndQuery(t *testing.T) {
+	for _, ep := range []string{"http://tok-user@127.0.0.1:1/v1?api-key=q-secret", "http://user:s3cr3t-pw@host:80x"} {
+		_, _, err := New(ep, &http.Client{}, 4).Fit(context.Background(), strings.Repeat("word ", 20))
+		if err == nil {
+			t.Fatalf("%s: want an error", ep)
+		}
+		for _, v := range []string{"tok-user", "q-secret", "s3cr3t-pw"} {
+			if strings.Contains(err.Error(), v) {
+				t.Fatalf("the error carries %s: %v", v, err)
+			}
+		}
+	}
+}

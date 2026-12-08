@@ -309,14 +309,14 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, er
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint+"/v1/embeddings", bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("create embedding request: %w", err)
+		return nil, fmt.Errorf("create embedding request: %w", embedclient.Scrub(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("embedding request: %w", err)
+		return nil, fmt.Errorf("embedding request: %w", embedclient.Scrub(err))
 	}
 	defer resp.Body.Close()
 
@@ -333,7 +333,7 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, er
 		return nil, fmt.Errorf("unmarshal embedding response: %w", err)
 	}
 	if embResp.Error != nil {
-		return nil, fmt.Errorf("embedding API error: %s", embResp.Error.Message)
+		return nil, fmt.Errorf("embedding API error: %s", embedclient.Redact([]byte(embResp.Error.Message)))
 	}
 	if len(embResp.Data) == 0 || len(embResp.Data[0].Embedding) == 0 {
 		return nil, fmt.Errorf("embedding response contains no data")

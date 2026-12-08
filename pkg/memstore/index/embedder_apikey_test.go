@@ -71,3 +71,35 @@ func TestEmbedder_ErrorRedactsAnEchoedKey(t *testing.T) {
 	assert.NotContains(t, err.Error(), "sk-test-echoed")
 	assert.Contains(t, err.Error(), "check "+embedclient.APIKeyEnv)
 }
+
+// Some gateways answer 200 with an error object; its message is masked too.
+func TestEmbedder_ErrorObjectIn200IsRedacted(t *testing.T) {
+	t.Setenv(embedclient.APIKeyEnv, "sk-test-200")
+	t.Setenv(embedclient.HeadersEnv, "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"error":{"message":"bad key ` + r.Header.Get("Authorization") + `"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	e, err := NewEmbedder(context.Background(), srv.URL, "test-model", "", "", 0, 0, zerolog.Nop())
+	require.NoError(t, err)
+	_, err = e.EmbedDocument(context.Background(), "x")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "sk-test-200")
+}
+
+// A request that fails before any answer does not quote the endpoint's
+// userinfo or query.
+func TestEmbedder_TransportErrorHidesUserinfoAndQuery(t *testing.T) {
+	t.Setenv(embedclient.APIKeyEnv, "")
+	t.Setenv(embedclient.HeadersEnv, "")
+	for _, ep := range []string{"http://tok-user@127.0.0.1:1/v1?api-key=q-secret", "http://user:s3cr3t-pw@host:80x"} {
+		e, err := NewEmbedder(context.Background(), ep, "test-model", "", "", 0, 0, zerolog.Nop())
+		require.NoError(t, err)
+		_, err = e.EmbedDocument(context.Background(), "x")
+		require.Error(t, err)
+		for _, v := range []string{"tok-user", "q-secret", "s3cr3t-pw"} {
+			assert.NotContains(t, err.Error(), v)
+		}
+	}
+}
