@@ -8,7 +8,7 @@
 | Description | Agentic memory substrate for local and Kubernetes use: typed memory as `MemoryCell` custom resources, HNSW + keyword search, a code graph, an embedded web UI, MCP server, REST API, SSE stream and a Gemini Live voice WebSocket; `xray graph serve-snapshots` serves offline map snapshots plus per-tenant agent memory over MCP |
 | Repo | https://github.com/triageagent-dev/x-ray (public) |
 | Registry | ghcr.io/triageagent-dev/xray |
-| Version | v2.13.1 |
+| Version | v2.14.0 |
 | Go module | github.com/triageagent-dev/x-ray/v2 |
 | Helm chart | charts/xray, version 2.0.0, appVersion v2.0.0 |
 | CRD | xray.triageagent.dev/v1 `MemoryCell` (short name `mcell`, namespaced) |
