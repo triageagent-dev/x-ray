@@ -20,6 +20,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 	"github.com/triageagent-dev/x-ray/v2/internal/tokencap"
 )
 
@@ -58,12 +59,17 @@ func NewEmbedder(_ context.Context, endpoint, model string, outputDims, maxInput
 	if maxInputChars <= 0 {
 		maxInputChars = defaultMaxInputChars
 	}
+	client, headers, err := embedclient.New(endpoint, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	embedclient.LogSetup(logger, endpoint, headers)
 	return &Embedder{
 		endpoint:      strings.TrimRight(endpoint, "/"),
 		model:         model,
 		outputDims:    outputDims,
 		maxInputChars: maxInputChars,
-		client:        &http.Client{Timeout: 30 * time.Second},
+		client:        client,
 		cache:         make(map[string][]float32),
 		logger:        logger,
 	}, nil
@@ -303,14 +309,14 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, er
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint+"/v1/embeddings", bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("create embedding request: %w", err)
+		return nil, fmt.Errorf("create embedding request: %w", embedclient.Scrub(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("embedding request: %w", err)
+		return nil, fmt.Errorf("embedding request: %w", embedclient.Scrub(err))
 	}
 	defer resp.Body.Close()
 
@@ -319,7 +325,7 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, er
 		return nil, fmt.Errorf("read embedding response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("embedding request failed (status %d): %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("embedding request failed (status %d): %s%s", resp.StatusCode, embedclient.Redact(body), embedclient.Hint(resp.StatusCode))
 	}
 
 	var embResp embeddingResponse
@@ -327,7 +333,7 @@ func (e *Embedder) embedGateway(ctx context.Context, text string) ([]float32, er
 		return nil, fmt.Errorf("unmarshal embedding response: %w", err)
 	}
 	if embResp.Error != nil {
-		return nil, fmt.Errorf("embedding API error: %s", embResp.Error.Message)
+		return nil, fmt.Errorf("embedding API error: %s", embedclient.Redact([]byte(embResp.Error.Message)))
 	}
 	if len(embResp.Data) == 0 || len(embResp.Data[0].Embedding) == 0 {
 		return nil, fmt.Errorf("embedding response contains no data")

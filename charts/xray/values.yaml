@@ -167,6 +167,13 @@ embedding:
   # --embedding-endpoint at localhost and OVERRIDES endpoint/model/gcpProject here.
   # gcpProject/gcpLocation remain set so Gemini Live voice still has a GCP project.
   endpoint: ""
+  # Secret with the endpoint's credentials, for one that checks them; both keys optional:
+  #   EMBEDDING_API_KEY  sent as "Authorization: Bearer <key>" (LiteLLM, vLLM, llama.cpp --api-key, OpenRouter)
+  #   EMBEDDING_HEADERS  other headers as name=value,name=value (e.g. x-litellm-api-key=sk-..., api-key=... for Azure)
+  # Sent to the endpoint's origin only. Empty = none. The default args point --embedding-endpoint at the
+  # sidecar (localhost:8090): for a gateway, set sidecar.enabled=false and --embedding-endpoint in args.
+  # The Secret is read at start: roll the Deployment after rotating it.
+  secretName: ""
   model: "nomic-embed-text"
   gcpProject: "YOUR_GCP_PROJECT"
   gcpLocation: "europe-west4"
@@ -186,7 +193,7 @@ embedding:
   # egress at startup, no re-download on reschedule, and it works air-gapped. To
   # use another model, build your own image the same way and set `image` and
   # `--model`, or serve embeddings elsewhere and set sidecar.enabled=false with
-  # embedding.endpoint.
+  # --embedding-endpoint in args (embedding.endpoint is not read by the templates).
   sidecar:
     enabled: true
     image: ghcr.io/triageagent-dev/nomic-embed:v1.18.1-4ccc0ff

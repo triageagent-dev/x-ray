@@ -101,6 +101,20 @@ xray container env, generated from values.
       key: GOOGLE_DOMAIN
       optional: true
 {{- end }}
+{{- if .Values.embedding.secretName }}
+- name: EMBEDDING_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.embedding.secretName }}
+      key: EMBEDDING_API_KEY
+      optional: true
+- name: EMBEDDING_HEADERS
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.embedding.secretName }}
+      key: EMBEDDING_HEADERS
+      optional: true
+{{- end }}
 {{- end -}}
 
 {{/*

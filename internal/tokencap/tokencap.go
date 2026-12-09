@@ -23,6 +23,8 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 )
 
 // specialTokens is what the embeddings route adds to every input (BOS/EOS).
@@ -120,12 +122,12 @@ func (c *Cap) count(ctx context.Context, text string) (int, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/tokenize", bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("create tokenize request: %w", err)
+		return 0, fmt.Errorf("create tokenize request: %w", embedclient.Scrub(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("tokenize request: %w", err)
+		return 0, fmt.Errorf("tokenize request: %w", embedclient.Scrub(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
@@ -136,7 +138,7 @@ func (c *Cap) count(ctx context.Context, text string) (int, error) {
 		return 0, fmt.Errorf("tokenize request failed (status %d): %w; token counting is off for this endpoint", resp.StatusCode, errNoRoute)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("tokenize request failed (status %d): %s", resp.StatusCode, string(raw))
+		return 0, fmt.Errorf("tokenize request failed (status %d): %s%s", resp.StatusCode, embedclient.Redact(raw), embedclient.Hint(resp.StatusCode))
 	}
 	// Tokens are ids, or objects when pieces are asked for; only their number
 	// matters here.
@@ -147,7 +149,7 @@ func (c *Cap) count(ctx context.Context, text string) (int, error) {
 		return 0, fmt.Errorf("unmarshal tokenize response: %w", err)
 	}
 	if out.Tokens == nil {
-		return 0, fmt.Errorf("tokenize response has no tokens: %s", string(raw))
+		return 0, fmt.Errorf("tokenize response has no tokens: %s", embedclient.Redact(raw))
 	}
 	return len(out.Tokens), nil
 }
