@@ -117,7 +117,7 @@ func Register(s *server.MCPServer, g *graph.Graph) {
 	// code_graph_data — no UI; the inline app calls this over the bridge to fetch
 	// the whole-graph dump (titles + edges, no bodies). Mirrors GET /graph.
 	dataTool := mcp.NewTool("code_graph_data",
-		mcp.WithDescription("Return the whole code/doc graph as JSON (nodes: qn/kind/title/file/line; edges: source/target/kind). Lean — no node bodies; fetch one node's content with get_graph_node."),
+		mcp.WithDescription("Return the whole code/doc graph as JSON (nodes: qn/kind/group/title/file/line, group only on a note: its type; edges: source/target/kind). Lean — no node bodies; fetch one node's content with get_graph_node."),
 	)
 	s.AddTool(dataTool, func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		dump := g.Dump()

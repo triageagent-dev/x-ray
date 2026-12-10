@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **The graph page draws a notes map as typed regions.** Every note of a `mem.<tenant>` map is kind `Memory`, so the page showed one region. The graph dump (`/graph`, `code_graph_data`) now gives a note a `group`: its attribute `memory_kind` (pattern, fact, theory, question, written by alwayson's reflection) or, without it, `type` (user, feedback, project, reference, ADR-070), and the page draws a region per group with the derived colours it gives any unknown kind; a fifth group reuses a colour, as a fifth derived kind does. A derived kind or group now also takes a free sector, so up to eight of them no longer overlap (`User` and `Reference` hashed to the same one), a group named in another script than Latin gets an id of its own (`Нотатка` and `Рішення` both were `kind--`), and a map's kinds are derived afresh when another map is loaded. `kind` stays `Memory`, so kind filters, search and recall are unchanged; a search hit, a recall flash and a pinned panel of a note use its group. Nodes without a group, every code node among them, dump as before (`internal/codegraph/graph`, `internal/codegraph/ui`, `TestDump_NamesANoteByItsType`).
+
 ## [2.21.0] - 2026-12-23
 
 ### Changed
