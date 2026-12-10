@@ -123,3 +123,37 @@ func TestMemoryCellStore_ConcurrentDeleteAndSearch_NoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A kind-filtered search scans the entries and never reads the graph, so it
+// does not rebuild a dirty one, and it does not return a deleted cell. The
+// next search that reads the graph rebuilds it, once.
+func TestMemoryCellStore_AKindSearchDoesNotRebuildTheGraph(t *testing.T) {
+	store := newRawStore(nil)
+	for i := range 10 {
+		store.SeedFromEmbedding(batchTestDoc(fmt.Sprintf("cell-%d", i)), batchTestVec(i))
+	}
+	if err := store.Delete(context.Background(), "cell-3"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.anyDirty() {
+		t.Fatal("a delete did not mark the graph dirty")
+	}
+
+	for _, idx := range store.snapshotSubjects() {
+		for _, r := range idx.search(batchTestVec(3), 5, batchTestDoc("x").Kind) {
+			if r.Document.ID == "cell-3" {
+				t.Fatal("a kind search returned a deleted cell")
+			}
+		}
+	}
+	if n := store.rebuildCount(); n != 0 || !store.anyDirty() {
+		t.Fatalf("a kind search rebuilt the graph: rebuilds %d, dirty %v", n, store.anyDirty())
+	}
+
+	for _, idx := range store.snapshotSubjects() {
+		idx.search(batchTestVec(3), 5, "")
+	}
+	if n := store.rebuildCount(); n != 1 || store.anyDirty() {
+		t.Fatalf("a graph search: rebuilds %d, dirty %v, want 1 and clean", n, store.anyDirty())
+	}
+}

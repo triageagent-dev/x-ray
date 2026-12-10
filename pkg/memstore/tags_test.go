@@ -64,9 +64,12 @@ func TestItem_CloneSharesNoSliceAndExpiry(t *testing.T) {
 	it := Item{MemoryCellSpec: memoryv1.MemoryCellSpec{
 		Status: "active", Tags: []string{"a"}, EvidenceRefs: []string{"e"}, Supersedes: []string{"s"},
 		Links: []memoryv1.ThoughtLink{{ToID: "t", EvidenceRefs: []string{"x"}}},
+		Data:  map[string]memoryv1.DataEntry{"k": {Bytes: "b"}},
 	}}
 	c := it.Clone()
 	c.Tags[0], c.EvidenceRefs[0], c.Supersedes[0], c.Links[0].EvidenceRefs[0] = "z", "z", "z", "z"
+	c.Data["k"], c.Data["new"] = memoryv1.DataEntry{Bytes: "z"}, memoryv1.DataEntry{}
+	assert.Equal(t, map[string]memoryv1.DataEntry{"k": {Bytes: "b"}}, it.Data, "a clone shares no data map")
 	assert.Equal(t, "a", it.Tags[0])
 	assert.Equal(t, "e", it.EvidenceRefs[0])
 	assert.Equal(t, "s", it.Supersedes[0])
