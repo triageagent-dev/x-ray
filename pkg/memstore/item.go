@@ -1,6 +1,7 @@
 package memstore
 
 import (
+	"maps"
 	"time"
 
 	memoryv1 "github.com/triageagent-dev/x-ray/v2/api/v1"
@@ -55,6 +56,9 @@ func (i Item) Clone() Item {
 	}
 	if len(i.Supersedes) > 0 {
 		out.Supersedes = append([]string(nil), i.Supersedes...)
+	}
+	if len(i.Data) > 0 {
+		out.Data = maps.Clone(i.Data)
 	}
 	if len(i.Links) > 0 {
 		out.Links = make([]memoryv1.ThoughtLink, len(i.Links))

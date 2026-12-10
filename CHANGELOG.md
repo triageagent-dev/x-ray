@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **A search for one kind of cell does not rebuild the vector graph.** After a cell was deleted, or its vector replaced, the next search rebuilt the whole graph of that subject (about four seconds at 10,000 cells), also a search filtered by kind, which scans the entries and never reads the graph. A kind search now leaves a dirty graph to the next search that reads it (`pkg/memstore/index`, `TestMemoryCellStore_AKindSearchDoesNotRebuildTheGraph`).
+- **A cloned item has its own data map.** `Item.Clone` copied the tags, links and evidence but shared `Data` with the stored item, so a caller that changed the data of an item it got from `Items` changed the stored item too, without the store's lock (`pkg/memstore`, `TestItem_CloneSharesNoSliceAndExpiry`).
+
 ## [2.14.0] - 2026-12-09
 
 ### Added
