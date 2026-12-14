@@ -32,12 +32,18 @@ func runImpactTo(stdout, stderr io.Writer, argv []string) error {
 	dir := fs.String("snapshot-dir", defaultSnapshotDir(), "directory of <label>.graph.gob.gz snapshots; the first seed's label picks the file. Default $"+envSnapshotDir+", else ~/.xray-maps")
 	depth := fs.Int("depth", 0, "max traversal depth (0 = the tool's default, 2)")
 	maxNodes := fs.Int("max-nodes", 0, "cap on impacted nodes (0 = the tool's default, 200)")
+	direction := fs.String("direction", "both", "both, callers (upstream only: who calls the seeds) or callees (downstream only)")
+	excludeTests := fs.Bool("exclude-tests", false, "leave test functions out of the result")
 	keyPath := snapshotKeyFlag(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: xray graph impact [-snapshot-dir dir] [-depth n] [-max-nodes n] [-snapshot-key file] <qn>...")
+		fmt.Fprintln(stderr, "usage: xray graph impact [-snapshot-dir dir] [-depth n] [-max-nodes n] [-direction both|callers|callees] [-exclude-tests] [-snapshot-key file] <qn>...")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	way, err := mcpserver.ImpactDirection(*direction)
+	if err != nil {
 		return err
 	}
 	seeds := fs.Args()
@@ -51,7 +57,7 @@ func runImpactTo(stdout, stderr io.Writer, argv []string) error {
 	}
 	// Seeds from another map come back under "unknown", as they do from the
 	// tool: one call walks one map, and ranking never crosses maps.
-	out, err := mcpserver.ImpactDirectGraph(g, seeds, *depth, *maxNodes)
+	out, err := mcpserver.ImpactDirectGraph(g, seeds, *depth, *maxNodes, graph.ImpactOptions{Direction: way, ExcludeTests: *excludeTests})
 	if err != nil {
 		return err
 	}

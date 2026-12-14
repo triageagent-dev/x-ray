@@ -141,3 +141,70 @@ func TestImpactDirectGraph_ZeroMeansToolDefaults(t *testing.T) {
 		t.Fatal("no seeds: want an error")
 	}
 }
+
+func TestImpactOptions_ReadsDirectionAndRefusesAnUnknownOne(t *testing.T) {
+	opt, err := impactOptions(map[string]any{"direction": "Callers", "exclude_tests": true})
+	if err != nil || opt.Direction != graph.ImpactCallers || !opt.ExcludeTests {
+		t.Fatalf("callers + exclude_tests: opt=%+v err=%v", opt, err)
+	}
+	if opt, err = impactOptions(map[string]any{}); err != nil || opt.Direction != graph.ImpactBoth || opt.ExcludeTests {
+		t.Fatalf("no arguments is both directions with tests: opt=%+v err=%v", opt, err)
+	}
+	if _, err = impactOptions(map[string]any{"direction": "sideways"}); err == nil {
+		t.Fatal("an unknown direction is refused")
+	}
+}
+
+func TestImpactResult_SaysTheDirectionItWalked(t *testing.T) {
+	g := codeGraph(t)
+	out := impactResult(g, []string{"m//x.go::a"}, 2, 200, graph.ImpactOptions{Direction: graph.ImpactCallers, ExcludeTests: true})
+	if out["direction"] != graph.ImpactCallers || out["exclude_tests"] != true {
+		t.Fatalf("a narrowed walk reports how it was narrowed: %+v", out)
+	}
+	out = impactResult(g, []string{"m//x.go::a"}, 2, 200)
+	if _, has := out["direction"]; has {
+		t.Fatalf("the default walk keeps its old reply shape: %+v", out)
+	}
+}
+
+func TestImpactResult_OneWayRowsCarryPlaceAndSayComplete(t *testing.T) {
+	g := codeGraph(t)
+	out := impactResult(g, []string{"m//x.go::a"}, 2, 200, graph.ImpactOptions{Direction: graph.ImpactCallees})
+	rows, ok := out["impacted"].([]map[string]any)
+	if !ok || len(rows) == 0 {
+		t.Fatalf("a one-direction walk returns rows with a place, got %T %+v", out["impacted"], out["impacted"])
+	}
+	for _, r := range rows {
+		if r["qn"] == "" || r["kind"] == nil || r["file"] == nil {
+			t.Fatalf("each row names its symbol, kind and file: %+v", r)
+		}
+	}
+	if out["complete"] != true {
+		t.Fatalf("a walk under max_nodes is complete: %+v", out)
+	}
+	out = impactResult(g, []string{"m//x.go::a"}, 2, 1, graph.ImpactOptions{Direction: graph.ImpactCallees})
+	if out["complete"] != false || out["truncated"] != true {
+		t.Fatalf("a walk cut at max_nodes says so: %+v", out)
+	}
+}
+
+func TestNodeRelationsJSON_LeavesTheContentOut(t *testing.T) {
+	g := codeGraph(t)
+	full, ok := NodeJSON(g, "m//x.go::a")
+	if !ok {
+		t.Fatal("a is a node")
+	}
+	if _, has := full["content"]; !has {
+		t.Fatalf("the full reply carries content: %+v", full)
+	}
+	lean, ok := NodeRelationsJSON(g, "m//x.go::a")
+	if !ok {
+		t.Fatal("a is a node")
+	}
+	if _, has := lean["content"]; has {
+		t.Fatalf("relations only carries no content: %+v", lean)
+	}
+	if lean["qn"] != full["qn"] || lean["file"] != full["file"] {
+		t.Fatalf("relations only keeps the identity: %+v", lean)
+	}
+}

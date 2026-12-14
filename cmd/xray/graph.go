@@ -61,7 +61,8 @@ func usage() string {
                     -server URL to ask a running server instead
   impact <qn>...    blast radius of changing symbols, straight from the map's
                     snapshot (no server) — -snapshot-dir d ($XRAY_SNAPSHOT_DIR,
-                    else ~/.xray-maps), -depth n, -max-nodes n, -snapshot-key
+                    else ~/.xray-maps), -depth n, -max-nodes n, -direction
+                    both|callers|callees, -exclude-tests, -snapshot-key
   services <snap>   derive a service map from a code map's snapshot (images,
                     deployments, gRPC and HTTP clients resolved through config)
                     — -format catalog|triage, -truth file, -o file

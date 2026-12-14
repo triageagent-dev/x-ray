@@ -111,6 +111,10 @@ type walker struct {
 	// simple local bindings). It is saved/restored around each function body so
 	// scopes don't leak.
 	varTypes map[string]binding
+	// goLocals is the set of names the current Go function declares (parameters,
+	// :=, var, range). nil outside a function. A local used as a value is a
+	// variable, never the package function that shares its name.
+	goLocals map[string]bool
 }
 
 // binding is what the walk knows about an in-scope variable: its declared or
@@ -166,6 +170,11 @@ func (w *walker) walk(node *tree_sitter.Node, enclosingClass, enclosingFunc stri
 			// x.method() calls resolve without a second full-body traversal.
 			if w.varTypes != nil && w.spec.name == "go" {
 				w.noteGoVarType(child, nt)
+			}
+			if w.spec.name == "go" {
+				// Values first: in x := x the right side still names the outer x.
+				w.noteGoFuncValues(child, nt, enclosingClass, enclosingFunc)
+				w.noteGoLocals(child, nt)
 			}
 		}
 		w.walk(child, enclosingClass, enclosingFunc)

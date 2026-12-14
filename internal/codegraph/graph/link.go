@@ -348,7 +348,9 @@ func (st *symbolTable) resolveCallTarget(e parser.EdgeInfo) (qn, rule string) {
 // resolveChain follows a chained receiver from its root — a bound variable's
 // type, or a package-local function's declared result — over declared types:
 // a field step reads the struct's Fields, a method() step reads the method's
-// Result, "[]" and "[k]" take a collection's element or key. Each
+// Result (or, when the type has no such method, the result of a field of func
+// type, recorded in Fields as "name()"), "[]" and "[k]" take a collection's
+// element or key. Each
 // step must land on exactly one declaration in the package the previous step
 // named; a foreign package ends the walk as external, since nothing there is
 // a node.
@@ -409,7 +411,17 @@ func (st *symbolTable) resolveChain(e parser.EdgeInfo, callName, file string) (s
 				qn, ok = uniqueIn(st.byMethodName[m], only(dir))
 			}
 			if !ok {
-				return "", ""
+				// No such method: a field of func type, called. Its declared
+				// result was recorded on the struct under "name()".
+				if cur.Name == "" {
+					return "", ""
+				}
+				cqn, cok := uniqueIn(st.byClass[cur.Name], only(dir))
+				if !cok {
+					return "", ""
+				}
+				next, declFile = st.nodes[cqn].Fields[seg], fileOfQN(cqn)
+				break
 			}
 			next, declFile = st.nodes[qn].Result, fileOfQN(qn)
 		default:

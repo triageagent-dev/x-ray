@@ -204,8 +204,9 @@ func registerSearchDocsRO(s *server.MCPServer, d Deps) {
 func registerGetNodeRO(s *server.MCPServer, d Deps) {
 	s.AddTool(mcp.NewTool("get_graph_node",
 		readOnlyTool(),
-		mcp.WithDescription("Return the full content of one node by its qualified name (qn) from a search hit: a doc's complete text, a section's body, a manifest's YAML, or a code symbol's signature — plus its relationships (calls, called_by, imports). One call gives the node's content and how it connects."),
+		mcp.WithDescription(nodeDescription),
 		mcp.WithString("qn", mcp.Description("Qualified name from a search hit (e.g. repo//docs/adr/043.md or repo//internal/foo.go::Bar.Baz)"), mcp.Required()),
+		mcp.WithBoolean("relations_only", mcp.Description("Leave the content out: identity, file and line and relationships only (default false)")),
 	), logged(d, "get_graph_node", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		qn, _ := req.GetArguments()["qn"].(string)
 		if qn == "" {
@@ -215,7 +216,11 @@ func registerGetNodeRO(s *server.MCPServer, d Deps) {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		out, ok := NodeJSON(r.Graph, qn)
+		build := NodeJSON
+		if only, _ := req.GetArguments()["relations_only"].(bool); only {
+			build = NodeRelationsJSON
+		}
+		out, ok := build(r.Graph, qn)
 		if !ok {
 			return mcp.NewToolResultError("node not found: " + qn), nil
 		}
@@ -226,8 +231,10 @@ func registerGetNodeRO(s *server.MCPServer, d Deps) {
 func registerImpactRO(s *server.MCPServer, d Deps) {
 	s.AddTool(mcp.NewTool("get_graph_impact",
 		readOnlyTool(),
-		mcp.WithDescription("Compute the blast radius of changing one or more symbols: a bidirectional traversal over calls/imports/etc. returning impacted symbols and their distance. Use before editing to understand what a change touches."),
-		mcp.WithArray("seeds", mcp.Description("Qualified names of the symbols being changed"), mcp.Required()),
+		mcp.WithDescription(impactDescription),
+		mcp.WithArray("seeds", mcp.Description("Qualified names of the symbols to walk from"), mcp.Required()),
+		mcp.WithString("direction", mcp.Description("both (default), callers (upstream only) or callees (downstream only)"), mcp.Enum("both", "callers", "callees")),
+		mcp.WithBoolean("exclude_tests", mcp.Description("Leave test functions out of the result (default false)")),
 		mcp.WithNumber("depth", mcp.Description("Max traversal depth (default 2)")),
 		mcp.WithNumber("max_nodes", mcp.Description("Cap on impacted nodes (default 200)")),
 	), logged(d, "get_graph_impact", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -249,7 +256,11 @@ func registerImpactRO(s *server.MCPServer, d Deps) {
 		if mn, ok := args["max_nodes"].(float64); ok && mn > 0 {
 			maxNodes = int(mn)
 		}
-		return jsonResult(impactResult(r.Graph, seeds, depth, maxNodes))
+		opt, err := impactOptions(args)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return jsonResult(impactResult(r.Graph, seeds, depth, maxNodes, opt))
 	}))
 }
 

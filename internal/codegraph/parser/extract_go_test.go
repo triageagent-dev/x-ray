@@ -231,7 +231,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		"m":       {Name: "int", Coll: "map", Key: &TypeRef{Name: "string"}},
 		"nodes":   {Name: "Node", Coll: "slice"},
 		"byLabel": {Name: "Runner", Coll: "map", Key: &TypeRef{Name: "Entry"}},
-		// fn: a func type is nothing a chain can be followed on
+		// fn: a func type is no step of a chain, but calling it yields its result
+		"fn()": {Name: "int"},
 	}
 	if len(srv.Fields) != len(wantFields) {
 		t.Fatalf("Server.Fields = %v, want %v", srv.Fields, wantFields)
@@ -244,7 +245,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	for qn, want := range map[string]TypeRef{
 		"p/a.go::Server.Index":  {Name: "Index", Pkg: idx},
 		"p/a.go::Server.Pair":   {Name: "Graph"}, // (T, error) is a T
-		"p/a.go::Server.Triple": {},
+		"p/a.go::Server.Triple": {Name: "int"},   // any longer list is its first result
 		"p/a.go::Server.Named":  {Name: "Graph"},
 		"p/a.go::Server.Nodes":  {Name: "Node", Coll: "slice"},
 	} {
@@ -305,4 +306,75 @@ func sameRef(a, b TypeRef) bool {
 		return false
 	}
 	return a.Key == nil || *a.Key == *b.Key
+}
+
+// funcValueRefs returns the names of the function-value references edges src
+// yields, with the edge for each.
+func funcValueRefs(t *testing.T, src string) map[string]EdgeInfo {
+	t.Helper()
+	res, err := New().ParseFile("p/a.go", []byte(src))
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	out := map[string]EdgeInfo{}
+	for _, e := range res.Edges {
+		if e.Kind == EdgeReferences && e.Extra[ExtraFuncValue] != "" {
+			out[e.Extra["callName"]] = e
+		}
+	}
+	return out
+}
+
+// A handler handed to a registry is used, not called. Each such use is a
+// references edge carrying the hints a call would, so the linker can resolve
+// it; a key of a literal and a bound local are not uses of a function.
+func TestExtractFuncValue_PassedAssignedReturnedAndInLiterals(t *testing.T) {
+	src := `package p
+
+type Server struct{}
+
+type Route struct{ Handler func() }
+
+func (s *Server) handleSave() {}
+
+func plain() {}
+
+func other() {}
+
+func third() {}
+
+func (s *Server) register(add func(string, func())) func() {
+	add("save", s.handleSave)
+	t := Route{Handler: plain}
+	_ = t
+	var f = other
+	_ = f
+	local := 1
+	add2(local)
+	return third
+}
+
+func add2(int) {}
+`
+	refs := funcValueRefs(t, src)
+	for _, name := range []string{"handleSave", "plain", "other", "third"} {
+		e, ok := refs[name]
+		if !ok {
+			t.Fatalf("%s is used as a value and must yield a references edge; got %v", name, refs)
+		}
+		if e.Source != "p/a.go::Server.register" {
+			t.Fatalf("%s is referenced from Server.register, got source %q", name, e.Source)
+		}
+	}
+	if e := refs["handleSave"]; e.Extra["recvType"] != "Server" {
+		t.Fatalf("s.handleSave carries its receiver type like a call does, got %v", e.Extra)
+	}
+	if e := refs["plain"]; e.Extra["bare"] != "1" {
+		t.Fatalf("a bare function value carries the bare hint, got %v", e.Extra)
+	}
+	for _, name := range []string{"Handler", "local", "add"} {
+		if _, has := refs[name]; has {
+			t.Fatalf("%s is a literal key, a local or a parameter, not a function value", name)
+		}
+	}
 }

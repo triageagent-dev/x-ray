@@ -185,16 +185,18 @@ func (w *walker) extractFunc(decl *tree_sitter.Node, enclosingClass, enclosingFu
 	// types are collected inline during this single walk (see noteGoVarType) so
 	// x.method() calls can be resolved by the linker — no second traversal.
 	if body := decl.ChildByFieldName("body"); body != nil {
-		saved := w.varTypes
+		saved, savedLocals := w.varTypes, w.goLocals
+		w.goLocals = map[string]bool{}
 		w.varTypes = map[string]binding{}
 		if recvVar, recvType := goReceiverBinding(decl, w.source); recvVar != "" {
 			w.varTypes[recvVar] = binding{ref: TypeRef{Name: recvType}}
 		}
 		if params := decl.ChildByFieldName("parameters"); params != nil {
 			bindParams(params, w.source, w.scope, w.varTypes)
+			w.noteGoParamNames(params)
 		}
 		w.walk(body, parent, name)
-		w.varTypes = saved
+		w.varTypes, w.goLocals = saved, savedLocals
 	}
 	return true
 }
@@ -204,16 +206,21 @@ func (w *walker) extractFunc(decl *tree_sitter.Node, enclosingClass, enclosingFu
 // *http.Request) {…}`, is where a great many receivers live — and restores the
 // enclosing scope afterwards so the closure's names do not leak out.
 func (w *walker) walkFuncLiteral(lit *tree_sitter.Node, enclosingClass, enclosingFunc string) {
-	saved := w.varTypes
+	saved, savedLocals := w.varTypes, w.goLocals
 	w.varTypes = make(map[string]binding, len(saved))
 	for k, v := range saved {
 		w.varTypes[k] = v
 	}
+	w.goLocals = make(map[string]bool, len(savedLocals))
+	for k := range savedLocals {
+		w.goLocals[k] = true
+	}
 	if params := lit.ChildByFieldName("parameters"); params != nil {
 		bindParams(params, w.source, w.scope, w.varTypes)
+		w.noteGoParamNames(params)
 	}
 	w.walk(lit, enclosingClass, enclosingFunc)
-	w.varTypes = saved
+	w.varTypes, w.goLocals = saved, savedLocals
 }
 
 // noteGoVarType records a variable→type binding when the walk passes over a
@@ -268,14 +275,30 @@ func (w *walker) extractCall(call *tree_sitter.Node, enclosingClass, enclosingFu
 	if fn == nil {
 		return
 	}
-	callName, operandNode := goCallName(fn, w.source)
-	if callName == "" {
+	provisional, extra := w.goTargetHints(fn)
+	if extra == nil {
 		return
 	}
 
 	source := w.path
 	if enclosingFunc != "" {
 		source = qualify(w.path, enclosingFunc, enclosingClass)
+	}
+
+	w.res.Edges = append(w.res.Edges, EdgeInfo{
+		Kind: EdgeCalls, Source: source, Target: provisional,
+		File: w.path, Line: w.line(call), Extra: extra,
+	})
+}
+
+// goTargetHints reads a function expression — foo, x.m, pkg.F, a.b.m — into
+// the provisional target and the shape hints the linker resolves it by. It is
+// the same reading whether the expression is called or passed as a value. A
+// nil map means the expression names nothing.
+func (w *walker) goTargetHints(fn *tree_sitter.Node) (string, map[string]string) {
+	callName, operandNode := goCallName(fn, w.source)
+	if callName == "" {
+		return "", nil
 	}
 
 	extra := map[string]string{"callName": callName}
@@ -351,11 +374,88 @@ func (w *walker) extractCall(call *tree_sitter.Node, enclosingClass, enclosingFu
 			provisional = w.typedReceiver(extra, cb.ref, operand, callName)
 		}
 	}
+	return provisional, extra
+}
 
-	w.res.Edges = append(w.res.Edges, EdgeInfo{
-		Kind: EdgeCalls, Source: source, Target: provisional,
-		File: w.path, Line: w.line(call), Extra: extra,
-	})
+// noteGoFuncValues emits a references edge for each function used as a value
+// in node: an argument (mux.HandleFunc("/x", h.serve)), a composite literal
+// element (Route{Handler: s.handleSave}), the right side of an assignment or
+// a var, a returned value. Such a use is not a call, so without this edge the
+// function has no caller in the graph and "who uses it" comes back empty for
+// every handler a registry wires.
+//
+// The walk cannot tell a function from a variable or a field by its syntax, so
+// each candidate carries the hints a call would (ExtraFuncValue marks it) and
+// the linker keeps the edge only when they resolve to a function of the repo.
+func (w *walker) noteGoFuncValues(node *tree_sitter.Node, nt, enclosingClass, enclosingFunc string) {
+	var exprs []*tree_sitter.Node
+	each := func(list *tree_sitter.Node) {
+		if list == nil {
+			return
+		}
+		if list.Kind() != "expression_list" {
+			exprs = append(exprs, list)
+			return
+		}
+		for i := uint(0); i < list.NamedChildCount(); i++ {
+			exprs = append(exprs, list.NamedChild(i))
+		}
+	}
+	switch nt {
+	case "argument_list", "literal_value":
+		for i := uint(0); i < node.NamedChildCount(); i++ {
+			exprs = append(exprs, node.NamedChild(i))
+		}
+	case "keyed_element":
+		// The value only: a key is a field name or a map key, never a use.
+		if n := node.NamedChildCount(); n > 0 {
+			exprs = append(exprs, node.NamedChild(n-1))
+		}
+	case "return_statement":
+		each(node.NamedChild(0))
+	case "assignment_statement", "short_var_declaration":
+		each(node.ChildByFieldName("right"))
+	case "var_spec":
+		each(node.ChildByFieldName("value"))
+	default:
+		return
+	}
+
+	source := w.path
+	if enclosingFunc != "" {
+		source = qualify(w.path, enclosingFunc, enclosingClass)
+	}
+	for _, e := range exprs {
+		if e == nil {
+			continue
+		}
+		if e.Kind() == "literal_element" {
+			e = e.NamedChild(0)
+			if e == nil {
+				continue
+			}
+		}
+		switch e.Kind() {
+		case "identifier":
+			// A local or a parameter is a variable, whatever the package declares.
+			name := e.Utf8Text(w.source)
+			if name == "_" || name == "nil" || name == "true" || name == "false" || w.goLocals[name] || w.varTypes[name] != (binding{}) {
+				continue
+			}
+		case "selector_expression":
+		default:
+			continue
+		}
+		provisional, extra := w.goTargetHints(e)
+		if extra == nil {
+			continue
+		}
+		extra[ExtraFuncValue] = "1"
+		w.res.Edges = append(w.res.Edges, EdgeInfo{
+			Kind: EdgeReferences, Source: source, Target: provisional,
+			File: w.path, Line: w.line(e), Extra: extra,
+		})
+	}
 }
 
 // typedReceiver records a receiver of declared type ref (recvType/recvPkg) and
@@ -397,4 +497,55 @@ func setChain(extra map[string]string, b binding) {
 func isImportedPkg(operand string, sc *scope) bool {
 	_, ok := sc.importMap[operand]
 	return ok
+}
+
+// noteGoParamNames records every parameter name of a function as a local, so a
+// parameter passed on (add(name, fn)) is never read as a package function of
+// the same name.
+func (w *walker) noteGoParamNames(params *tree_sitter.Node) {
+	if w.goLocals == nil {
+		return
+	}
+	for i := uint(0); i < params.NamedChildCount(); i++ {
+		decl := params.NamedChild(i)
+		for j := uint(0); j < decl.NamedChildCount(); j++ {
+			if c := decl.NamedChild(j); c.Kind() == "identifier" {
+				w.goLocals[c.Utf8Text(w.source)] = true
+			}
+		}
+	}
+}
+
+// noteGoLocals records the names a statement declares inside a function: the
+// left side of :=, a var, a range clause.
+func (w *walker) noteGoLocals(node *tree_sitter.Node, nt string) {
+	if w.goLocals == nil {
+		return
+	}
+	var left *tree_sitter.Node
+	switch nt {
+	case "short_var_declaration", "range_clause":
+		left = node.ChildByFieldName("left")
+	case "var_spec":
+		for i := uint(0); i < node.NamedChildCount(); i++ {
+			if c := node.NamedChild(i); c.Kind() == "identifier" {
+				w.goLocals[c.Utf8Text(w.source)] = true
+			}
+		}
+		return
+	default:
+		return
+	}
+	if left == nil {
+		return
+	}
+	if left.Kind() == "identifier" {
+		w.goLocals[left.Utf8Text(w.source)] = true
+		return
+	}
+	for i := uint(0); i < left.NamedChildCount(); i++ {
+		if c := left.NamedChild(i); c.Kind() == "identifier" {
+			w.goLocals[c.Utf8Text(w.source)] = true
+		}
+	}
 }
