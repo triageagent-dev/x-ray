@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-15
+
 ### Added
 - **`get_graph_impact` answers "who calls X" in one call.** The walk went both ways and returned only names and distances, so callers, callees and tests came back mixed and a caller question needed one `get_graph_node` per function. `direction` is now `both` (the default, unchanged), `callers` or `callees`, and `exclude_tests` leaves tests out. A one-way reply gives each symbol's kind, file and line, the node it was reached through and the edge kind, and says whether the list is complete or was cut at `max_nodes` (`internal/codegraph/graph/graph.go`, `internal/codegraph/mcpserver/results.go`). `xray graph impact` takes `-direction` and `-exclude-tests`.
 - **`get_graph_node` takes `relations_only`.** It returns the node's identity, file, line and relationships without the body, for tracing edges (`internal/codegraph/mcpserver/mcpserver.go`).
