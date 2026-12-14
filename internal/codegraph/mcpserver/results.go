@@ -456,7 +456,14 @@ func forgetResult(f Forgotten) map[string]any {
 // what a bare count cannot: seeds that are not nodes of this map (they are
 // dropped, not traversed), and WHY a result is only the seeds — a map with no
 // dependency edges at all, or seeds nothing in the map calls or is called by.
-func impactResult(g *graph.Graph, seeds []string, depth, maxNodes int) map[string]any {
+//
+// opts narrows the walk (graph.ImpactOptions); none is the blast radius in both
+// directions, tests included.
+func impactResult(g *graph.Graph, seeds []string, depth, maxNodes int, opts ...graph.ImpactOptions) map[string]any {
+	var opt graph.ImpactOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 	var known, unknown []string
 	for _, s := range seeds {
 		if _, ok := g.Get(s); ok {
@@ -467,9 +474,24 @@ func impactResult(g *graph.Graph, seeds []string, depth, maxNodes int) map[strin
 	}
 	impacted := []graph.ImpactNode{}
 	if len(known) > 0 {
-		impacted = g.ImpactRadius(known, depth, maxNodes)
+		impacted = g.ImpactWalk(known, depth, maxNodes, opt)
 	}
 	out := map[string]any{"seeds": seeds, "depth": depth, "count": len(impacted), "impacted": impacted}
+	oneWay := opt.Direction == graph.ImpactCallers || opt.Direction == graph.ImpactCallees
+	truncated := len(impacted) >= maxNodes
+	if truncated {
+		out["truncated"] = true
+	}
+	if oneWay {
+		out["direction"] = opt.Direction
+		// A one-direction walk is read as the answer itself, so each result says
+		// where the symbol is; the caller need not read the node to place it.
+		out["impacted"] = impactRows(g, impacted)
+		out["complete"] = !truncated
+	}
+	if opt.ExcludeTests {
+		out["exclude_tests"] = true
+	}
 
 	var notes []string
 	if len(unknown) > 0 {
@@ -491,10 +513,41 @@ func impactResult(g *graph.Graph, seeds []string, depth, maxNodes int) map[strin
 				"use get_graph_node for its members.")
 		}
 	}
+	if oneWay && len(impacted) > len(known) {
+		if truncated {
+			notes = append(notes, "the walk stopped at max_nodes, so the list is not complete; raise max_nodes or lower depth.")
+		} else {
+			notes = append(notes, "complete: this is every "+opt.Direction[:len(opt.Direction)-1]+" the map records within depth "+
+				strconv.Itoa(depth)+"; each entry names the node it was reached through (via), so no node needs reading to confirm the path.")
+		}
+	}
 	if len(notes) > 0 {
 		out["note"] = strings.Join(notes, " ")
 	}
 	return out
+}
+
+// impactRows is a one-direction walk's result with each symbol's kind and
+// place, so the reply answers "who calls X" without a get_graph_node per row.
+func impactRows(g *graph.Graph, impacted []graph.ImpactNode) []map[string]any {
+	rows := make([]map[string]any, 0, len(impacted))
+	for _, im := range impacted {
+		row := map[string]any{"qn": im.QN, "depth": im.Depth}
+		if im.Via != "" {
+			row["via"], row["edge"] = im.Via, im.Edge
+		}
+		if n, ok := g.Get(im.QN); ok {
+			row["kind"] = n.Kind
+			if n.FilePath != "" {
+				row["file"] = n.FilePath
+			}
+			if n.LineStart > 0 {
+				row["line"] = n.LineStart
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // countList renders a kind→count map as "Doc=236 Section=332", largest first,
@@ -550,3 +603,39 @@ const (
 	searchAttrDesc  = "Select the entries carrying an exact attribute, as \"key=value\" — every match is returned (ranked by query, capped by limit), and the reply reports the set size as \"selected\". Catalog maps only; parsed code nodes have no attributes. get_graph_stats lists each kind's attribute keys (\"attrs\"); a key or value the set does not carry is reported in the reply note together with the ones it does."
 	searchOrderDesc = "Sort a selection by an attribute instead of by query similarity, as \"key\" or \"key:desc\" (e.g. \"years:desc\"). Use it for superlatives — most experienced, oldest, largest — which a relevance rank cannot answer; combine with kind or attr to pick the set, and limit to take the top. Numeric values compare as numbers; nodes without the attribute sort last. get_graph_stats lists each kind's attribute keys (\"attrs\"); a key the set does not carry leaves it in query order and is reported in the reply note."
 )
+
+// impactDescription is get_graph_impact's description, shared by the writable
+// and the read-only registration.
+const impactDescription = "Walk the dependency edges (calls/imports/inherits/implements/references) out from one or more symbols and return the symbols reached with their distance. direction=both (the default) is the blast radius of a change, callers and callees together. direction=callers walks upstream only: who calls or depends on the seeds, and who calls those, to depth — the whole answer to 'who calls X' in one call. direction=callees walks downstream only: what the seeds call or depend on. With callers or callees the reply is the complete answer: each result carries its kind, file and line, the node it was reached through (via) and the edge kind, and the reply says whether the list is complete or was cut at max_nodes. exclude_tests leaves test functions out. Use before editing to understand what a change touches."
+
+// impactOptions reads direction and exclude_tests from a tool call's arguments.
+func impactOptions(args map[string]any) (graph.ImpactOptions, error) {
+	var opt graph.ImpactOptions
+	if b, ok := args["exclude_tests"].(bool); ok {
+		opt.ExcludeTests = b
+	}
+	dir, _ := args["direction"].(string)
+	d, err := ImpactDirection(dir)
+	if err != nil {
+		return opt, err
+	}
+	opt.Direction = d
+	return opt, nil
+}
+
+// ImpactDirection checks a direction as a caller wrote it; empty is both.
+func ImpactDirection(dir string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(dir)) {
+	case "", graph.ImpactBoth:
+		return graph.ImpactBoth, nil
+	case graph.ImpactCallers:
+		return graph.ImpactCallers, nil
+	case graph.ImpactCallees:
+		return graph.ImpactCallees, nil
+	}
+	return "", fmt.Errorf("direction must be both, callers or callees, not %q", dir)
+}
+
+// nodeDescription is get_graph_node's description, shared by the writable and
+// the read-only registration.
+const nodeDescription = "Return the full content of one node by its qualified name (qn) from a search hit: a doc's complete text, a section's body, a manifest's YAML, or a code symbol's signature — plus its relationships (calls, called_by, imports). One call gives the node's content and how it connects. relations_only=true leaves the content out and returns only the node's identity, file and line and its relationships: use it when tracing callers or callees, where the body is not needed."

@@ -635,3 +635,139 @@ func TestBuild_ChainRootedInLocalFunctionResult(t *testing.T) {
 		t.Fatalf("resolved callees = %v, want %v", targets, want)
 	}
 }
+
+// A chain top -> mid -> seed -> leaf, with a test that also calls seed.
+func impactChain(t *testing.T) *Graph {
+	t.Helper()
+	nodes := []parser.NodeInfo{
+		{Kind: "Func", Name: "top", FilePath: "a.go"},
+		{Kind: "Func", Name: "mid", FilePath: "a.go"},
+		{Kind: "Func", Name: "seed", FilePath: "a.go"},
+		{Kind: "Func", Name: "leaf", FilePath: "a.go"},
+		{Kind: "Test", Name: "TestSeed", FilePath: "a_test.go"},
+	}
+	edges := []parser.EdgeInfo{
+		callEdge("a.go::top", "a.go::mid", nil),
+		callEdge("a.go::mid", "a.go::seed", nil),
+		callEdge("a.go::seed", "a.go::leaf", nil),
+		callEdge("a_test.go::TestSeed", "a.go::seed", nil),
+	}
+	g := New()
+	g.Build(RepoGraph{Repo: "r", Nodes: nodes, Edges: edges})
+	return g
+}
+
+func impactQNs(in []ImpactNode) map[string]ImpactNode {
+	out := map[string]ImpactNode{}
+	for _, n := range in {
+		out[n.QN] = n
+	}
+	return out
+}
+
+func TestImpactWalk_CallersWalksUpstreamOnly(t *testing.T) {
+	g := impactChain(t)
+	got := impactQNs(g.ImpactWalk([]string{"r//a.go::seed"}, 2, 100, ImpactOptions{Direction: ImpactCallers, ExcludeTests: true}))
+	if len(got) != 3 {
+		t.Fatalf("callers of seed to depth 2 without tests are seed, mid and top, got %+v", got)
+	}
+	if _, has := got["r//a.go::leaf"]; has {
+		t.Fatalf("leaf is a callee and must not be in a callers walk")
+	}
+	if n := got["r//a.go::mid"]; n.Depth != 1 || n.Via != "r//a.go::seed" || n.Edge != parser.EdgeCalls {
+		t.Fatalf("mid is reached from seed over a calls edge at depth 1, got %+v", n)
+	}
+	if n := got["r//a.go::top"]; n.Depth != 2 || n.Via != "r//a.go::mid" {
+		t.Fatalf("top is reached through mid at depth 2, got %+v", n)
+	}
+}
+
+func TestImpactWalk_CalleesWalksDownstreamOnly(t *testing.T) {
+	g := impactChain(t)
+	got := impactQNs(g.ImpactWalk([]string{"r//a.go::seed"}, 2, 100, ImpactOptions{Direction: ImpactCallees}))
+	if len(got) != 2 || got["r//a.go::leaf"].Depth != 1 {
+		t.Fatalf("callees of seed are seed and leaf, got %+v", got)
+	}
+}
+
+func TestImpactWalk_TestsStayUnlessExcluded(t *testing.T) {
+	g := impactChain(t)
+	got := impactQNs(g.ImpactWalk([]string{"r//a.go::seed"}, 1, 100, ImpactOptions{Direction: ImpactCallers}))
+	if _, has := got["r//a_test.go::TestSeed"]; !has {
+		t.Fatalf("a test that calls the seed is a caller unless tests are excluded, got %+v", got)
+	}
+}
+
+func TestImpactRadius_IsTheWalkInBothDirectionsWithoutVia(t *testing.T) {
+	g := impactChain(t)
+	got := g.ImpactRadius([]string{"r//a.go::seed"}, 2, 100)
+	if len(got) != 5 {
+		t.Fatalf("both directions reach all five nodes, got %+v", got)
+	}
+	for _, n := range got {
+		if n.Via != "" || n.Edge != "" {
+			t.Fatalf("a walk in both directions names no via, got %+v", n)
+		}
+	}
+}
+
+func funcValueEdge(src, name string, extra map[string]string) parser.EdgeInfo {
+	x := map[string]string{"callName": name, parser.ExtraFuncValue: "1"}
+	for k, v := range extra {
+		x[k] = v
+	}
+	return parser.EdgeInfo{Kind: parser.EdgeReferences, Source: src, Target: name, File: fileOfQN(src), Extra: x}
+}
+
+// A function passed as a value gains a references edge to the function; a
+// candidate that names no function of the repo (a variable, a field) is
+// dropped, never kept as an unresolved target.
+func TestBuild_FuncValueReferenceResolvesOrIsDropped(t *testing.T) {
+	nodes := []parser.NodeInfo{
+		{Kind: "Func", Name: "register", FilePath: "p/a.go"},
+		{Kind: "Func", Name: "handle", FilePath: "p/a.go"},
+	}
+	edges := []parser.EdgeInfo{
+		funcValueEdge("p/a.go::register", "handle", map[string]string{"bare": "1"}),
+		funcValueEdge("p/a.go::register", "someVariable", map[string]string{"bare": "1"}),
+	}
+	g := New()
+	ls := g.Build(RepoGraph{Repo: "r", Nodes: nodes, Edges: edges})
+	if ls.FuncValueRefs != 1 {
+		t.Fatalf("one candidate names a function, got FuncValueRefs=%d", ls.FuncValueRefs)
+	}
+	refs := g.Callers("r//p/a.go::handle", parser.EdgeReferences)
+	if len(refs) != 1 || refs[0].Source != "r//p/a.go::register" {
+		t.Fatalf("handle is referenced by register, got %+v", refs)
+	}
+	if out := g.Callees("r//p/a.go::register", ""); len(out) != 1 {
+		t.Fatalf("the variable candidate must leave no edge, got %+v", out)
+	}
+	got := impactQNs(g.ImpactWalk([]string{"r//p/a.go::handle"}, 1, 100, ImpactOptions{Direction: ImpactCallers}))
+	if n, has := got["r//p/a.go::register"]; !has || n.Edge != parser.EdgeReferences {
+		t.Fatalf("a callers walk reaches register over the references edge, got %+v", got)
+	}
+}
+
+func TestBuild_ChainFollowsACalledFuncField(t *testing.T) {
+	// c := p.client(); c.Fetch() with Pool{client func() *Client}: the type has
+	// no method client, so the step reads the field's declared result, recorded
+	// on the struct as "client()".
+	nodes := []parser.NodeInfo{
+		{Kind: "Func", Name: "Take", FilePath: "p/pool.go", ParentName: "Pool"},
+		{Kind: "Class", Name: "Pool", FilePath: "p/pool.go",
+			Fields: map[string]parser.TypeRef{"client()": {Name: "Client"}}},
+		{Kind: "Func", Name: "Fetch", FilePath: "p/client.go", ParentName: "Client"},
+		{Kind: "Func", Name: "Fetch", FilePath: "p/other.go", ParentName: "Other"}, // decoy
+	}
+	edges := []parser.EdgeInfo{
+		callEdge("p/pool.go::Pool.Take", "c.Fetch",
+			map[string]string{"callName": "Fetch", "recvVar": "c", "chain": "client()", "rootType": "Pool"}),
+	}
+	g := New()
+	g.Build(RepoGraph{Repo: "r", Nodes: nodes, Edges: edges})
+	callees := g.Callees("r//p/pool.go::Pool.Take", "calls")
+	if len(callees) != 1 || callees[0].Target != "r//p/client.go::Client.Fetch" {
+		t.Fatalf("expected Take -> Client.Fetch through the called field, got %+v", callees)
+	}
+}

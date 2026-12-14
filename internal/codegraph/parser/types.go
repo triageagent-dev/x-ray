@@ -143,6 +143,13 @@ const (
 // than as a Go package-local type.
 const ExtraJavaRecv = "javaRecv"
 
+// ExtraFuncValue marks a Go references edge whose target is a function used as
+// a value — passed, assigned, returned or set in a literal — and not called.
+// It carries the same shape hints a calls edge does; the linker keeps it only
+// when they resolve to a function of the repo, and drops it otherwise (the
+// expression was a variable or a field).
+const ExtraFuncValue = "funcValue"
+
 // ExtraJavaSelf marks a Java call with no receiver or this: foo(), this.foo().
 // Unlike x.foo(), a name the class does not declare can be a static import
 // (when, assertEquals), so it does not fall back to the class.

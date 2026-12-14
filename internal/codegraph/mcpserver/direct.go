@@ -245,7 +245,7 @@ func ImpactDirect(ctx context.Context, d Deps, seeds []string, depth, maxNodes i
 // ImpactDirectGraph is ImpactDirect over a graph the caller already holds —
 // `xray-memory impact` loads one from a snapshot with no Resolver. Keeping the
 // defaults here means the CLI and get_graph_impact answer the same question.
-func ImpactDirectGraph(g *graph.Graph, seeds []string, depth, maxNodes int) (string, error) {
+func ImpactDirectGraph(g *graph.Graph, seeds []string, depth, maxNodes int, opts ...graph.ImpactOptions) (string, error) {
 	if len(seeds) == 0 {
 		return "", fmt.Errorf("seeds is required")
 	}
@@ -255,7 +255,7 @@ func ImpactDirectGraph(g *graph.Graph, seeds []string, depth, maxNodes int) (str
 	if maxNodes <= 0 {
 		maxNodes = 200
 	}
-	return jsonString(impactResult(g, seeds, depth, maxNodes))
+	return jsonString(impactResult(g, seeds, depth, maxNodes, opts...))
 }
 
 // StatsDirect returns code-graph stats for the project a query routes to (or an

@@ -429,8 +429,8 @@ These are served by `xray graph serve` and `serve-snapshots`, and by the memory 
 |---|---|---|
 | search_graph | `query`, `limit`, `map` | Find code and manifests by meaning |
 | search_graph_docs | `query`, `limit`, `map` | Find documentation prose by meaning |
-| get_graph_node | `qn` | The full body of one node and its relations both ways: `calls`, `called_by`, `imports` |
-| get_graph_impact | `seeds`, `depth`, `max_nodes` | The blast radius of changing symbols |
+| get_graph_node | `qn`, `relations_only` | The full body of one node and its relations both ways: `calls`, `called_by`, `imports`. `relations_only` leaves the body out |
+| get_graph_impact | `seeds`, `depth`, `max_nodes`, `direction`, `exclude_tests` | The blast radius of changing symbols. `direction` is `both` (default), `callers` or `callees`; a one-way walk returns each symbol with its kind, file, line and the node it was reached through, and says whether the list is complete |
 | get_graph_risk | `qn`, `depth`, `max_nodes` | LOW, MEDIUM or HIGH change risk for one symbol |
 | get_graph_stats | `map` | Node and edge counts, languages, embedded count, router summary |
 | list_skills, get_skill | none, `name` | Operating procedures carried as document nodes in a map |

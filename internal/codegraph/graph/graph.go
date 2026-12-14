@@ -90,6 +90,10 @@ type LinkStats struct {
 	// locals); ResolvedTypeRefs those resolved to a class (see typelink.go).
 	TypeRefs         int
 	ResolvedTypeRefs int
+	// FuncValueRefs counts references edges from a Go function used as a value
+	// (a handler passed to a registry) that resolved to a function of the repo;
+	// candidates that did not are dropped and not counted.
+	FuncValueRefs int
 }
 
 // Build atomically swaps in a graph assembled from one or more repositories,
@@ -144,6 +148,18 @@ func (g *Graph) Build(repos ...RepoGraph) LinkStats {
 					tgt = resolved
 					ls.ResolvedTypeRefs++
 				}
+			}
+
+			if e.Kind == parser.EdgeReferences && e.Extra[parser.ExtraFuncValue] != "" {
+				// A function used as a value. The parser could not tell it from a
+				// variable or a field, so the edge exists only if the hints name a
+				// function of the repo; anything else was not a function.
+				resolved, rule := st.resolveCallTarget(e)
+				if rule == "" || resolved == src {
+					continue
+				}
+				tgt = resolved
+				ls.FuncValueRefs++
 			}
 
 			if e.Kind == "calls" {
@@ -370,6 +386,33 @@ func (g *Graph) adjacent(m map[string][]Edge, qn, relation string) []Edge {
 type ImpactNode struct {
 	QN    string
 	Depth int
+	// Via and Edge say how a one-direction walk reached the node: the node one
+	// step nearer the seeds and the kind of the edge between them. A walk in
+	// both directions leaves them empty.
+	Via  string `json:",omitempty"`
+	Edge string `json:",omitempty"`
+}
+
+// Directions of an impact walk.
+const (
+	ImpactBoth    = "both"    // callers and callees together: the blast radius
+	ImpactCallers = "callers" // upstream only: what calls or depends on the seeds
+	ImpactCallees = "callees" // downstream only: what the seeds call or depend on
+)
+
+// ImpactOptions narrows an impact walk. The zero value is ImpactRadius.
+type ImpactOptions struct {
+	// Direction is ImpactBoth (also the empty string), ImpactCallers or
+	// ImpactCallees.
+	Direction string
+	// ExcludeTests leaves test nodes out: they are neither returned nor walked
+	// through.
+	ExcludeTests bool
+}
+
+// isTestNode reports a test function, or any symbol declared in a Go test file.
+func isTestNode(n *Node) bool {
+	return n.Kind == "Test" || strings.HasSuffix(n.FilePath, "_test.go")
 }
 
 // impactEdgeKinds are the edge kinds ImpactRadius traverses — real dependency
@@ -390,8 +433,22 @@ var impactEdgeKinds = map[string]bool{
 // impactEdgeKinds), up to maxDepth, capped at maxNodes. This is the in-memory
 // equivalent of code-review-graph's recursive-CTE blast-radius query.
 func (g *Graph) ImpactRadius(seeds []string, maxDepth, maxNodes int) []ImpactNode {
+	return g.ImpactWalk(seeds, maxDepth, maxNodes, ImpactOptions{})
+}
+
+// ImpactWalk is ImpactRadius narrowed by opts: one direction only (callers
+// answers "who calls X, and who calls those" to maxDepth in one walk), and
+// with or without tests. A one-direction walk records, for each node, the node
+// it was reached through and the edge kind.
+func (g *Graph) ImpactWalk(seeds []string, maxDepth, maxNodes int, opts ImpactOptions) []ImpactNode {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+
+	walkOut := opts.Direction != ImpactCallers
+	walkIn := opts.Direction != ImpactCallees
+	oneWay := !(walkOut && walkIn)
+	type step = impactStep
+	reached := map[string]step{}
 
 	visited := map[string]int{}
 	var frontier []string
@@ -405,20 +462,23 @@ func (g *Graph) ImpactRadius(seeds []string, maxDepth, maxNodes int) []ImpactNod
 	for depth := 1; depth <= maxDepth && len(frontier) > 0; depth++ {
 		var next []string
 		for _, qn := range frontier {
-			neighbors := make([]string, 0)
-			for _, e := range g.out[qn] {
-				if !impactEdgeKinds[e.Kind] {
-					continue
+			var neighbors []step
+			if walkOut {
+				for _, e := range g.out[qn] {
+					if impactEdgeKinds[e.Kind] {
+						neighbors = append(neighbors, step{e.Target, e.Kind})
+					}
 				}
-				neighbors = append(neighbors, e.Target)
 			}
-			for _, e := range g.in[qn] {
-				if !impactEdgeKinds[e.Kind] {
-					continue
+			if walkIn {
+				for _, e := range g.in[qn] {
+					if impactEdgeKinds[e.Kind] {
+						neighbors = append(neighbors, step{e.Source, e.Kind})
+					}
 				}
-				neighbors = append(neighbors, e.Source)
 			}
-			for _, nb := range neighbors {
+			for _, st := range neighbors {
+				nb := st.qn
 				if _, seen := visited[nb]; seen {
 					continue
 				}
@@ -426,19 +486,26 @@ func (g *Graph) ImpactRadius(seeds []string, maxDepth, maxNodes int) []ImpactNod
 				// (bare common names like "Get"/"Store") are not nodes; treating
 				// them as hubs would merge dozens of unrelated call sites and
 				// blow up the blast radius. Skip them entirely.
-				if _, isNode := g.nodes[nb]; !isNode {
+				n, isNode := g.nodes[nb]
+				if !isNode {
+					continue
+				}
+				if opts.ExcludeTests && isTestNode(n) {
 					continue
 				}
 				visited[nb] = depth
+				if oneWay {
+					reached[nb] = step{qn, st.kind}
+				}
 				next = append(next, nb)
 				if len(visited) >= maxNodes {
-					return collectImpact(visited)
+					return collectImpactVia(visited, reached)
 				}
 			}
 		}
 		frontier = next
 	}
-	return collectImpact(visited)
+	return collectImpactVia(visited, reached)
 }
 
 // RiskReport buckets a symbol's change risk into a coarse LOW/MEDIUM/HIGH
@@ -500,10 +567,18 @@ func (g *Graph) Risk(qn string, maxDepth, maxNodes int) RiskReport {
 	}
 }
 
-func collectImpact(visited map[string]int) []ImpactNode {
+// impactStep is how a one-direction walk reached a node: from qn, over an edge
+// of kind.
+type impactStep struct{ qn, kind string }
+
+func collectImpactVia(visited map[string]int, reached map[string]impactStep) []ImpactNode {
 	out := make([]ImpactNode, 0, len(visited))
 	for qn, d := range visited {
-		out = append(out, ImpactNode{QN: qn, Depth: d})
+		n := ImpactNode{QN: qn, Depth: d}
+		if r, ok := reached[qn]; ok {
+			n.Via, n.Edge = r.qn, r.kind
+		}
+		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Depth != out[j].Depth {

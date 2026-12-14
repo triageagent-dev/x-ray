@@ -69,8 +69,8 @@ All read tools carry the read-only, non-destructive and idempotent annotations. 
 |---|---|---|
 | `search_graph` | `query`, `limit`, `map` | Find code and manifests by meaning |
 | `search_graph_docs` | `query`, `limit`, `map` | Find documentation prose by meaning |
-| `get_graph_node` | `qn` | Full body of one node and its relations both ways (`calls`, `called_by`, `imports`) |
-| `get_graph_impact` | `seeds`, `depth`, `max_nodes` | Blast radius of changing symbols |
+| `get_graph_node` | `qn`, `relations_only` | Full body of one node and its relations both ways (`calls`, `called_by`, `imports`); `relations_only` leaves the body out |
+| `get_graph_impact` | `seeds`, `depth`, `max_nodes`, `direction`, `exclude_tests` | Blast radius of changing symbols; `direction` `callers` or `callees` walks one way and returns each symbol with its file, line and the node it was reached through |
 | `get_graph_risk` | `qn`, `depth`, `max_nodes` | LOW, MEDIUM or HIGH change-risk for one symbol |
 | `get_graph_stats` | `map` | Node and edge counts, languages, embedded count, router summary |
 | `list_skills`, `get_skill` | none, `name` | Operating procedures carried as `Doc` nodes in a map |

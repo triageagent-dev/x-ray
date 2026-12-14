@@ -416,6 +416,13 @@ func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[
 				continue
 			}
 			ref := typeRef(typeNode, source, sc)
+			// A field of func type has no type a chain can step through, but
+			// calling it yields its declared result: record that under
+			// "name()", the step the linker takes for c := p.client().
+			call := false
+			if typeNode.Kind() == "function_type" {
+				ref, call = goResultRef(typeNode, source, sc), true
+			}
 			if ref == (TypeRef{}) {
 				continue
 			}
@@ -427,7 +434,7 @@ func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[
 				}
 			}
 			if len(names) == 0 {
-				if ref.Name == "" || ref.Coll != "" {
+				if call || ref.Name == "" || ref.Coll != "" {
 					continue // an embedded field is always a named type
 				}
 				names = []string{ref.Name} // embedded field: promoted under its type name
@@ -436,6 +443,9 @@ func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[
 				out = map[string]TypeRef{}
 			}
 			for _, nm := range names {
+				if call {
+					nm += "()"
+				}
 				out[nm] = ref
 			}
 		}
@@ -443,44 +453,31 @@ func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[
 	return out
 }
 
-// goResultRef returns a function's single result type — `*Graph`, `(g
-// *Graph)`, `engine.LinkStats`, `[]*Node` → that type (see typeRef) — or, for
-// the `(T, error)` convention, the T. Nothing, several other results (`(int,
-// string)`, `(a, b int)`) or a func type → zero.
+// goResultRef returns the type of a function's first result — `*Graph`, `(g
+// *Graph)`, `engine.LinkStats`, `[]*Node`, the T of `(T, error)` and of any
+// longer list (`(*Graph, *Index, *Stats)` → Graph) — see typeRef. It is
+// the type of the first variable a call binds, which is the only one the walk
+// types (bindShortVar); a call with several results cannot be chained or
+// assigned to one variable, so no other use reads it. Nothing or a func type →
+// zero.
 func goResultRef(decl *tree_sitter.Node, source []byte, sc *scope) TypeRef {
 	typeNode := decl.ChildByFieldName("result")
 	if typeNode == nil {
 		return TypeRef{}
 	}
 	if typeNode.Kind() == "parameter_list" {
-		var decls []*tree_sitter.Node
+		var first *tree_sitter.Node
 		n := int(typeNode.NamedChildCount())
 		for i := 0; i < n; i++ {
 			if c := typeNode.NamedChild(uint(i)); c.Kind() == "parameter_declaration" {
-				decls = append(decls, c)
+				first = c
+				break
 			}
 		}
-		if len(decls) == 2 {
-			// (T, error): the value is a T.
-			if t := decls[1].ChildByFieldName("type"); t == nil || t.Utf8Text(source) != "error" {
-				return TypeRef{}
-			}
-			decls = decls[:1]
-		}
-		if len(decls) != 1 {
+		if first == nil {
 			return TypeRef{}
 		}
-		ids := 0
-		m := int(decls[0].NamedChildCount())
-		for i := 0; i < m; i++ {
-			if decls[0].NamedChild(uint(i)).Kind() == "identifier" {
-				ids++
-			}
-		}
-		if ids > 1 {
-			return TypeRef{}
-		}
-		if typeNode = decls[0].ChildByFieldName("type"); typeNode == nil {
+		if typeNode = first.ChildByFieldName("type"); typeNode == nil {
 			return TypeRef{}
 		}
 	}
