@@ -111,9 +111,10 @@ type Deps struct {
 	// is one) writes the Markdown file after the map has the memory.
 	MemoryFiles *MemoryFiles
 
-	// NoUpdate leaves update_code_graph out. A tenant endpoint sets it: the
-	// shared maps belong to every tenant, so one tenant's agent must not
-	// re-index them (audit T4).
+	// NoUpdate leaves update_code_graph out. A tenant endpoint behind a token
+	// sets it: the shared maps belong to every tenant, so one tenant's agent
+	// must not re-index them (audit T4). A local open server does not, since
+	// its plain /mcp offers the tool to the same callers.
 	NoUpdate bool
 }
 

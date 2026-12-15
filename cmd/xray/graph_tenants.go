@@ -228,7 +228,11 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 		Memory:      scopeMemory(t.memory, engine.TenantVisibility(tenant.Key)),
 		MemoryMap:   engine.TenantMapLabel(tenant.Key),
 		MemoryFiles: &mcpserver.MemoryFiles{Sink: sink},
-		NoUpdate:    true,
+		// A tenant's agent does not re-index the shared maps (audit T4), except
+		// on a local open server: there the plain /mcp already offers
+		// update_code_graph to every local process with no token, so leaving it
+		// out here protects nothing and only keeps an agent's maps stale.
+		NoUpdate: !t.open,
 	})
 	t.handlers[tenant.Key] = cachedHandler{flushDir: tenant.FlushDir, h: h}
 	return h

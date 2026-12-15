@@ -562,25 +562,34 @@ func TestIsolation_FreshTenantErrors(t *testing.T) {
 	}
 }
 
-// A tenant's agent cannot re-index the shared maps: update_code_graph is not
-// on a tenant endpoint, in either mode (audit T4).
-func TestIsolation_TenantHasNoUpdateCodeGraph(t *testing.T) {
-	for _, requireToken := range []bool{true, false} {
-		e := isolationServer(t, requireToken)
-		tok := ""
-		if requireToken {
-			tok = e.tok["a"]
-		}
-		c, code := isoDial(t, e.url, "/mcp/t/aa", tok)
-		if c == nil {
-			t.Fatalf("auth=%v: %d", requireToken, code)
-		}
-		if strings.Contains(c.toolsText(), "update_code_graph") {
-			t.Errorf("auth=%v: a tenant endpoint offers update_code_graph", requireToken)
-		}
-		if out, isErr := c.call("update_code_graph", map[string]any{"paths": []string{"README.md"}}); !isErr {
-			t.Errorf("auth=%v: update_code_graph ran on a tenant endpoint: %.200s", requireToken, out)
-		}
+// A tenant's agent behind a token cannot re-index the shared maps:
+// update_code_graph is not on its endpoint (audit T4). On a local open server
+// the plain /mcp offers the tool to every local process, so the tenant
+// endpoint offers it too.
+func TestIsolation_TenantUpdateCodeGraphOnlyWhenLocalAndOpen(t *testing.T) {
+	e := isolationServer(t, true)
+	c, code := isoDial(t, e.url, "/mcp/t/aa", e.tok["a"])
+	if c == nil {
+		t.Fatalf("auth: %d", code)
+	}
+	if strings.Contains(c.toolsText(), "update_code_graph") {
+		t.Error("auth: a tenant endpoint offers update_code_graph")
+	}
+	if out, isErr := c.call("update_code_graph", map[string]any{"paths": []string{"README.md"}}); !isErr {
+		t.Errorf("auth: update_code_graph ran on a tenant endpoint: %.200s", out)
+	}
+
+	l := isolationServer(t, false)
+	lc, code := isoDial(t, l.url, "/mcp/t/aa", "")
+	if lc == nil {
+		t.Fatalf("local open: %d", code)
+	}
+	if !strings.Contains(lc.toolsText(), "update_code_graph") {
+		t.Error("local open: the tenant endpoint has no update_code_graph though the plain /mcp offers it")
+	}
+	p, _ := isoDial(t, l.url, "/mcp", "")
+	if p == nil || !strings.Contains(p.toolsText(), "update_code_graph") {
+		t.Error("local open: the plain /mcp is expected to offer update_code_graph")
 	}
 }
 
