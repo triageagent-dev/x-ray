@@ -443,7 +443,7 @@ Three more tools keep short notes of what was asked, answered and decided, so a 
 | Tool | Arguments | Does |
 |---|---|---|
 | remember | `text`, `title`, `attrs`, `ttl` | Write one note, embedded and persisted at once. It expires after `-memory-ttl` (7 days) unless `ttl` says otherwise (`30d`, `24h`, `never`). A note about a record a map holds carries `about=<title or handle>` |
-| recall | `query`, `limit` | Read notes back, newest first or ranked by `query`. A single-word query returns notes tagged `about` that word first. Each reply says that notes are what people said and not the record |
+| recall | `query`, `limit` | Read notes back, newest first or ranked by `query`: a BM25 order over the notes and the cosine order are fused by reciprocal rank. Notes with the same text come back once, and `copies` says how many more there are. A single-word query returns notes tagged `about` that word first. Each reply says that notes are what people said and not the record |
 | forget | `qn` | Remove one note. Refuses anything that is not a note in the notes map |
 
 Expired notes are swept on read and hourly. These notes are separate from `MemoryCell` memory ([Memory model](#memory-model)): they are not typed, scoped or shared through the cluster, and they live in a snapshot file.

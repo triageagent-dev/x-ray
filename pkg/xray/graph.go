@@ -228,6 +228,8 @@ type Note struct {
 	Title   string            `json:"title,omitempty"`
 	Expires string            `json:"expires,omitempty"`
 	Attrs   map[string]string `json:"attrs,omitempty"`
+	// Copies is how many more notes with the same text this one stands for.
+	Copies int `json:"copies,omitempty"`
 }
 
 // RememberOption sets optional fields of a note.

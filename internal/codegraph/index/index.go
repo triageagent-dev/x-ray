@@ -380,6 +380,13 @@ type Select struct {
 	// (Select.Empty is false), because ordering only means something over a set
 	// the caller chose, never over the few nodes a query happened to retrieve.
 	Order Order
+	// Fuse ranks the selected set by keyword and by meaning together instead of
+	// by meaning alone: each member's place in a BM25 order over the set and
+	// its place in the cosine order are combined by reciprocal rank. Every
+	// member still comes back; only the order changes. For a set of prose
+	// written in one vocabulary (notes), where the rare word in the query is
+	// what tells one member from its siblings. Ignored when Order is set.
+	Fuse bool
 }
 
 // Order is an attribute to sort a selection by, and the direction. The zero
@@ -460,7 +467,7 @@ func (ix *Index) Search(ctx context.Context, query string, kinds map[string]bool
 	// selecting on every search would trade an O(log N) traversal for a
 	// whole-graph scan.
 	if !sel.Empty() {
-		hits := ix.searchSelected(qv, kinds, repoFilter, sel, k)
+		hits := ix.searchSelected(query, qv, kinds, repoFilter, sel, k)
 		stats.recordSearch()
 		stats.recordLatency(embedDur, time.Since(t1))
 		publishHits(hits, query)
@@ -556,8 +563,8 @@ func (ix *Index) CountMatching(kinds map[string]bool, repoFilter string, sel Sel
 // searchSelected ranks a set the caller NAMED rather than one a query found:
 // every node matching the predicate is a candidate, ordered by similarity to the
 // query. Ordering inside the set is by cosine alone — the set membership is the
-// hard requirement and is already satisfied, so there is nothing for a keyword
-// channel to promote a node past — UNLESS the caller named an attribute to
+// hard requirement and is already satisfied — UNLESS the caller asked for the
+// keyword order to be fused in (Select.Fuse, see bm25.go), or named an attribute to
 // order by: a superlative ("most experienced", "oldest incident") is a sort,
 // not a similarity, and no similarity rank can answer it. The team map
 // ranked kind=Student by cosine and led with an 11-year student while three
@@ -565,8 +572,9 @@ func (ix *Index) CountMatching(kinds map[string]bool, repoFilter string, sel Sel
 // With an order the cosine only breaks ties. A node with no vector still
 // belongs to the set and sorts last rather than being dropped, because it
 // MATCHES; omitting it would put the query back in charge of membership.
-func (ix *Index) searchSelected(qv []float32, kinds map[string]bool, repoFilter string, sel Select, k int) []Hit {
+func (ix *Index) searchSelected(query string, qv []float32, kinds map[string]bool, repoFilter string, sel Select, k int) []Hit {
 	var hits []Hit
+	var members []*graph.Node
 	for _, n := range ix.g.Nodes() {
 		if !wants(n, kinds, repoFilter, sel) {
 			continue
@@ -576,6 +584,7 @@ func (ix *Index) searchSelected(qv []float32, kinds map[string]bool, repoFilter 
 			cos = cosine(qv, n.Vec)
 		}
 		hits = append(hits, ix.hit(n, cos))
+		members = append(members, n)
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {
@@ -583,6 +592,9 @@ func (ix *Index) searchSelected(qv []float32, kinds map[string]bool, repoFilter 
 		}
 		return hits[i].QN < hits[j].QN
 	})
+	if sel.Fuse && sel.Order.Empty() {
+		return fuseSelected(hits, bm25Rank(members, query), k)
+	}
 	if !sel.Order.Empty() {
 		hits = orderByAttr(hits, sel.Order, func(h Hit) (string, bool) {
 			n, ok := ix.g.Get(h.QN)
@@ -600,6 +612,27 @@ func (ix *Index) searchSelected(qv []float32, kinds map[string]bool, repoFilter 
 	// ranks these on the same scale as fused hits.
 	for i := range hits {
 		hits[i].Fused = 1.0 / float64(rrfK+i)
+	}
+	return hits
+}
+
+// fuseSelected reorders a cosine-ranked set by reciprocal rank fusion with a
+// keyword order over the same set. A member the keyword order does not hold
+// keeps its cosine vote alone, so nothing leaves the set.
+func fuseSelected(hits []Hit, lex []string, k int) []Hit {
+	lexRank := make(map[string]int, len(lex))
+	for i, qn := range lex {
+		lexRank[qn] = i
+	}
+	for i := range hits {
+		hits[i].Fused = 1.0 / float64(rrfK+i)
+		if r, ok := lexRank[hits[i].QN]; ok {
+			hits[i].Fused += 1.0 / float64(rrfK+r)
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Fused > hits[j].Fused })
+	if len(hits) > k {
+		hits = hits[:k]
 	}
 	return hits
 }

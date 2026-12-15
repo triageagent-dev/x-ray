@@ -75,7 +75,7 @@ All read tools carry the read-only, non-destructive and idempotent annotations. 
 | `get_graph_stats` | `map` | Node and edge counts, languages, embedded count, router summary |
 | `list_skills`, `get_skill` | none, `name` | Operating procedures carried as `Doc` nodes in a map |
 | `update_code_graph` | `paths` | Re-index changed files |
-| `recall` | `query`, `limit` | Read agent notes back, newest first or ranked by `query` |
+| `recall` | `query`, `limit` | Read agent notes back, newest first or ranked by `query` (keyword and meaning together); notes with the same text come back once, with `copies` |
 | `remember` | `text`, `title`, `attrs`, `ttl` | Write one note into the notes map; it expires after `-memory-ttl` (7 days) unless `ttl` says otherwise. Needs `-writable` |
 | `forget` | `qn` | Remove one note. Refuses anything that is not a note. Needs `-writable` |
 
