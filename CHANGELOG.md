@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.15.1] - 2026-12-15
+
 ### Changed
 - **A tenant endpoint on a local open server offers `update_code_graph`.** Since 2.13.1 no tenant endpoint offered it, so an agent connected at `/mcp/t/<tenant>` could not re-index a file it had just edited and its maps went stale. On a loopback server with no `-require-token` the plain `/mcp` already offers the tool to every local process, so the tenant endpoint now offers it too. Behind a token nothing changes: a tenant's agent still cannot re-index the shared maps (`cmd/xray/graph_tenants.go`).
 
