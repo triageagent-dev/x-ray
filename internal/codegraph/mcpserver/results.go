@@ -392,16 +392,17 @@ const recallFraming = "These are conversation notes — what people said — not
 // recallResult shapes recall's reply. Each note carries its FULL text: a note
 // is one or two sentences and IS the payload, so the search preview's
 // truncation would cut the very thing asked for. Caller facets come back as
-// attrs; at/title/expires are lifted into fields. note is always present: a
+// attrs; at/title/expires are lifted into fields. copies says how many more
+// notes with the same text a note stands for (collapseCopies). note is always present: a
 // status sentence (why the reply is empty, or how it is ordered) followed by
 // recallFraming, so silence is never misread as "the server has no memory"
 // and a hit is never misread as the whole truth.
-func recallResult(label, query string, notes []*graph.Node, note string) map[string]any {
+func recallResult(label, query string, notes []*graph.Node, copies map[string]int, note string) map[string]any {
 	items := make([]map[string]any, 0, len(notes))
 	for _, n := range notes {
-		item := map[string]any{"qn": n.QN, "at": n.Attrs["at"], "text": n.Body}
-		if item["text"] == "" {
-			item["text"] = n.Content
+		item := map[string]any{"qn": n.QN, "at": n.Attrs["at"], "text": noteText(n)}
+		if c := copies[n.QN]; c > 0 {
+			item["copies"] = c
 		}
 		if t := n.Attrs["title"]; t != "" {
 			item["title"] = t

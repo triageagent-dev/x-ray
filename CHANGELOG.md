@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **`recall` ranks notes by their words and their meaning together.** A query ranked the notes by cosine alone, so a sibling of the note asked for often came first: notes share a vocabulary, and the rare word in the question is what tells them apart. `recall` now fuses a BM25 order over the notes with the cosine order by reciprocal rank (`internal/codegraph/index/bm25.go`, `index.Select.Fuse`). On 1,011 notes and 120 queries the right note came first for 82% of plain questions (68% before) and was in the first ten for 98% (88% before); for keyword queries first place rose from 87% to 93%.
+
+### Fixed
+- **`recall` returns a note once.** A memory file present in several project folders is several notes with one text, and each copy took a place in the reply: a third of the first five places held a note already listed. Notes with the same text now collapse to the best ranked one, which reports the rest in `copies` (`internal/codegraph/mcpserver/recall.go`).
+
 ## [2.15.1] - 2026-12-15
 
 ### Changed

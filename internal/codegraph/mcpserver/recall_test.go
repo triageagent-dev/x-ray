@@ -266,11 +266,11 @@ func TestRecall_FramingNoteIsAlwaysPresent(t *testing.T) {
 
 	// A ranked reply is empty only when the map holds no live note (the
 	// selection path ranks every member), so the shaping is checked directly.
-	note, _ = recallResult("session", "nothing-like-this-zzz", nil, "")["note"].(string)
+	note, _ = recallResult("session", "nothing-like-this-zzz", nil, nil, "")["note"].(string)
 	if !strings.Contains(note, `no note in "session" matches "nothing-like-this-zzz"; recall with no query lists the newest notes`) || !strings.Contains(note, recallFraming) {
 		t.Fatalf("an empty ranked reply must keep its explanation verbatim AND the framing, got %q", note)
 	}
-	note, _ = recallResult("session", "", nil, "")["note"].(string)
+	note, _ = recallResult("session", "", nil, nil, "")["note"].(string)
 	if !strings.Contains(note, `nothing has been remembered in "session" yet`) || !strings.Contains(note, recallFraming) {
 		t.Fatalf("an empty listing must keep its explanation verbatim AND the framing, got %q", note)
 	}
@@ -399,5 +399,65 @@ func TestAboutFirst_GathersAMatchTheHitsMissed(t *testing.T) {
 	}
 	if got := aboutFirst(g, "session", "", []*graph.Node{text}, time.Now()); len(got) != 1 {
 		t.Fatalf("an empty query must not hoist, got %v", got)
+	}
+}
+
+// One memory file synced from three project folders is three notes with one
+// text. A reply holds it once and says how many copies it stands for.
+func TestRecall_CopiesOfOneNoteComeBackOnce(t *testing.T) {
+	at := func(min int) string {
+		return time.Date(2026, 9, 15, 19, min, 0, 0, time.UTC).Format("2006-01-02T15:04:05.000Z07:00")
+	}
+	note := func(name, text string, min int) parser.NodeInfo {
+		return parser.NodeInfo{Kind: "Memory", Name: name, FilePath: "memory/" + name + ".md", Content: text, Body: text,
+			Attrs: map[string]string{"at": at(min)}}
+	}
+	g := graph.New()
+	g.Build(graph.RepoGraph{Repo: "session", Nodes: []parser.NodeInfo{
+		note("a1", "alpha routing decided", 1),
+		note("a2", "alpha routing decided", 2),
+		note("a3", "alpha  routing\ndecided", 3),
+		note("b", "alpha eviction is separate", 4),
+	}})
+	ix := index.New(g, textEmbedder{}, zerolog.Nop())
+	if err := ix.Build(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	d := Deps{Resolver: &fakeResolver{label: "session", g: g, ix: ix}, MemoryMap: "session"}
+	for _, query := range []string{"alpha routing", ""} {
+		out, err := recall(context.Background(), d, query, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notes, _ := out["notes"].([]map[string]any)
+		if len(notes) != 2 {
+			t.Fatalf("query %q: three copies and one other note are two notes, got %v", query, notes)
+		}
+		var copies int
+		for _, n := range notes {
+			if c, ok := n["copies"].(int); ok {
+				copies += c
+			} else if n["qn"] != "session//memory/b.md::b" {
+				t.Fatalf("query %q: the kept copy reports the ones it stands for, got %v", query, n)
+			}
+		}
+		if copies != 2 {
+			t.Fatalf("query %q: two further copies are reported, got %d", query, copies)
+		}
+	}
+}
+
+// A note is found by a word it holds even when the vectors say nothing: the
+// embedder here knows only "alpha".
+func TestRecall_ARareWordInTheQueryFindsItsNote(t *testing.T) {
+	g, ix := notesGraph(t, "session")
+	d := Deps{Resolver: &fakeResolver{label: "session", g: g, ix: ix}, MemoryMap: "session"}
+	out, err := recall(context.Background(), d, "what about the snapshot?", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes, _ := out["notes"].([]map[string]any)
+	if len(notes) == 0 || notes[0]["qn"] != "session//memory/n3.md::n3" {
+		t.Fatalf("the note holding \"snapshot\" ranks first, got %v", notes)
 	}
 }

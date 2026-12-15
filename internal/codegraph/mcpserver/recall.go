@@ -30,7 +30,7 @@ import (
 
 // recallDesc is the lever: a model that reads it should reach for recall
 // before any code or catalog map when the question is about what was said.
-const recallDesc = "Your own notes from earlier conversations with this user: what they told you, asked, decided, and where each call ended. Call this FIRST for any question about a previous conversation — 'what did we talk about', 'do you remember', 'last time', 'what did I tell you about X' — before searching any code or catalog map; those maps hold code and records, not what was said. For a question about a named person, service or thing, do the reverse: search its map first, then recall with the name to add what was said since — notes written with about=<name> come back first, and a note supplements the record, it never replaces it. With no query it returns the newest notes; with a query it ranks notes by it. Empty means nothing was remembered, not that it does not exist elsewhere."
+const recallDesc = "Your own notes from earlier conversations with this user: what they told you, asked, decided, and where each call ended. Call this FIRST for any question about a previous conversation — 'what did we talk about', 'do you remember', 'last time', 'what did I tell you about X' — before searching any code or catalog map; those maps hold code and records, not what was said. For a question about a named person, service or thing, do the reverse: search its map first, then recall with the name to add what was said since — notes written with about=<name> come back first, and a note supplements the record, it never replaces it. With no query it returns the newest notes; with a query it ranks notes by it, by its words and its meaning together. Notes with the same text come back once, with copies saying how many more there are. Empty means nothing was remembered, not that it does not exist elsewhere."
 
 // recallDefaultLimit and recallMaxLimit bound a reply: a note is short, but
 // twenty of them read aloud is a wall, and five is a spoken answer.
@@ -86,16 +86,17 @@ func recall(ctx context.Context, d Deps, query string, limit int) (map[string]an
 	if err != nil {
 		// A notes map that does not exist yet is "nothing remembered", not a
 		// failure: it is created by the first remember.
-		return recallResult(d.MemoryMap, query, nil, fmt.Sprintf("no notes map %q on this server yet (%v); the first remember creates it", d.MemoryMap, err)), nil
+		return recallResult(d.MemoryMap, query, nil, nil, fmt.Sprintf("no notes map %q on this server yet (%v); the first remember creates it", d.MemoryMap, err)), nil
 	}
 	now := time.Now()
 	var notes []*graph.Node
 	if query != "" {
-		// Ranked: the selection path scores every Memory node by the query
-		// (cosine within the named set, never the similarity channels that
-		// would drop a member the query did not happen to retrieve).
-		sel := index.Select{Kinds: map[string]bool{memoryKind: true}}
-		hits, err := ix.Search(ctx, query, nil, repo, sel, limit+recallMaxLimit) // over-fetch: expired hits are dropped below
+		// Ranked inside the set of notes, by keyword and by meaning together
+		// (index.Select.Fuse): notes share one vocabulary, so cosine alone
+		// puts a sibling of the note asked for first about one time in three.
+		sel := index.Select{Kinds: map[string]bool{memoryKind: true}, Fuse: true}
+		// Over-fetch: expired hits and repeated copies are dropped below.
+		hits, err := ix.Search(ctx, query, nil, repo, sel, recallOverfetch*(limit+recallMaxLimit))
 		if err != nil {
 			return nil, err
 		}
@@ -115,10 +116,45 @@ func recall(ctx context.Context, d Deps, query string, limit int) (map[string]an
 		}
 		sort.SliceStable(notes, func(i, j int) bool { return notes[i].Attrs["at"] > notes[j].Attrs["at"] })
 	}
+	notes, copies := collapseCopies(notes)
 	if len(notes) > limit {
 		notes = notes[:limit]
 	}
-	return recallResult(d.MemoryMap, query, notes, ""), nil
+	return recallResult(d.MemoryMap, query, notes, copies, ""), nil
+}
+
+// recallOverfetch widens the ranked fetch so that a reply still fills after
+// copies of one note are collapsed into one.
+const recallOverfetch = 4
+
+// collapseCopies keeps the first of every group of notes that say the same
+// thing word for word and reports, per kept note, how many further copies it
+// stands for. One memory file synced from several project folders is several
+// notes with one text: on a store of 1,011 notes 380 were such copies, and a
+// five-note reply spent a third of its places repeating a note already in it.
+// The order is the caller's, so the copy kept is the best ranked or the newest.
+func collapseCopies(notes []*graph.Node) ([]*graph.Node, map[string]int) {
+	first := make(map[string]string, len(notes))
+	copies := map[string]int{}
+	out := notes[:0:0]
+	for _, n := range notes {
+		key := strings.Join(strings.Fields(noteText(n)), " ")
+		if qn, ok := first[key]; ok && key != "" {
+			copies[qn]++
+			continue
+		}
+		first[key] = n.QN
+		out = append(out, n)
+	}
+	return out, copies
+}
+
+// noteText is the text a note carries.
+func noteText(n *graph.Node) string {
+	if n.Body != "" {
+		return n.Body
+	}
+	return n.Content
 }
 
 // aboutFirst puts the notes whose about attr names the query at the head of a
