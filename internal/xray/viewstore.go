@@ -28,6 +28,9 @@ type ViewStore struct {
 	cells *SQLiteCells
 	mem   *MemoryStore
 	seen  map[string]viewedCell // by cell resource name
+	// version is the file's data_version read just before the last
+	// successful Load: a commit after it changes the value Watch sees.
+	version int64
 }
 
 type viewedCell struct {
@@ -68,10 +71,17 @@ type SyncResult struct {
 // the store. A read error leaves the store as it was. A failed restore is
 // counted and joined into the error; the cell is not retried until it changes.
 func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
+	// Read the version before the rows: a commit landing between the two is
+	// seen in the rows and again by the next look, never missed.
+	version, err := v.cells.DataVersion(ctx)
+	if err != nil {
+		return SyncResult{}, fmt.Errorf("view store %s: %w: %w", v.path, errViewRead, err)
+	}
 	loaded, err := v.cells.Load(ctx)
 	if err != nil {
 		return SyncResult{}, fmt.Errorf("view store %s: %w: %w", v.path, errViewRead, err)
 	}
+	v.version = version
 	res := SyncResult{Loaded: len(loaded)}
 	var errs []error
 	next := make(map[string]viewedCell, len(loaded))
@@ -109,16 +119,13 @@ func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
 }
 
 // Watch polls the file every interval and Syncs when another process has
-// committed to it since the last look (SQLiteCells.DataVersion), so the store
-// follows the file without a restart. Each Sync, and each failed look, is
+// committed to it since the last Sync (SQLiteCells.DataVersion), so the store
+// follows the file without a restart. Sync is not called by anyone else while
+// Watch runs. Each Sync, and each failed look, is
 // reported to report (nil skips). Watch returns when ctx is done.
 func (v *ViewStore) Watch(ctx context.Context, every time.Duration, report func(SyncResult, error)) {
 	if report == nil {
 		report = func(SyncResult, error) {}
-	}
-	last, err := v.cells.DataVersion(ctx)
-	if err != nil {
-		report(SyncResult{}, fmt.Errorf("view store %s: %w", v.path, err))
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -129,16 +136,19 @@ func (v *ViewStore) Watch(ctx context.Context, every time.Duration, report func(
 		case <-t.C:
 		}
 		cur, err := v.cells.DataVersion(ctx)
+		if ctx.Err() != nil {
+			return // cancelled mid-look: not a failure of the file
+		}
 		if err != nil {
 			report(SyncResult{}, fmt.Errorf("view store %s: %w", v.path, err))
 			continue
 		}
-		if cur == last {
+		if cur == v.version {
 			continue
 		}
-		res, err := v.Sync(ctx)
-		if !errors.Is(err, errViewRead) {
-			last = cur // a failed read is looked at again on the next tick
+		res, err := v.Sync(ctx) // a failed read keeps the version: tried again next tick
+		if ctx.Err() != nil {
+			return // a Sync cut short is redone by the next start
 		}
 		report(res, err)
 	}
