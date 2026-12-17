@@ -126,6 +126,7 @@ func main() {
 		accessUsers               string
 		accessAdmins              string
 		dev                       bool
+		viewCategories, viewItems string
 		allowAnyUser              bool
 		mcpOAuth                  bool
 		mcpResourceURL            string
@@ -202,6 +203,8 @@ func main() {
 	flag.StringVar(&accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
 	flag.StringVar(&accessAdmins, "access-admins", "", "Comma-separated principals, in the same forms as --access-users except google:*@<domain>, granted the admin interface (MCP token, voice writes); they may also sign in")
 	flag.BoolVar(&webUI, "ui", true, "Serve the embedded web UI at / (when this binary was built with one)")
+	flag.StringVar(&viewCategories, "view-categories", "", "JSON file of UI categories (an array of {id,label,color,kind,tag,...}), read once at start; for a host with no system_configuration cell")
+	flag.StringVar(&viewItems, "view-items", "", "JSONL file of items ({ID,Kind,Title,Content,Tags} per line), upserted as public items once at start")
 	flag.BoolVar(&dev, "dev", false, "Dev mode: disable auth requirement and allow all CORS origins")
 	flag.BoolVar(&allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id) or any Google account (no --google-domain) sign in. Without it the server refuses to start with a provider and no restriction")
 	flag.BoolVar(&mcpOAuth, "mcp-oauth", false, "Enable the co-located OAuth 2.1 authorization server for MCP (RFC 9728 discovery + /authorize + /token, mounted on the main server)")
@@ -361,6 +364,13 @@ func main() {
 	secretStore := xray.NewSecretStore()
 	var cellSyncer *xray.CellSyncer // non-nil when k8s is available
 	configWatcher := xray.NewConfigWatcher(memory)
+	if viewCategories != "" || viewItems != "" {
+		loaded, rejected, err := loadView(context.Background(), viewCategories, viewItems, memory, configWatcher)
+		if err != nil {
+			logger.Fatal().Err(err).Msg("view files")
+		}
+		logger.Info().Int("loaded", loaded).Int("rejected", rejected).Msg("view items loaded")
+	}
 
 	var vm *xray.VoiceManager
 

@@ -250,3 +250,10 @@ func parseVoiceConfig(cell *mcell.MemoryCell) *VoiceSessionConfig {
 	}
 	return cfg
 }
+
+// SetCategories sets the UI categories for a host with no system_configuration
+// cell (--view-categories). The rest of the config is empty, as after the cell
+// is deleted; a later cell update replaces the whole value, categories included.
+func (w *ConfigWatcher) SetCategories(cs []CategoryConfig) {
+	w.val.Store(&VoiceSessionConfig{Categories: cs})
+}
