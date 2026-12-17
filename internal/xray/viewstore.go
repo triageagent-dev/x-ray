@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 )
@@ -14,10 +15,11 @@ import (
 // file pkg/memory keeps with WithStorePath) in a MemoryStore, without ever
 // writing to the file (--view-store). Sync brings the store in line with the
 // file: a cell that is new or changed since the last Sync is restored with
-// RestoreCell, and the item of a cell that left the file is deleted. Items the
-// store holds from elsewhere are not touched. A vector RestoreCell had to make
-// again is kept in memory only, so with an embedder such a cell is embedded
-// again on every start.
+// RestoreCell, and the item of a cell that left the file is deleted; both are
+// published to connected clients as change events. Items the store holds from
+// elsewhere are not touched. A vector RestoreCell had to make again is kept in
+// memory only, so with an embedder such a cell is embedded again on every
+// start.
 //
 // Two ViewStores on one MemoryStore share its id space: a cell id held by both
 // files shows the one synced last, and leaving either file deletes it.
@@ -89,6 +91,11 @@ func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
 			res.Failed++
 			errs = append(errs, err)
 		}
+		// RestoreCell puts the item without telling clients (memstore.Store.Put
+		// fires no change hook); a view follows its file live, so it tells them.
+		if it, ok := v.mem.eng.Get(cell.Spec.ID); ok {
+			v.mem.publishChange("upsert", &it, "", "")
+		}
 	}
 	for name, prev := range v.seen {
 		if _, ok := next[name]; ok {
@@ -101,6 +108,42 @@ func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
 	return res, errors.Join(errs...)
 }
 
+// Watch polls the file every interval and Syncs when another process has
+// committed to it since the last look (SQLiteCells.DataVersion), so the store
+// follows the file without a restart. Each Sync, and each failed look, is
+// reported to report (nil skips). Watch returns when ctx is done.
+func (v *ViewStore) Watch(ctx context.Context, every time.Duration, report func(SyncResult, error)) {
+	if report == nil {
+		report = func(SyncResult, error) {}
+	}
+	last, err := v.cells.DataVersion(ctx)
+	if err != nil {
+		report(SyncResult{}, fmt.Errorf("view store %s: %w", v.path, err))
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		cur, err := v.cells.DataVersion(ctx)
+		if err != nil {
+			report(SyncResult{}, fmt.Errorf("view store %s: %w", v.path, err))
+			continue
+		}
+		if cur == last {
+			continue
+		}
+		res, err := v.Sync(ctx)
+		if !errors.Is(err, errViewRead) {
+			last = cur // a failed read is looked at again on the next tick
+		}
+		report(res, err)
+	}
+}
+
 // Close closes the file. The store keeps the items.
 func (v *ViewStore) Close() error { return v.cells.Close() }
 
@@ -110,4 +153,13 @@ func cellDigestOf(cell *mcell.MemoryCell) ([sha256.Size]byte, error) {
 		return [sha256.Size]byte{}, fmt.Errorf("view store: encode cell %s: %w", cell.Name, err)
 	}
 	return sha256.Sum256(raw), nil
+}
+
+// DataVersion is SQLite's data_version of this handle: it changes after
+// another connection commits to the file, and costs no read of the rows. A
+// value differing from the last one means the file may have changed.
+func (s *SQLiteCells) DataVersion(ctx context.Context) (int64, error) {
+	var v int64
+	err := s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&v)
+	return v, err
 }

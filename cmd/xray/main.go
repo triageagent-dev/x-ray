@@ -128,6 +128,7 @@ func main() {
 		dev                       bool
 		viewCategories, viewItems string
 		viewStores                []string
+		viewPoll                  time.Duration
 		allowAnyUser              bool
 		mcpOAuth                  bool
 		mcpResourceURL            string
@@ -210,6 +211,7 @@ func main() {
 		viewStores = append(viewStores, path)
 		return nil
 	})
+	flag.DurationVar(&viewPoll, "view-poll", 2*time.Second, "How often each --view-store file is looked at for commits of its writer; new and changed cells are restored, items of removed cells deleted, without a restart. 0 reads the files at start only")
 	flag.BoolVar(&dev, "dev", false, "Dev mode: disable auth requirement and allow all CORS origins")
 	flag.BoolVar(&allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id) or any Google account (no --google-domain) sign in. Without it the server refuses to start with a provider and no restriction")
 	flag.BoolVar(&mcpOAuth, "mcp-oauth", false, "Enable the co-located OAuth 2.1 authorization server for MCP (RFC 9728 discovery + /authorize + /token, mounted on the main server)")
@@ -376,16 +378,20 @@ func main() {
 		}
 		logger.Info().Int("loaded", loaded).Int("rejected", rejected).Msg("view items loaded")
 	}
+	// viewCtx bounds the --view-store watchers to the life of main.
+	viewCtx, stopViews := context.WithCancel(context.Background())
+	defer stopViews()
 	for _, path := range viewStores {
-		vs, res, err := xray.OpenViewStore(context.Background(), path, memory)
+		vs, res, err := xray.OpenViewStore(viewCtx, path, memory)
 		if vs == nil {
 			logger.Fatal().Err(err).Str("path", path).Msg("view store")
 		}
-		ev := logger.Info()
-		if err != nil {
-			ev = logger.Warn().Err(err)
+		logViewSync(logger, path, "view store restored", res, err)
+		if viewPoll > 0 {
+			go vs.Watch(viewCtx, viewPoll, func(res xray.SyncResult, err error) {
+				logViewSync(logger, path, "view store synced", res, err)
+			})
 		}
-		ev.Str("path", path).Int("cells", res.Loaded).Int("unembedded", res.Failed).Msg("view store restored")
 	}
 
 	var vm *xray.VoiceManager
@@ -1003,4 +1009,15 @@ func publicOrigin(publicURL string) string {
 		return publicURL
 	}
 	return u.Scheme + "://" + u.Host
+}
+
+// logViewSync logs one restore or sync of a --view-store file: a warning when
+// it failed in part or whole, info otherwise.
+func logViewSync(logger zerolog.Logger, path, msg string, res xray.SyncResult, err error) {
+	ev := logger.Info()
+	if err != nil {
+		ev = logger.Warn().Err(err)
+	}
+	ev.Str("path", path).Int("cells", res.Loaded).Int("restored", res.Restored).
+		Int("unembedded", res.Failed).Int("removed", res.Removed).Msg(msg)
 }
