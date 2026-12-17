@@ -127,6 +127,7 @@ func main() {
 		accessAdmins              string
 		dev                       bool
 		viewCategories, viewItems string
+		viewStores                []string
 		allowAnyUser              bool
 		mcpOAuth                  bool
 		mcpResourceURL            string
@@ -205,6 +206,10 @@ func main() {
 	flag.BoolVar(&webUI, "ui", true, "Serve the embedded web UI at / (when this binary was built with one)")
 	flag.StringVar(&viewCategories, "view-categories", "", "JSON file of UI categories (an array of {id,label,color,kind,tag,...}), read once at start; for a host with no system_configuration cell")
 	flag.StringVar(&viewItems, "view-items", "", "JSONL file of items ({ID,Kind,Title,Content,Tags} per line), upserted as public items once at start")
+	flag.Func("view-store", "SQLite cell file another process writes (pkg/memory WithStorePath, e.g. knowledge.db), shown read-only: its cells are restored at start and the file is never written. Repeat for several files", func(path string) error {
+		viewStores = append(viewStores, path)
+		return nil
+	})
 	flag.BoolVar(&dev, "dev", false, "Dev mode: disable auth requirement and allow all CORS origins")
 	flag.BoolVar(&allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id) or any Google account (no --google-domain) sign in. Without it the server refuses to start with a provider and no restriction")
 	flag.BoolVar(&mcpOAuth, "mcp-oauth", false, "Enable the co-located OAuth 2.1 authorization server for MCP (RFC 9728 discovery + /authorize + /token, mounted on the main server)")
@@ -370,6 +375,17 @@ func main() {
 			logger.Fatal().Err(err).Msg("view files")
 		}
 		logger.Info().Int("loaded", loaded).Int("rejected", rejected).Msg("view items loaded")
+	}
+	for _, path := range viewStores {
+		vs, res, err := xray.OpenViewStore(context.Background(), path, memory)
+		if vs == nil {
+			logger.Fatal().Err(err).Str("path", path).Msg("view store")
+		}
+		ev := logger.Info()
+		if err != nil {
+			ev = logger.Warn().Err(err)
+		}
+		ev.Str("path", path).Int("cells", res.Loaded).Int("unembedded", res.Failed).Msg("view store restored")
 	}
 
 	var vm *xray.VoiceManager

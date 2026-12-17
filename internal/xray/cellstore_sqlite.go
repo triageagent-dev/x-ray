@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 
 	_ "modernc.org/sqlite" // pure-Go driver: no CGO, one static binary
 
@@ -54,6 +55,28 @@ func OpenSQLiteCells(path string) (*SQLiteCells, error) {
 	if _, err := db.Exec(cellsSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("sqlite cells schema: %w", err)
+	}
+	return &SQLiteCells{db: db}, nil
+}
+
+// OpenSQLiteCellsReadOnly opens an existing database at path for reading only,
+// for a process that shows a file another process writes (--view-store): it
+// creates nothing, sets no journal mode and refuses every write (mode=ro,
+// query_only). A file in WAL mode is read with its -wal and -shm files, as the
+// writer left them. Apply fails on the result.
+func OpenSQLiteCellsReadOnly(path string) (*SQLiteCells, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	dsn := "file:" + path + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlite cells %s: %w", path, err)
 	}
 	return &SQLiteCells{db: db}, nil
 }
