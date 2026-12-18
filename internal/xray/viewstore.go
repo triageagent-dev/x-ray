@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
@@ -27,7 +28,12 @@ type ViewStore struct {
 	path  string
 	cells *SQLiteCells
 	mem   *MemoryStore
-	seen  map[string]viewedCell // by cell resource name
+	shape ViewShape // nil shows cells as they are
+
+	mu   sync.Mutex            // Sync against Touch
+	seen map[string]viewedCell // by cell resource name
+	// touched is set by Touch: the next Watch tick Syncs whatever the version.
+	touched bool
 	// version is the file's data_version read just before the last
 	// successful Load: a commit after it changes the value Watch sees.
 	version int64
@@ -38,16 +44,21 @@ type viewedCell struct {
 	digest [sha256.Size]byte
 }
 
+// ViewShape changes how a view shows a cell before it is restored: it may set
+// the cell's kind, tags or scope, and returning false hides the cell (its item
+// is deleted if it was shown). Only the in-memory copy changes, never the file.
+type ViewShape func(cell *mcell.MemoryCell) bool
+
 // OpenViewStore opens the cell file at path for reading only and restores
-// every cell it holds into mem. A cell that failed to restore is reported in
+// every cell it holds into mem, through shape when it is not nil. A cell that failed to restore is reported in
 // the error; its item is still held for keyword search (RestoreCell). A file
 // that cannot be opened or read is an error and nothing is restored.
-func OpenViewStore(ctx context.Context, path string, mem *MemoryStore) (*ViewStore, SyncResult, error) {
+func OpenViewStore(ctx context.Context, path string, mem *MemoryStore, shape ViewShape) (*ViewStore, SyncResult, error) {
 	cells, err := OpenSQLiteCellsReadOnly(path)
 	if err != nil {
 		return nil, SyncResult{}, fmt.Errorf("view store: %w", err)
 	}
-	v := &ViewStore{path: path, cells: cells, mem: mem, seen: map[string]viewedCell{}}
+	v := &ViewStore{path: path, cells: cells, mem: mem, shape: shape, seen: map[string]viewedCell{}}
 	res, err := v.Sync(ctx)
 	if errors.Is(err, errViewRead) {
 		cells.Close()
@@ -71,6 +82,8 @@ type SyncResult struct {
 // the store. A read error leaves the store as it was. A failed restore is
 // counted and joined into the error; the cell is not retried until it changes.
 func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	// Read the version before the rows: a commit landing between the two is
 	// seen in the rows and again by the next look, never missed.
 	version, err := v.cells.DataVersion(ctx)
@@ -82,11 +95,15 @@ func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
 		return SyncResult{}, fmt.Errorf("view store %s: %w: %w", v.path, errViewRead, err)
 	}
 	v.version = version
+	v.touched = false
 	res := SyncResult{Loaded: len(loaded)}
 	var errs []error
 	next := make(map[string]viewedCell, len(loaded))
 	for i := range loaded {
 		cell := &loaded[i]
+		if v.shape != nil && !v.shape(cell) {
+			continue // hidden: like a cell that left the file
+		}
 		d, err := cellDigestOf(cell)
 		if err != nil {
 			errs = append(errs, err)
@@ -118,6 +135,20 @@ func (v *ViewStore) Sync(ctx context.Context) (SyncResult, error) {
 	return res, errors.Join(errs...)
 }
 
+// Touch makes the cells whose ids are in ids restored again, through the
+// shape, by the next Watch tick, though the file has not changed: the shape's
+// answer for them has. Safe to call while Watch runs.
+func (v *ViewStore) Touch(ids map[string]bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for name, c := range v.seen {
+		if ids[c.id] {
+			delete(v.seen, name)
+			v.touched = true
+		}
+	}
+}
+
 // Watch polls the file every interval and Syncs when another process has
 // committed to it since the last Sync (SQLiteCells.DataVersion), so the store
 // follows the file without a restart. Sync is not called by anyone else while
@@ -143,7 +174,10 @@ func (v *ViewStore) Watch(ctx context.Context, every time.Duration, report func(
 			report(SyncResult{}, fmt.Errorf("view store %s: %w", v.path, err))
 			continue
 		}
-		if cur == v.version {
+		v.mu.Lock()
+		same := cur == v.version && !v.touched
+		v.mu.Unlock()
+		if same {
 			continue
 		}
 		res, err := v.Sync(ctx) // a failed read keeps the version: tried again next tick

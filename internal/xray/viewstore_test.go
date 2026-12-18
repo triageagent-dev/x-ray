@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,7 +60,7 @@ func TestViewStoreRestoresEveryCellAndWritesNothing(t *testing.T) {
 	before := fileSums(t, path)
 
 	mem := NewMemoryStore()
-	vs, res, err := OpenViewStore(ctx, path, mem)
+	vs, res, err := OpenViewStore(ctx, path, mem, nil)
 	require.NoError(t, err)
 	assert.Equal(t, SyncResult{Loaded: 3, Restored: 3}, res)
 	for i := 0; i < 3; i++ {
@@ -73,7 +76,7 @@ func TestViewStoreRestoresEveryCellAndWritesNothing(t *testing.T) {
 
 func TestViewStoreMissingFileCreatesNothing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent.db")
-	vs, _, err := OpenViewStore(context.Background(), path, NewMemoryStore())
+	vs, _, err := OpenViewStore(context.Background(), path, NewMemoryStore(), nil)
 	require.Error(t, err)
 	assert.Nil(t, vs)
 	_, statErr := os.Stat(path)
@@ -98,7 +101,7 @@ func TestViewStorePollSyncAppliesTheDifference(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "knowledge.db")
 	src, w := writeCellFile(t, path, 3)
 	mem := NewMemoryStore()
-	vs, _, err := OpenViewStore(ctx, path, mem)
+	vs, _, err := OpenViewStore(ctx, path, mem, nil)
 	require.NoError(t, err)
 	defer vs.Close()
 
@@ -121,7 +124,7 @@ func TestViewStorePollWatchFollowsTheWriterAndTellsClients(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "knowledge.db")
 	src, w := writeCellFile(t, path, 3)
 	mem := NewMemoryStore()
-	vs, _, err := OpenViewStore(context.Background(), path, mem)
+	vs, _, err := OpenViewStore(context.Background(), path, mem, nil)
 	require.NoError(t, err)
 	defer vs.Close()
 	events, stopEvents := mem.hub.Subscribe("")
@@ -170,4 +173,46 @@ func TestViewStorePollWatchFollowsTheWriterAndTellsClients(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Watch did not return after ctx was done")
 	}
+}
+
+func TestViewStoreShapeTagsHidesAndTouchRestoresAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "knowledge.db")
+	writeCellFile(t, path, 3)
+	group := map[string]string{"n0": "a", "n1": "a", "n2": "hidden"}
+	var mu sync.Mutex
+	shape := func(cell *mcell.MemoryCell) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		g := group[cell.Spec.ID]
+		cell.Spec.Tags = []string{"grp:" + g}
+		return g != "hidden"
+	}
+	mem := NewMemoryStore()
+	vs, res, err := OpenViewStore(context.Background(), path, mem, shape)
+	require.NoError(t, err)
+	defer vs.Close()
+	assert.Equal(t, SyncResult{Loaded: 3, Restored: 2}, res)
+	assert.Equal(t, []string{"grp:a"}, mem.GetItem("n0").Tags)
+	assert.Nil(t, mem.GetItem("n2"), "a hidden cell is not shown")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	synced := make(chan SyncResult, 8)
+	go vs.Watch(ctx, 10*time.Millisecond, func(res SyncResult, err error) {
+		assert.NoError(t, err)
+		synced <- res
+	})
+
+	mu.Lock()
+	group["n1"] = "b"
+	mu.Unlock()
+	vs.Touch(map[string]bool{"n1": true})
+	select {
+	case res := <-synced:
+		assert.Equal(t, SyncResult{Loaded: 3, Restored: 1}, res, "only the touched cell is restored")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Watch did not sync after Touch")
+	}
+	assert.Equal(t, []string{"grp:b"}, mem.GetItem("n1").Tags)
+	assert.Equal(t, []string{"grp:a"}, mem.GetItem("n0").Tags)
 }
