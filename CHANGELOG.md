@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-12-22
+
 ### Changed
 - **An edited file or a saved note no longer rebuilds its map's indexes.** `update_code_graph`, `remember`, `forget` and the memory file sync rebuilt the map's whole vector graph and keyword index after every change, and searches of that map waited: 7.9 s on a map of 19,550 nodes. The vector graph is gone: a search compares the query with every node, which takes about 4 ms on that map and costs a change nothing. The keyword index re-reads only the nodes whose text changed. Both together now take about 22 ms on the same map (`internal/codegraph/index`, `TestTrigramIndex_SyncEqualsAFreshBuild`, `BenchmarkIndex_BuildAfterAnEdit`).
 - **A code search finds the nearest nodes, all of them.** The graph was approximate and a kind filter ran after it, so on the same map its ten best code results held 75% of the true ten nearest by meaning. The scan is exact (`TestSearchSemantic_IsExactUnderAFilter`). A text copied into several files still takes one place among them.
