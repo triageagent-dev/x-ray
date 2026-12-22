@@ -394,7 +394,8 @@ func bindParams(params *tree_sitter.Node, source []byte, sc *scope, out map[stri
 
 // goStructFields records a struct's declared fields, name → type, with
 // embedded fields under their bare type name. Named types and collections of
-// them are kept (see typeRef); a func field cannot be a chain step. Direct
+// them are kept (see typeRef); a field of any other type has a zero TypeRef, and
+// a func field cannot be a chain step. Direct
 // fields only — an anonymous nested struct's fields belong to it, not to the
 // outer type.
 func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[string]TypeRef {
@@ -424,7 +425,7 @@ func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[
 				ref, call = goResultRef(typeNode, source, sc), true
 			}
 			if ref == (TypeRef{}) {
-				continue
+				call = false // no type to follow, but the name still hides a promoted method
 			}
 			var names []string
 			k := int(fd.NamedChildCount())
@@ -438,6 +439,7 @@ func goStructFields(structNode *tree_sitter.Node, source []byte, sc *scope) map[
 					continue // an embedded field is always a named type
 				}
 				names = []string{ref.Name} // embedded field: promoted under its type name
+				ref.Embedded = true
 			}
 			if out == nil {
 				out = map[string]TypeRef{}

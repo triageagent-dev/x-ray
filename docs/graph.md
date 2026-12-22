@@ -8,6 +8,7 @@ It runs on a laptop with no cluster and no database, or in a cluster next to the
 |---|---|---|
 | Where is X implemented? | many hits, most irrelevant | ranked by meaning |
 | Who calls X? | textual matches, including comments | resolved call edges |
+| Who calls X, and who calls those? | none | `get_graph_impact` with `direction=callers` and `exclude_tests=true` |
 | What breaks if I change X? | none | `get_graph_impact` blast radius |
 | Is this change risky? | none | `get_graph_risk` LOW, MEDIUM or HIGH |
 | Why was it done this way? | none | `search_graph_docs` over ADRs and READMEs |

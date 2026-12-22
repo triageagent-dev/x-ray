@@ -152,11 +152,28 @@ const nearDupContainment = 0.9
 // the short side is wholly contained in the long one. So dup is also set
 // when at least 90% of the smaller token set is contained in the larger set.
 func NearDuplicateMemory(a, b Item) (score float64, dup bool) {
-	if !DedupComparable(a, b) {
+	return nearDuplicate(&comparedItem{Item: a}, &comparedItem{Item: b})
+}
+
+// comparedItem is an item with its DedupTokens, worked out when first needed: one
+// that is compared with many others is split into words once.
+type comparedItem struct {
+	Item
+	toks map[string]struct{}
+}
+
+func (d *comparedItem) tokens() map[string]struct{} {
+	if d.toks == nil {
+		d.toks = DedupTokens(d.Item)
+	}
+	return d.toks
+}
+
+func nearDuplicate(a, b *comparedItem) (score float64, dup bool) {
+	if !DedupComparable(a.Item, b.Item) {
 		return 0, false
 	}
-	ta := DedupTokens(a)
-	tb := DedupTokens(b)
+	ta, tb := a.tokens(), b.tokens()
 	if len(ta) == 0 || len(tb) == 0 {
 		return 0, false
 	}
@@ -201,11 +218,12 @@ func NearDuplicateMemory(a, b Item) (score float64, dup bool) {
 // share item's ID, are ignored — an item never duplicates itself, and a
 // superseded/expired cell is not a live target to update in place.
 func FindNearDuplicate(candidates []Item, item Item) (best Item, score float64, ok bool) {
+	incoming := &comparedItem{Item: item}
 	for _, c := range candidates {
 		if c.Status != "active" || c.ID == item.ID {
 			continue
 		}
-		s, dup := NearDuplicateMemory(c, item)
+		s, dup := nearDuplicate(&comparedItem{Item: c}, incoming)
 		if !dup {
 			continue
 		}
@@ -226,10 +244,12 @@ func FindNearDuplicate(candidates []Item, item Item) (best Item, score float64, 
 // pick one item to keep.
 func ClusterNearDuplicates(items []Item) [][]Item {
 	var clusters [][]Item
+	var firsts []*comparedItem // the first member of each cluster
 	for _, item := range items {
 		placed := false
-		for i, cluster := range clusters {
-			if _, dup := NearDuplicateMemory(cluster[0], item); dup {
+		d := &comparedItem{Item: item}
+		for i, first := range firsts {
+			if _, dup := nearDuplicate(first, d); dup {
 				clusters[i] = append(clusters[i], item)
 				placed = true
 				break
@@ -237,6 +257,7 @@ func ClusterNearDuplicates(items []Item) [][]Item {
 		}
 		if !placed {
 			clusters = append(clusters, []Item{item})
+			firsts = append(firsts, d)
 		}
 	}
 	return clusters

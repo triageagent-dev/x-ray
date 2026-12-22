@@ -771,3 +771,107 @@ func TestBuild_ChainFollowsACalledFuncField(t *testing.T) {
 		t.Fatalf("expected Take -> Client.Fetch through the called field, got %+v", callees)
 	}
 }
+
+// --- methods of embedded structs ---------------------------------------------
+
+func embed(name, pkg string) parser.TypeRef {
+	return parser.TypeRef{Name: name, Pkg: pkg, Embedded: true}
+}
+
+func methodCall(typ, method string) parser.EdgeInfo {
+	return callEdge("app/a.go::f", "x."+method, map[string]string{"callName": method, "recvType": typ})
+}
+
+func TestBuild_PromotedMethodResolvesToTheEmbeddedStruct(t *testing.T) {
+	const mod = "github.com/x/repo"
+	nodes := []parser.NodeInfo{
+		{Kind: "Func", Name: "f", FilePath: "app/a.go"},
+		{Kind: "Class", Name: "Outer", FilePath: "app/a.go", Fields: map[string]parser.TypeRef{
+			"Mid": embed("Mid", ""), "Base": embed("Base", mod+"/base")}},
+		{Kind: "Class", Name: "Mid", FilePath: "app/b.go", Fields: map[string]parser.TypeRef{
+			"Deep": embed("Deep", ""), "Outer": embed("Outer", "")}}, // a cycle, legal through pointers
+		{Kind: "Class", Name: "Deep", FilePath: "app/b.go"},
+		{Kind: "Class", Name: "Base", FilePath: "base/base.go"},
+		{Kind: "Class", Name: "Thing", FilePath: "base/base.go"},
+		{Kind: "Func", Name: "Run", FilePath: "base/base.go", ParentName: "Base"},
+		{Kind: "Func", Name: "Own", FilePath: "app/a.go", ParentName: "Outer"},
+		{Kind: "Func", Name: "Own", FilePath: "base/base.go", ParentName: "Base"},
+		{Kind: "Func", Name: "Far", FilePath: "app/b.go", ParentName: "Deep"},
+		{Kind: "Func", Name: "Get", FilePath: "base/base.go", ParentName: "Base", Result: parser.TypeRef{Name: "Thing"}},
+		{Kind: "Func", Name: "Do", FilePath: "base/base.go", ParentName: "Thing"},
+	}
+	edges := []parser.EdgeInfo{
+		importEdge("app/a.go", mod+"/base"),
+		methodCall("Outer", "Run"),
+		methodCall("Outer", "Own"),
+		methodCall("Outer", "Far"),
+		methodCall("Outer", "Nowhere"),
+		callEdge("app/a.go::f", "x.Get().Do", map[string]string{
+			"callName": "Do", "recvVar": "x.Get()", "chain": "Get()", "rootType": "Outer"}),
+	}
+	g := New()
+	ls := g.Build(RepoGraph{Repo: "r", Nodes: nodes, Edges: edges})
+	for qn, want := range map[string]int{
+		"r//base/base.go::Base.Run": 1, "r//app/a.go::Outer.Own": 1, "r//base/base.go::Base.Own": 0,
+		"r//app/b.go::Deep.Far": 1, "r//base/base.go::Thing.Do": 1,
+	} {
+		if got := len(g.Callers(qn, "calls")); got != want {
+			t.Errorf("%s has %d callers, want %d", qn, got, want)
+		}
+	}
+	if ls.ResolvedByRule[rulePromoted] != 2 || ls.ExternalCalls != 1 {
+		t.Errorf("byRule=%v external=%d", ls.ResolvedByRule, ls.ExternalCalls)
+	}
+}
+
+// No edge where Go would not call the method, or where the graph cannot know.
+func TestBuild_PromotedMethodNeedsProof(t *testing.T) {
+	deep := []parser.NodeInfo{
+		{Kind: "Func", Name: "f", FilePath: "app/a.go"},
+		{Kind: "Class", Name: "Mid", FilePath: "app/b.go", Fields: map[string]parser.TypeRef{"Deep": embed("Deep", "")}},
+		{Kind: "Class", Name: "Deep", FilePath: "app/b.go"},
+		{Kind: "Class", Name: "Iface", FilePath: "app/b.go", Body: "type Iface interface { Run() }"},
+		{Kind: "Func", Name: "Run", FilePath: "app/b.go", ParentName: "Deep"},
+	}
+	for name, fields := range map[string]map[string]parser.TypeRef{
+		"a named field of that type":         {"Deep": {Name: "Deep"}},
+		"an interface nearer than the match": {"Mid": embed("Mid", ""), "Iface": embed("Iface", "")},
+		"a foreign type nearer":              {"Mid": embed("Mid", ""), "Client": embed("Client", "k8s.io/client")},
+		"a field of that name":               {"Mid": embed("Mid", ""), "Run": {Name: "Deep"}},
+		"a func field of that name":          {"Mid": embed("Mid", ""), "Run()": {Name: "Deep"}},
+		"a field with no type to follow":     {"Mid": embed("Mid", ""), "Run": {}},
+	} {
+		nodes := append([]parser.NodeInfo{{Kind: "Class", Name: "Outer", FilePath: "app/a.go", Fields: fields}}, deep...)
+		g := New()
+		if ls := g.Build(RepoGraph{Repo: "r", Nodes: nodes, Edges: []parser.EdgeInfo{methodCall("Outer", "Run")}}); ls.ResolvedCalls != 0 {
+			t.Errorf("%s: resolved by %v", name, ls.ResolvedByRule)
+		}
+	}
+}
+
+// An unexported method of another package is a different name here: it is neither
+// called nor in the way of the one Go calls.
+func TestBuild_PromotedMethodOfAnotherPackageMustBeExported(t *testing.T) {
+	const mod = "github.com/x/repo"
+	nodes := []parser.NodeInfo{
+		{Kind: "Func", Name: "f", FilePath: "app/a.go"},
+		{Kind: "Class", Name: "Outer", FilePath: "app/a.go", Fields: map[string]parser.TypeRef{
+			"Mid": embed("Mid", ""), "Base": embed("Base", mod+"/base")}},
+		{Kind: "Class", Name: "Mid", FilePath: "app/a.go", Fields: map[string]parser.TypeRef{"Deep": embed("Deep", "")}},
+		{Kind: "Class", Name: "Deep", FilePath: "app/a.go"},
+		{Kind: "Class", Name: "Base", FilePath: "base/base.go", Fields: map[string]parser.TypeRef{"halt": {}}},
+		{Kind: "Func", Name: "stop", FilePath: "app/a.go", ParentName: "Deep"},
+		{Kind: "Func", Name: "halt", FilePath: "app/a.go", ParentName: "Deep"},
+		{Kind: "Func", Name: "stop", FilePath: "base/base.go", ParentName: "Base"},
+	}
+	g := New()
+	g.Build(RepoGraph{Repo: "r", Nodes: nodes, Edges: []parser.EdgeInfo{
+		importEdge("app/a.go", mod+"/base"), methodCall("Outer", "stop"), methodCall("Outer", "halt")}})
+	for qn, want := range map[string]int{
+		"r//app/a.go::Deep.stop": 1, "r//app/a.go::Deep.halt": 1, "r//base/base.go::Base.stop": 0,
+	} {
+		if got := len(g.Callers(qn, "calls")); got != want {
+			t.Errorf("%s has %d callers, want %d", qn, got, want)
+		}
+	}
+}

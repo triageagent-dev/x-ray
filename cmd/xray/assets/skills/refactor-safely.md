@@ -17,7 +17,8 @@ edits yourself, then refresh the graph with `update_code_graph`.)
    depends on).
 3. `get_graph_risk` (`qn`) — a fast LOW/MEDIUM/HIGH read before you commit to
    the change.
-4. `get_graph_impact` (`seeds`) — the full blast radius for a structural change.
+4. `get_graph_impact` (`seeds`, `direction=callers`, `exclude_tests=true`) — who
+   calls it, and who calls those. Drop `exclude_tests` to see the tests to update.
 5. Make the edits.
 6. `update_code_graph` (`paths`) — re-index the changed files so search, node
    and impact reflect the new state. Each path is routed to its owning map.

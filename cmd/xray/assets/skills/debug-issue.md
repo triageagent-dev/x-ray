@@ -14,8 +14,8 @@ Use the **X-Ray** code graph (the `xray` MCP server) to trace and debug issues.
    `called_by` is the path in (who could trigger this); `calls` is the path out
    (what it could be failing through). Walk the chain by feeding a related qn
    back into `get_graph_node`.
-3. `get_graph_impact` (`seeds` = the suspect symbols) — what else the fault
-   could reach, with distance per node.
+3. `get_graph_impact` (`seeds` = the suspect symbols, `direction=callers`,
+   `exclude_tests=true`) — what else the fault could reach, with distance per node.
 4. `search_graph_docs` — known behaviour and rationale for the area (ADRs,
    todos). A bug is often a documented decision you haven't read yet.
 

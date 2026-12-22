@@ -453,6 +453,10 @@ func forgetResult(f Forgotten) map[string]any {
 	}
 }
 
+// mixedReplyNote is how many symbols a walk in both directions returns before the
+// reply points at direction=callers. A few are told apart at a glance.
+const mixedReplyNote = 20
+
 // impactResult shapes get_graph_impact's reply. Beyond the traversal it reports
 // what a bare count cannot: seeds that are not nodes of this map (they are
 // dropped, not traversed), and WHY a result is only the seeds — a map with no
@@ -521,6 +525,10 @@ func impactResult(g *graph.Graph, seeds []string, depth, maxNodes int, opts ...g
 			notes = append(notes, "complete: this is every "+opt.Direction[:len(opt.Direction)-1]+" the map records within depth "+
 				strconv.Itoa(depth)+"; each entry names the node it was reached through (via), so no node needs reading to confirm the path.")
 		}
+	}
+	if !oneWay && len(impacted)-len(known) >= mixedReplyNote {
+		notes = append(notes, "callers and callees are mixed here"+map[bool]string{false: ", tests included", true: ""}[opt.ExcludeTests]+
+			"; for who calls the seeds, ask again with direction=callers and exclude_tests=true.")
 	}
 	if len(notes) > 0 {
 		out["note"] = strings.Join(notes, " ")
@@ -605,12 +613,18 @@ const (
 	searchOrderDesc = "Sort a selection by an attribute instead of by query similarity, as \"key\" or \"key:desc\" (e.g. \"years:desc\"). Use it for superlatives — most experienced, oldest, largest — which a relevance rank cannot answer; combine with kind or attr to pick the set, and limit to take the top. Numeric values compare as numbers; nodes without the attribute sort last. get_graph_stats lists each kind's attribute keys (\"attrs\"); a key the set does not carry leaves it in query order and is reported in the reply note."
 )
 
-// impactDescription is get_graph_impact's description, shared by the writable
+// ImpactDescription is get_graph_impact's description, shared by the writable
 // and the read-only registration.
-const impactDescription = "Walk the dependency edges (calls/imports/inherits/implements/references) out from one or more symbols and return the symbols reached with their distance. direction=both (the default) is the blast radius of a change, callers and callees together. direction=callers walks upstream only: who calls or depends on the seeds, and who calls those, to depth — the whole answer to 'who calls X' in one call. direction=callees walks downstream only: what the seeds call or depend on. With callers or callees the reply is the complete answer: each result carries its kind, file and line, the node it was reached through (via) and the edge kind, and the reply says whether the list is complete or was cut at max_nodes. exclude_tests leaves test functions out. Use before editing to understand what a change touches."
+const ImpactDescription = "Who calls or depends on a symbol, and what a change to it can break. For 'who calls X' pass direction=callers and exclude_tests=true: one call returns the callers, and their callers, to depth. Without them the reply mixes callers, callees and tests, and on a busy symbol most of it is not callers. direction=callees is the other way: what the seeds call or depend on. direction=both (the default) is the whole neighbourhood, callers and callees together. With callers or callees each result carries its kind, file and line, the node it was reached through (via) and the edge kind, and the reply says whether the list is complete or was cut at max_nodes. The walk follows calls, imports, inherits, implements and references edges. Use before editing to understand what a change touches."
 
-// impactOptions reads direction and exclude_tests from a tool call's arguments.
-func impactOptions(args map[string]any) (graph.ImpactOptions, error) {
+// Argument descriptions of get_graph_impact, shared the same way.
+const (
+	ImpactDirectionDesc = "callers: who calls or depends on the seeds; use it for 'who calls X' and 'what breaks if I change X'. callees: what the seeds call. both (default): the two mixed together, not told apart"
+	ImpactTestsDesc     = "Leave test functions out of the result (default false); set it to true unless the tests are what you look for"
+)
+
+// ImpactOptions reads direction and exclude_tests from a tool call's arguments.
+func ImpactOptions(args map[string]any) (graph.ImpactOptions, error) {
 	var opt graph.ImpactOptions
 	if b, ok := args["exclude_tests"].(bool); ok {
 		opt.ExcludeTests = b
