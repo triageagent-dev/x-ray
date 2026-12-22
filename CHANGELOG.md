@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [2.18.1] - 2026-12-22
+## [2.19.0] - 2026-12-22
 
 ### Added
 - **A search can be limited to partitions before it ranks (`pkg/memstore`).** `SearchConfig.SamePartition` names the partitions a search may read; without it every index is read, as before. `Store.KeywordSearchScoredKeep` and `index.CellStore.SearchScoped` are the two channels on their own, each with a scope and a per-cell predicate.
