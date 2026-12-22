@@ -2,7 +2,11 @@ package cellstore
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,6 +188,442 @@ func TestRegistryOnCells_SurvivesARestartWithoutEmbedding(t *testing.T) {
 	}
 	if res.Graph.Stats().Nodes != 1 {
 		t.Fatalf("the forgotten note came back: %d nodes", res.Graph.Stats().Nodes)
+	}
+}
+
+// otherEmb stands for another embedding model of stubEmb's dimensions.
+type otherEmb struct{ stubEmb }
+
+func (o otherEmb) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	out, err := o.stubEmb.EmbedBatch(ctx, texts)
+	for _, v := range out {
+		v[1] = -v[1]
+	}
+	return out, err
+}
+
+func TestNotes_AVectorKeepsTheFingerprintItWasWrittenWith(t *testing.T) {
+	ctx := context.Background()
+	c, n := fakeCluster(t)
+	st := NewNotes(c, "xray")
+	rel, res := note("memory/alpha.md", "alpha one")
+	d := engine.NotesData{
+		Files:        map[string]parser.Result{rel: res},
+		Cache:        map[string][]float32{"alpha one": {0.5, -1.25, 3}},
+		Fingerprints: map[string]string{"alpha one": "model-a"},
+	}
+	if err := st.Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := NewNotes(c, "xray").Load(ctx, "mem.den"); got == nil || got.Fingerprints["alpha one"] != "model-a" {
+		t.Fatalf("fingerprint after a load: %+v", got)
+	}
+	// The same vector under another fingerprint is one update of its cell.
+	before := *n
+	d.Fingerprints["alpha one"] = "model-b"
+	if err := st.Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	if n.update != before.update+1 {
+		t.Fatalf("a changed fingerprint must rewrite the cell: %+v -> %+v", before, *n)
+	}
+	if got, _ := NewNotes(c, "xray").Load(ctx, "mem.den"); got == nil || got.Fingerprints["alpha one"] != "model-b" {
+		t.Fatalf("a changed fingerprint was not written: %+v", got)
+	}
+}
+
+func TestRegistryOnCells_AChangedModelReEmbedsAndWritesBack(t *testing.T) {
+	ctx := context.Background()
+	c, n := fakeCluster(t)
+	log := zerologNop()
+	r1 := engine.NewRegistry(stubEmb{}, engine.EmbedFingerprint{Model: "a", Dims: 4, MaxInputChars: 8192}, 1, 0, false, log)
+	r1.SetNotesStore(NewNotes(c, "xray"))
+	got, err := r1.Remember(ctx, "mem.den", engine.Note{Text: "alpha lives in etcd", Key: "p/one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A new pod with another model of the same dimensions.
+	fpB := engine.EmbedFingerprint{Model: "b", Dims: 4, MaxInputChars: 8192}
+	r2 := engine.NewRegistry(otherEmb{}, fpB, 1, 0, false, log)
+	r2.SetNotesStore(NewNotes(c, "xray"))
+	if err := r2.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	vecOf := func() []float32 {
+		res, err := r2.ResolveByQN(ctx, got.QN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nd, _ := res.Graph.Get(got.QN)
+		return nd.Vec
+	}
+	if v := vecOf(); len(v) != 4 || v[1] != 1 {
+		t.Fatalf("the old vector must serve until it is replaced: %v", v)
+	}
+	before := *n
+	r2.EmbedStoredNotes(ctx)
+	if v := vecOf(); len(v) != 4 || v[1] != -1 {
+		t.Fatalf("the note kept the vector of the previous model: %v", v)
+	}
+	if n.update != before.update+1 {
+		t.Fatalf("one note embedded again must be one update: %+v -> %+v", before, *n)
+	}
+	var cells mcell.MemoryCellList
+	if err := c.List(ctx, &cells); err != nil || len(cells.Items) != 1 || cells.Items[0].Annotations[annVecFP] != fpB.Digest() {
+		t.Fatalf("the cell does not carry the new model's fingerprint: %v %+v", err, cells.Items)
+	}
+	if r2.EmbedStoredNotes(ctx); n.update != before.update+1 {
+		t.Fatalf("a second pass wrote again: %+v", *n)
+	}
+
+	// The next pod finds the new vectors and embeds nothing.
+	r3 := engine.NewRegistry(panicEmb{}, fpB, 1, 0, false, log)
+	r3.SetNotesStore(NewNotes(c, "xray"))
+	if err := r3.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r3.EmbedStoredNotes(ctx)
+	if _, err := r3.ResolveByQN(ctx, got.QN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegistryOnCells_ACellWithoutAFingerprintIsReEmbedded(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	// A cell as an X-Ray without vector fingerprints wrote it.
+	rel, res := note("memory/alpha.md", "alpha one")
+	d := engine.NotesData{Files: map[string]parser.Result{rel: res}, Cache: map[string][]float32{"alpha one": {9, 1, 2, 3}}}
+	if err := NewNotes(c, "xray").Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	fp := engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}
+	r := engine.NewRegistry(stubEmb{}, fp, 1, 0, false, zerologNop())
+	r.SetNotesStore(NewNotes(c, "xray"))
+	if err := r.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.EmbedStoredNotes(ctx)
+	got, err := NewNotes(c, "xray").Load(ctx, "mem.den")
+	if err != nil || got == nil || got.Fingerprints["alpha one"] != fp.Digest() || got.Cache["alpha one"][0] != float32(len("alpha one")) {
+		t.Fatalf("the cell was not embedded again with its fingerprint: %v %+v", err, got)
+	}
+}
+
+func TestRegistryOnCells_AForgetDuringABackgroundWriteBackStaysForgotten(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	// The background write-back stops at its first read of a cell until release.
+	var gate atomic.Bool
+	held, release := make(chan struct{}), make(chan struct{})
+	gated := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if gate.CompareAndSwap(true, false) {
+				close(held)
+				<-release
+			}
+			return cl.Get(ctx, key, o, opts...)
+		},
+	})
+	log := zerologNop()
+	r1 := engine.NewRegistry(stubEmb{}, engine.EmbedFingerprint{Model: "a", Dims: 4, MaxInputChars: 8192}, 1, 0, false, log)
+	r1.SetNotesStore(NewNotes(c, "xray"))
+	for key, text := range map[string]string{"p/x": "alpha stays", "p/y": "beta is forgotten"} {
+		if _, err := r1.Remember(ctx, "mem.den", engine.Note{Text: text, Key: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fpB := engine.EmbedFingerprint{Model: "b", Dims: 4, MaxInputChars: 8192}
+	r2 := engine.NewRegistry(otherEmb{}, fpB, 1, 0, false, log)
+	r2.SetNotesStore(NewNotes(gated, "xray"))
+	if err := r2.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gate.Store(true)
+	pass := make(chan struct{})
+	go func() { r2.EmbedStoredNotes(ctx); close(pass) }()
+	<-held
+	forgot := make(chan error, 1)
+	go func() { _, err := r2.ForgetKey(ctx, "mem.den", "p/y"); forgot <- err }()
+	select { // the forget may wait for the write-back; give it the chance not to
+	case err := <-forgot:
+		forgot <- err
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-pass
+	if err := <-forgot; err != nil {
+		t.Fatal(err)
+	}
+
+	r3 := engine.NewRegistry(panicEmb{}, fpB, 1, 0, false, log)
+	r3.SetNotesStore(NewNotes(c, "xray"))
+	if err := r3.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r3.ResolveMap(ctx, "mem.den")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodes := res.Graph.Stats().Nodes; nodes != 1 {
+		t.Fatalf("the forgotten note came back: %d notes", nodes)
+	}
+}
+
+// storedByKey reads the notes map back as a new pod would: key → text.
+func storedByKey(t *testing.T, c client.Client, label string) map[string]string {
+	t.Helper()
+	d, err := NewNotes(c, "xray").Load(context.Background(), label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	if d == nil {
+		return out
+	}
+	for rel, res := range d.Files {
+		out[strings.TrimSuffix(strings.TrimPrefix(rel, "memory/"), ".md")] = noteText(res)
+	}
+	return out
+}
+
+// twoReplicasOnModelB stores notes with model a, then starts two replicas on
+// one cluster with model b, so both have every note to embed again.
+func twoReplicasOnModelB(t *testing.T, c, c1, c2 client.Client, notes map[string]string) (r1, r2 *engine.Registry) {
+	t.Helper()
+	ctx := context.Background()
+	log := zerologNop()
+	r0 := engine.NewRegistry(stubEmb{}, engine.EmbedFingerprint{Model: "a", Dims: 4, MaxInputChars: 8192}, 1, 0, false, log)
+	r0.SetNotesStore(NewNotes(c, "xray"))
+	for key, text := range notes {
+		if _, err := r0.Remember(ctx, "mem.den", engine.Note{Text: text, Key: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fpB := engine.EmbedFingerprint{Model: "b", Dims: 4, MaxInputChars: 8192}
+	r1 = engine.NewRegistry(otherEmb{}, fpB, 1, 0, false, log)
+	r1.SetNotesStore(NewNotes(c1, "xray"))
+	r2 = engine.NewRegistry(otherEmb{}, fpB, 1, 0, false, log)
+	r2.SetNotesStore(NewNotes(c2, "xray"))
+	for _, r := range []*engine.Registry{r1, r2} {
+		if err := r.LoadStoredNotes(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r1, r2
+}
+
+func TestRegistryOnCells_AnotherReplicasWriteBackKeepsAForgetAndAnEdit(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	r1, r2 := twoReplicasOnModelB(t, c, c, c, map[string]string{"p/gone": "gone text", "p/edit": "old text"})
+	if _, err := r1.ForgetKey(ctx, "mem.den", "p/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r1.Remember(ctx, "mem.den", engine.Note{Text: "new text", Key: "p/edit"}); err != nil {
+		t.Fatal(err)
+	}
+	// Replica 2 still holds both notes with their old text, and new vectors.
+	r2.EmbedStoredNotes(ctx)
+	if got := storedByKey(t, c, "mem.den"); len(got) != 1 || got["p/edit"] != "new text" {
+		t.Fatalf("replica 2's write-back undid replica 1's forget or edit: %v", got)
+	}
+}
+
+func TestRegistryOnCells_AWriteAfterAnUnwrittenReEmbedKeepsAnotherReplicasEdit(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	// Replica 1's cluster calls fail while down is set, so its new vectors
+	// stay in its memory, not written.
+	var down atomic.Bool
+	fail := errors.New("api server unreachable")
+	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if down.Load() {
+				return fail
+			}
+			return cl.Get(ctx, key, o, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if down.Load() {
+				return fail
+			}
+			return cl.Update(ctx, o, opts...)
+		},
+	})
+	r1, r2 := twoReplicasOnModelB(t, c, c1, c, map[string]string{"p/a": "alpha old", "p/b": "beta old"})
+	down.Store(true)
+	r1.EmbedStoredNotes(ctx) // both notes get new vectors in replica 1's memory only
+	down.Store(false)
+	if got := storedByKey(t, c, "mem.den"); got["p/a"] != "alpha old" || got["p/b"] != "beta old" {
+		t.Fatalf("setup: %v", got)
+	}
+	if _, err := r2.Remember(ctx, "mem.den", engine.Note{Text: "beta new", Key: "p/b"}); err != nil {
+		t.Fatal(err)
+	}
+	// Replica 1 saves another note: its flush also carries p/b's new vector.
+	if _, err := r1.Remember(ctx, "mem.den", engine.Note{Text: "alpha new", Key: "p/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedByKey(t, c, "mem.den"); got["p/a"] != "alpha new" || got["p/b"] != "beta new" {
+		t.Fatalf("replica 1's flush wrote its old copy of p/b over replica 2's edit: %v", got)
+	}
+}
+
+func TestRegistryOnCells_AFirstNoteThatFailsOnceKeepsTheNotesOfAnother(t *testing.T) {
+	c, _ := fakeCluster(t)
+	var failed atomic.Bool
+	c2 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			if failed.CompareAndSwap(false, true) {
+				return errors.New("api server unreachable")
+			}
+			return cl.Create(ctx, o, opts...)
+		},
+	})
+	r1, r2 := startReplica(t, c), startReplica(t, c2)
+	save(t, r1, "p/1")
+	save(t, r1, "p/2")
+	if _, err := r2.Remember(context.Background(), "mem.t", engine.Note{Text: "note p/3", Key: "p/3"}); err == nil {
+		t.Fatal("setup: the first write of replica 2 did not fail")
+	}
+	save(t, r2, "p/4")
+	if got := storedTexts(t, c); !slices.Equal(got, []string{"note p/1", "note p/2", "note p/3", "note p/4"}) {
+		t.Fatalf("a failed first write of replica 2 cost the notes of replica 1: %v", got)
+	}
+}
+
+func TestNotes_ARetryAfterAFailedWriteKeepsAnEditMadeElsewhereMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	relA, resA := note("memory/a.md", "a old")
+	relB, resB := note("memory/b.md", "b old")
+	d := engine.NotesData{Files: map[string]parser.Result{relA: resA, relB: resB}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
+	if err := NewNotes(c, "xray").Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	// Replica 1's second update fails, whichever note it writes first.
+	var updates atomic.Int32
+	var landed atomic.Value
+	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if updates.Add(1) == 2 {
+				return errors.New("api server unreachable")
+			}
+			if err := cl.Update(ctx, o, opts...); err != nil {
+				return err
+			}
+			if landed.Load() == nil {
+				landed.Store(o.GetName())
+			}
+			return nil
+		},
+	})
+	st1, st2 := NewNotes(c1, "xray"), NewNotes(c, "xray")
+	for _, st := range []*Notes{st1, st2} {
+		if _, err := st.Load(ctx, "mem.den"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, resA1 := note(relA, "a by 1")
+	_, resB1 := note(relB, "b by 1")
+	mine := engine.NotesData{Files: map[string]parser.Result{relA: resA1, relB: resB1}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
+	if err := st1.Sync(ctx, "mem.den", mine); err == nil {
+		t.Fatal("setup: the second write did not fail")
+	}
+	// Replica 2 edits the note replica 1 wrote before it failed.
+	first, other := "a", "b"
+	theirs := engine.NotesData{Files: map[string]parser.Result{relA: resA, relB: resB}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
+	if landed.Load() == noteCellName("mem.den", relB) {
+		first, other = "b", "a"
+		_, theirs.Files[relB] = note(relB, "b by 2")
+	} else {
+		_, theirs.Files[relA] = note(relA, "a by 2")
+	}
+	if err := st2.Sync(ctx, "mem.den", theirs); err != nil {
+		t.Fatal(err)
+	}
+	if err := st1.Sync(ctx, "mem.den", mine); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedByKey(t, c, "mem.den"); got[first] != first+" by 2" || got[other] != other+" by 1" {
+		t.Fatalf("the retry wrote %s again, over an edit made elsewhere: %v", first, got)
+	}
+}
+
+func TestNotes_ANewVectorReachesOnlyACellThatHoldsTheSameNote(t *testing.T) {
+	ctx := context.Background()
+	c, n := fakeCluster(t)
+	rel, res := note("memory/alpha.md", "alpha one")
+	d := engine.NotesData{
+		Files:        map[string]parser.Result{rel: res},
+		Cache:        map[string][]float32{"alpha one": {1, 2, 3}},
+		Fingerprints: map[string]string{"alpha one": "model-a"},
+	}
+	if err := NewNotes(c, "xray").Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	st := NewNotes(c, "xray")
+	if _, err := st.Load(ctx, "mem.den"); err != nil {
+		t.Fatal(err)
+	}
+	// Its own new vector, onto a cell that holds the note: written.
+	d.Cache["alpha one"], d.Fingerprints["alpha one"] = []float32{4, 5, 6}, "model-b"
+	if err := st.Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := NewNotes(c, "xray").Load(ctx, "mem.den"); got.Fingerprints["alpha one"] != "model-b" || got.Cache["alpha one"][0] != 4 {
+		t.Fatalf("a new vector of an unchanged note was not written: %+v", got)
+	}
+	// The cell is deleted elsewhere: another new vector must not create it.
+	if err := NewNotes(c, "xray").Delete(ctx, "mem.den"); err != nil {
+		t.Fatal(err)
+	}
+	before := *n
+	d.Cache["alpha one"], d.Fingerprints["alpha one"] = []float32{7, 8, 9}, "model-c"
+	if err := st.Sync(ctx, "mem.den", d); err != nil {
+		t.Fatal(err)
+	}
+	if n.create != before.create {
+		t.Fatalf("a new vector created a cell another replica deleted: %+v -> %+v", before, *n)
+	}
+}
+
+func TestRegistryOnCells_AWriteLeavesACellWithoutAFingerprintAsItWas(t *testing.T) {
+	ctx := context.Background()
+	c, n := fakeCluster(t)
+	// A cell as 2.19.3 wrote it: no fingerprint, and its hash of the result and
+	// the vector only.
+	rel, res := note("memory/alpha.md", "alpha one")
+	vec := []float32{9, 1, 2, 3}
+	if err := NewNotes(c, "xray").Sync(ctx, "mem.den", engine.NotesData{Files: map[string]parser.Result{rel: res}, Cache: map[string][]float32{"alpha one": vec}}); err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := json.Marshal(res)
+	var cell mcell.MemoryCell
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "xray", Name: noteCellName("mem.den", rel)}, &cell); err != nil {
+		t.Fatal(err)
+	}
+	cell.Annotations[annHash] = sum(string(blob) + "\x00" + string(encodeVec(vec)))
+	if err := c.Update(ctx, &cell); err != nil {
+		t.Fatal(err)
+	}
+
+	// The new version writes another note before the old one is embedded
+	// again: the old cell is left as it is until its note has a new vector.
+	r := engine.NewRegistry(stubEmb{}, engine.EmbedFingerprint{Model: "stub", Dims: 4, MaxInputChars: 8192}, 1, 0, false, zerologNop())
+	r.SetNotesStore(NewNotes(c, "xray"))
+	if err := r.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := *n
+	if _, err := r.Remember(ctx, "mem.den", engine.Note{Text: "beta new", Key: "p/beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if n.update != before.update || n.create != before.create+1 {
+		t.Fatalf("the old cell was rewritten: %+v -> %+v", before, *n)
 	}
 }
 

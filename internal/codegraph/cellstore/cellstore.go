@@ -40,6 +40,12 @@ const (
 	annHash   = labelPrefix + "hash"
 	annMap    = labelPrefix + "map-label"
 	annRel    = labelPrefix + "rel"
+	// annVecFP is the EmbedFingerprint.Digest of the embedder that made the
+	// note's data.vec, written in the same update as the vector. It is not the
+	// memory server's embedding-fingerprint annotation (ADR-005), whose value
+	// also covers the text and the vector: a note's vector is keyed by its
+	// text already, and the registry compares this value with its own.
+	annVecFP = labelPrefix + "vec-fingerprint"
 
 	kindNote   = "note"
 	kindTenant = "x-ray-tenant"
@@ -65,12 +71,18 @@ type Notes struct {
 	ns string
 
 	mu    sync.Mutex
-	known map[string]map[string]string // map label → cell name → hash
+	known map[string]map[string]seenCell // map label → cell name → what this store last read or wrote there
 }
+
+// seenCell is what a Notes last read from a cell or wrote to it: the hash of
+// the whole cell, and the hash of the note alone, without its vector. Sync
+// tells a change of this replica's own (the note differs) from a vector
+// embedded again (only the vector differs) by the second.
+type seenCell struct{ hash, note string }
 
 // NewNotes returns a notes store in namespace ns.
 func NewNotes(c client.Client, ns string) *Notes {
-	return &Notes{c: c, ns: ns, known: map[string]map[string]string{}}
+	return &Notes{c: c, ns: ns, known: map[string]map[string]seenCell{}}
 }
 
 func (n *Notes) Close() error { return nil }
@@ -125,8 +137,8 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 	if err != nil {
 		return nil, err
 	}
-	d := &engine.NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}}
-	known := map[string]string{}
+	d := &engine.NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
+	known := map[string]seenCell{}
 	for _, c := range cells {
 		raw, ok := c.Spec.Data["result"]
 		if !ok {
@@ -142,7 +154,11 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		}
 		rel := c.Annotations[annRel]
 		d.Files[rel] = res
-		known[c.Name] = c.Annotations[annHash]
+		note, err := noteSum(res)
+		if err != nil {
+			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+		}
+		known[c.Name] = seenCell{hash: c.Annotations[annHash], note: note}
 		if v, ok := c.Spec.Data["vec"]; ok {
 			vb, err := base64.StdEncoding.DecodeString(v.Bytes)
 			if err != nil {
@@ -150,6 +166,7 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 			}
 			if text := noteText(res); text != "" {
 				d.Cache[text] = decodeVec(vb)
+				d.Fingerprints[text] = c.Annotations[annVecFP]
 			}
 		}
 	}
@@ -173,37 +190,79 @@ func noteText(r parser.Result) string {
 	return ""
 }
 
+// noteSum is the hash of a note without its vector, as Sync writes the note:
+// a result read back is marshalled again, so the two compare equal.
+func noteSum(res parser.Result) (string, error) {
+	blob, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return sum(string(blob)), nil
+}
+
+// Sync writes the notes of d that differ from what this store last read or
+// wrote. Replicas share the cells and each holds its own copy of the notes,
+// so it writes as is only a change of this replica's own: a note whose text
+// or attributes differ, a new note, a note gone from d. A note whose only
+// change is its vector, embedded again for another model, gets just the
+// vector and its fingerprint, and only while its cell still holds the same
+// note; a cell another replica deleted or changed keeps what it holds. Then
+// no note another replica forgot comes back and none of its edits is undone
+// (docs/tla/NotesStore.tla, variant guard-every-flush).
 func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) error {
 	n.mu.Lock()
 	known := n.known[label] // nil when never loaded: what is stored is not this process's to remove
 	n.mu.Unlock()
 	// Every cell this call may have written is known from then on, also when it
-	// fails on the way: a later one removes what it no longer holds.
-	held := make(map[string]string, len(d.Files))
+	// fails on the way: a later one removes what it no longer holds, and does not
+	// write again what already landed.
+	held := make(map[string]seenCell, len(d.Files))
 	maps.Copy(held, known)
 	defer func() {
 		n.mu.Lock()
 		n.known[label] = held
 		n.mu.Unlock()
 	}()
-	next := make(map[string]string, len(d.Files))
+	next := make(map[string]struct{}, len(d.Files))
 	for rel, res := range d.Files {
 		blob, err := json.Marshal(res)
 		if err != nil {
 			return fmt.Errorf("note %s/%s: %w", label, rel, err)
 		}
-		vec := d.Cache[noteText(res)]
+		text := noteText(res)
+		vec, fp := d.Cache[text], ""
+		if len(vec) > 0 {
+			fp = d.Fingerprints[text]
+		}
 		h := sum(string(blob) + "\x00" + string(encodeVec(vec)))
+		if fp != "" { // a cell without one keeps the hash older versions gave it
+			h = sum(string(blob) + "\x00" + string(encodeVec(vec)) + "\x00" + fp)
+		}
 		name := noteCellName(label, rel)
-		next[name] = h
-		if known[name] == h {
+		note := sum(string(blob))
+		next[name] = struct{}{}
+		seen, had := known[name]
+		if had && seen.hash == h {
 			continue
+		}
+		if had && seen.note == note { // only the vector changed
+			// On an error the cell keeps what it held here, so a later call
+			// writes the vector again, by the same rule.
+			if err := n.setVector(ctx, name, note, h, vec, fp); err != nil {
+				return err
+			}
+			held[name] = seenCell{hash: h, note: note}
+			continue
+		}
+		ann := map[string]string{annHash: h, annMap: label, annRel: rel}
+		if fp != "" {
+			ann[annVecFP] = fp
 		}
 		cell := &mcell.MemoryCell{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name, Namespace: n.ns,
 				Labels:      map[string]string{labelKind: "notes", labelMap: sum(label)[:32]},
-				Annotations: map[string]string{annHash: h, annMap: label, annRel: rel},
+				Annotations: ann,
 			},
 			Spec: mcell.MemoryCellSpec{
 				ID: name, Kind: kindNote, Scope: "private", Subject: label,
@@ -215,11 +274,11 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		if len(vec) > 0 {
 			cell.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
 		}
-		held[name] = "" // a write can land and still report an error
+		held[name] = seenCell{} // a write can land and still report an error: the next call writes it as is again
 		if err := n.upsert(ctx, cell); err != nil {
 			return err
 		}
-		held[name] = h
+		held[name] = seenCell{hash: h, note: note}
 	}
 	for name := range known {
 		if _, ok := next[name]; !ok {
@@ -245,6 +304,55 @@ func (n *Notes) Delete(ctx context.Context, label string) error {
 	n.mu.Lock()
 	delete(n.known, label)
 	n.mu.Unlock()
+	return nil
+}
+
+// setVector writes a note's vector, its fingerprint and the cell's hash, and
+// nothing else, to the cell name, and only while the cell holds the note whose
+// hash is note. A cell that is gone, holds another note, or changed between
+// the read and the update (its resource version) is left as it is. It never
+// creates a cell.
+func (n *Notes) setVector(ctx context.Context, name, note, h string, vec []float32, fp string) error {
+	var cur mcell.MemoryCell
+	err := n.c.Get(ctx, client.ObjectKey{Namespace: n.ns, Name: name}, &cur)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	raw, ok := cur.Spec.Data["result"]
+	if !ok {
+		return nil
+	}
+	b, err := base64.StdEncoding.DecodeString(raw.Bytes)
+	if err != nil {
+		return nil // not a note this store can read: leave it
+	}
+	var res parser.Result
+	if json.Unmarshal(b, &res) != nil {
+		return nil
+	}
+	if held, err := noteSum(res); err != nil || held != note {
+		return nil
+	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	cur.Annotations[annHash] = h
+	if fp != "" {
+		cur.Annotations[annVecFP] = fp
+	} else {
+		delete(cur.Annotations, annVecFP)
+	}
+	if len(vec) > 0 {
+		cur.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
+	} else {
+		delete(cur.Spec.Data, "vec")
+	}
+	if err := n.c.Update(ctx, &cur); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+		return err
+	}
 	return nil
 }
 
