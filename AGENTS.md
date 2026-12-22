@@ -1,43 +1,19 @@
-# Repository Guidelines
+# X-Ray
 
-## Project Structure & Module Organization
-- `cmd/xray/`: Go entrypoint (the memory server and `xray graph`).
-- `internal/xray/`: core runtime modules (HTTP server, memory, voice, auth, SSE hub, MCP server).
-- `pkg/memstore/index/`, `internal/config/`, `internal/observability/`: supporting packages.
-- `api/v1/` + `config/crd/`: Kubernetes CRD types and generated manifests.
-- `charts/xray/` and `deploy/`: Helm chart and deployment manifests.
-- `docs/adr/`: architecture decisions; read before changing core behavior.
+Agentic memory and code-graph server (Go), web UI in `ui/` embedded in the binary.
+Architecture and flags: `docs/agent-notes.md`; decisions: `docs/adr/`.
 
-## Build, Test, and Development Commands
-- `make run`: run backend locally on `:8080`.
-- `make build`: compile `bin/xray` with the web UI (`ui/`, built by `make ui`, Node 22) embedded; `make build UI=0` builds the API alone.
-- `make test`: run Go test suite (`go test ./...`).
-- `make lint`: enforce formatting (`gofmt -l`) and run `go vet`.
-- `make fmt`: apply `gofmt -w` across Go files.
+## Rules
 
-## Coding Style & Naming Conventions
-- Go: standard `gofmt` formatting (tabs), idiomatic package layout, lowercase package names.
-- Keep modules focused by domain (`voice.go`, `memory.go`, `mcpserver.go`) and place tests next to code (`*_test.go`).
+- Before commit: `make fmt`, `make lint`, `make test`; `make ui-test` for UI changes.
+- Conventional commits. Code, CHANGELOG.md and ADR/todo updates go in one commit.
+- Never commit secrets.
+- An ADR is Implemented only in the commit that does it: set status, commit and
+  todo link in the ADR, the todo, and both `README.md` indexes, with test names.
 
-## Testing Guidelines
-- Primary tests are Go unit/integration tests under `internal/**` and `pkg/memstore/index/**`.
-- Name tests with clear behavior scope (`TestXxx` with subtests where useful).
-- Run `make test` before opening a PR; add tests for changed behavior, especially API, memory, and voice flows.
+## Memory: X-Ray
 
-## Commit & Pull Request Guidelines
-- Follow conventional commit prefixes used in history: `feat:`, `fix:`, `docs:`, `chore:`.
-- Keep commits scoped and descriptive (e.g., `fix: initialize MCP client before tool listing`).
-- PRs should include: purpose, key changes, test evidence (command output summary), and linked issue/ticket.
-- The web UI lives in `ui/` and is embedded in the binary: UI changes belong here, with `make ui-test` run before committing.
-- Code change + CHANGELOG.md entry + ADR/todo updates must all land in a single commit — never split them.
-
-## ADR & Todo Completion
-When an ADR is fully implemented, do all of the following in the same commit as the code:
-1. Update the ADR header: `**Status:** Implemented`, `**Commit:** <short-hash>`, `**Todo:** [<slug>](../todo/<slug>.md)` (if a todo file exists).
-2. If a matching `docs/todo/` file exists, add `**Status:** Done — ADR-<N>, commit <short-hash>` at the top.
-3. Update `docs/adr/README.md`: set status, commit, link the Todo column, and add test function names in the Tests column.
-4. Update `docs/todo/README.md`: set status, commit ref, and test function names in the Tests column.
-
-## Security & Configuration Tips
-- Never commit secrets; use env vars or Kubernetes Secrets (`--mobile-users-secret`, `--mcp-token-secret`).
-- For local auth/tool work, use temporary tokens via environment variables, not hardcoded values.
+X-Ray (MCP) is the memory. Before answering or changing unread code, use `recall`
+(past decisions), `search_graph` and `search_graph_docs` with `map: "xray"`.
+After editing a file, call `update_code_graph`. Save lessons with `remember`,
+not in this file. Without X-Ray, say so and read the files.
