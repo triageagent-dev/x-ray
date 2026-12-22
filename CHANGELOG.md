@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.19.2] - 2026-12-22
+
 ### Changed
 - The cell index refuses a vector whose length differs from its partition's rows. The callers already check the length, so nothing changes for them (`pkg/memstore/index`, `TestSubjectIndex_RefusesAVectorItsBlockCannotHold`).
 
