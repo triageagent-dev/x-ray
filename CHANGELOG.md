@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.19.1] - 2026-12-22
+
 ### Changed
 - **Grouping near-duplicate notes splits each note into words once.** Every comparison split both notes again, and most of the time of a search that returned a full list went there. 40 notes of 60 words, all different: 22 ms before, 2 ms now (`pkg/memstore`, `TestClusterNearDuplicates_SplitsEachItemOnce`, `BenchmarkClusterNearDuplicates`).
 - **`get_graph_impact` says how to ask for callers only.** Its description starts with `direction=callers` and `exclude_tests=true`, and a long reply that mixes callers and callees points at them. The defaults are the same. The voice tool of that name takes both arguments too (`TestImpactResult_ALongMixedReplyPointsAtCallers`, `TestVoiceImpact_TakesDirectionAndExcludeTests`).
