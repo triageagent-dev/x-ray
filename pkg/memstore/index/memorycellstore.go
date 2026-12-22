@@ -217,8 +217,12 @@ func (s *CellStore) QueryEmbedCacheStats() QueryEmbedCacheStats {
 }
 
 // checkDim sets the store dimension from vec when it is unknown, else reports
-// whether vec has it, logging a mismatch.
+// whether vec has it, logging a mismatch. An empty vector has none.
 func (s *CellStore) checkDim(id string, vec []float32) bool {
+	if len(vec) == 0 {
+		s.logger.Warn().Str("id", id).Msg("memory cell store: empty embedding, rejecting insert")
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dim == 0 {
@@ -393,8 +397,10 @@ func (s *CellStore) SearchTimed(ctx context.Context, query string, topK int, kin
 // SearchScoped is SearchTimed over the partitions scope accepts, and the cells of
 // no partition and the shared ones, which it always reads. Another partition's
 // cells are not looked at. keep, when set, further decides cell by cell: it is
-// asked before a cell takes one of the topK places (all, when topK is not positive), so a cell the caller may not
-// have never costs it one it may. Neither may call the store.
+// asked before a cell takes one of the topK places (all, when topK is not
+// positive), so a cell the caller may not have never costs it one it may. Both
+// are asked under the index's read lock: neither may call the store, nor wait for
+// a lock that is held while a cell is written.
 func (s *CellStore) SearchScoped(ctx context.Context, query string, topK int, kindFilter string, scope func(partition string) bool, keep func(IndexEntry) bool) ([]CellSearchResult, SearchTiming, error) {
 	embedStart := time.Now()
 	embedding, err := s.embedQuery(ctx, query)
@@ -442,6 +448,12 @@ func newScan(topK int, kind string, keep func(IndexEntry) bool) scan {
 // SearchSubject searches within the given subject's index and merges results
 // from the global (empty subject) index, returning top-k by score.
 func (s *CellStore) SearchSubject(ctx context.Context, query, subject string, topK int, kindFilter string) ([]CellSearchResult, error) {
+	return s.SearchSubjectScoped(ctx, query, subject, topK, kindFilter, nil, nil)
+}
+
+// SearchSubjectScoped is SearchSubject limited by scope and keep, which mean what
+// they do for SearchScoped.
+func (s *CellStore) SearchSubjectScoped(ctx context.Context, query, subject string, topK int, kindFilter string, scope func(partition string) bool, keep func(IndexEntry) bool) ([]CellSearchResult, error) {
 	embedStart := time.Now()
 	embedding, err := s.embedQuery(ctx, query)
 	timing := SearchTiming{Embed: time.Since(embedStart)}
@@ -457,12 +469,13 @@ func (s *CellStore) SearchSubject(ctx context.Context, query, subject string, to
 	globalIdx := s.subjects[""]
 	s.mu.RUnlock()
 
+	sc := newScan(topK, kindFilter, keep)
 	var results []CellSearchResult
 	if subjectIdx != nil {
-		results = append(results, subjectIdx.search(embedding, topK, kindFilter)...)
+		results = append(results, subjectIdx.searchScoped(embedding, scope, sc)...)
 	}
 	if globalIdx != nil && subject != "" {
-		results = append(results, globalIdx.search(embedding, topK, kindFilter)...)
+		results = append(results, globalIdx.searchScoped(embedding, scope, sc)...)
 	}
 
 	timing.Index = time.Since(indexStart)

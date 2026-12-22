@@ -30,6 +30,10 @@ type SearchConfig struct {
 	// ones; Visible still decides on every cell. It must accept every partition
 	// Visible could let through. Nil reads every index, as a search for
 	// PartitionAll does.
+	//
+	// SamePartition and DocVisible are asked while the vector index is locked for
+	// reading: they must not call it, nor wait for a lock that is held while a
+	// cell is written to it.
 	SamePartition func(cell, partition string) bool
 	// Hydrate reads a cell the store does not hold (kinds the host keeps out of
 	// the working set) from where it lives.
@@ -404,7 +408,7 @@ func (s *Searcher) hybridSearch(ctx context.Context, query, kind, subject, parti
 	var err error
 	if s.cfg.SubjectRouting && subject != "" {
 		tctx := xindex.WithTimingSink(ctx, func(t xindex.SearchTiming) { timing = t })
-		semResults, err = cellStore.SearchSubject(tctx, query, subject, fetchLimit, kind)
+		semResults, err = cellStore.SearchSubjectScoped(tctx, query, subject, fetchLimit, kind, scope, s.docKeep(partition))
 	} else {
 		semResults, timing, err = cellStore.SearchScoped(ctx, query, fetchLimit, kind, scope, s.docKeep(partition))
 	}

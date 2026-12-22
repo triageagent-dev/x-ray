@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -701,6 +702,9 @@ func (s *Store) AddLink(fromID string, link memoryv1.ThoughtLink) bool {
 		s.mu.Unlock()
 		return false
 	}
+	// A search reads the links of the items it was given without the lock, so they
+	// are never changed in place.
+	item.Links = slices.Clone(item.Links)
 	// Replace a link with the same ToID+Relation; exempt from the cap since the
 	// slice does not grow.
 	replaced := false
@@ -1624,8 +1628,9 @@ func (s *Store) LenLocked() int { return len(s.cells) }
 // Mutate applies fn to the item with id under the lock. When fn reports a
 // change the item's UpdatedAt is stamped and the host told to rebuild what it
 // derives. It reports whether the item exists. For a host-owned amendment of a
-// single field (an item's evidence refs or tags); lexical
-// fields must not be changed through it.
+// single field, such as an item's evidence refs or its tags; the item is indexed
+// again, since its tags say which partition it is in. fn must put a new slice in
+// place of one it changes.
 func (s *Store) Mutate(id string, fn func(item *Item) (changed bool)) (found bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1635,7 +1640,9 @@ func (s *Store) Mutate(id string, fn func(item *Item) (changed bool)) (found boo
 	}
 	if fn(&item) {
 		item.UpdatedAt = metav1.NewTime(time.Now())
+		s.buildCache(&item)
 		s.cells[id] = item
+		s.indexLocked(item)
 		s.dirty()
 		s.signal()
 	}
@@ -1706,6 +1713,7 @@ func (s *Store) exactMatches(query, kind, subject string, scope func(partition s
 	if q == "" {
 		return nil
 	}
+	scope = s.settled(scope)
 	s.mu.RLock()
 	var out []Item
 	for _, p := range s.lex.in(scope) {

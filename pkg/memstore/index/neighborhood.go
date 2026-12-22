@@ -39,7 +39,7 @@ func cosineSim(a, b []float32) float32 {
 		na += float64(a[i]) * float64(a[i])
 		nb += float64(b[i]) * float64(b[i])
 	}
-	if na == 0 || nb == 0 {
+	if !(na > 0) || !(nb > 0) { // no direction; a stored one is NaN, see normalize
 		return 0
 	}
 	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))

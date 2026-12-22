@@ -152,6 +152,24 @@ func (l *lexSet) in(scope func(partition string) bool) []*lexPart {
 	return out
 }
 
+// settled is scope with its answers for the partitions the store has now, so the
+// host's function is asked without the store's lock, which the host may share.
+func (s *Store) settled(scope func(partition string) bool) func(partition string) bool {
+	if scope == nil {
+		return nil
+	}
+	s.mu.RLock()
+	in := make(map[string]bool, len(s.lex.parts))
+	for key := range s.lex.parts {
+		in[key] = false
+	}
+	s.mu.RUnlock()
+	for key := range in {
+		in[key] = key == "" || scope(key)
+	}
+	return func(partition string) bool { return in[partition] }
+}
+
 // lexQuery is one lexical search.
 type lexQuery struct {
 	userHash, query, kind, subject string
@@ -179,10 +197,14 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 			(lq.subject == "" || strings.EqualFold(it.Subject, lq.subject))
 	}
 
+	scope := s.settled(lq.scope)
 	s.mu.RLock()
-	var parts []*lexPart
-	if !lq.ownOnly {
-		parts = s.lex.in(lq.scope)
+	// How rare a word is comes from every part read; a search for a person's own
+	// items takes its candidates from none of them.
+	known := s.lex.in(scope)
+	parts := known
+	if lq.ownOnly {
+		parts = nil
 	}
 	// Private items are in no index and are candidates only for their owner. A
 	// search that names no caller never sees one.
@@ -204,7 +226,7 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 	// searched and not the candidates found in it (see tokenWeights).
 	weights = tokenWeightsFunc(toks, corpus, func(t string) int {
 		df := 0
-		for _, p := range parts {
+		for _, p := range known {
 			df += p.vocab.wordDocFreq(t)
 		}
 		return df
@@ -229,16 +251,7 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 			s.mu.RUnlock()
 		}
 	}
-	cands := make([]Item, 0, len(ids)+len(own))
-	s.mu.RLock()
-	for _, id := range ids {
-		// An item can have gone, or become private, since the vocabulary was read.
-		if it, ok := s.cells[id]; ok && !IsPrivateItem(it) && wanted(it) {
-			cands = append(cands, it)
-		}
-	}
-	s.mu.RUnlock()
-	cands = append(cands, own...)
+	cands := s.candidates(ids, own, scope, wanted)
 	if lq.keep != nil {
 		kept := cands[:0]
 		for _, it := range cands {
@@ -266,6 +279,33 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 	}
 	s.mu.RUnlock()
 	return items, trigramHit, toks, weights
+}
+
+// candidates is the items of ids as they are now, then own. An item can have
+// gone, moved to another partition or become private since its part was read: it
+// is taken once, and only from where the search may read.
+func (s *Store) candidates(ids []string, own []Item, scope func(partition string) bool, wanted func(Item) bool) []Item {
+	out := make([]Item, 0, len(ids)+len(own))
+	seen := make(map[string]struct{}, len(ids)+len(own))
+	for _, it := range own {
+		seen[it.ID] = struct{}{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		home, ok := s.lex.home[id]
+		if !ok || home != "" && scope != nil && !scope(home) {
+			continue
+		}
+		if it, ok := s.cells[id]; ok && !IsPrivateItem(it) && wanted(it) {
+			out = append(out, it)
+		}
+	}
+	return append(out, own...)
 }
 
 // eligibleLocked is how many of a part's items a search for kind and subject
