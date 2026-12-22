@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"sort"
@@ -194,6 +195,22 @@ func TestSearch_DuringAnUpdate(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// The unrolled cosine is the textbook one at every length, the odd ones included.
+func TestCosine_MatchesTheDefinition(t *testing.T) {
+	for n := 1; n <= 20; n++ {
+		a, b := randEmbedder{n}.vec("a"), randEmbedder{n}.vec("b")
+		var dot, na, nb float64
+		for i := range a {
+			dot += float64(a[i]) * float64(b[i])
+			na += float64(a[i]) * float64(a[i])
+			nb += float64(b[i]) * float64(b[i])
+		}
+		if want, got := dot/math.Sqrt(na*nb), float64(cosine(a, b)); math.Abs(want-got) > 1e-6 {
+			t.Errorf("%d dimensions: got %v, want %v", n, got, want)
+		}
+	}
 }
 
 func benchNodes() []parser.NodeInfo {

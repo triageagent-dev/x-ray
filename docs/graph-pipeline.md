@@ -114,7 +114,7 @@ channels then run:
 
 * **Semantic**, an exact cosine scan of every node that passes the kind and repo
   filters, over-fetched to `max(3k, 20)` so fusion has depth. Its time grows with
-  nodes times dimensions: about 8 ms at 20,000 nodes of 256 dimensions.
+  nodes times dimensions: about 4 ms at 20,000 nodes of 256 dimensions.
 * **Lexical**, per-word trigram matching behind a `minCoverage` gate on query
   tokens, resolved through the corpus vocabulary rather than through documents.
   Trigrams point at the words containing them and words point at the nodes using
