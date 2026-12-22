@@ -612,14 +612,14 @@
     <div class="shead">
       <span class="ord">04</span>
       <h2>The .gob.gz snapshot</h2>
-      <span class="owner">internal/engine/snapshot.go<br>hnswcodec.go</span>
+      <span class="owner">internal/engine/snapshot.go</span>
     </div>
     <div class="prose">
       <p>
         A <strong>gob</strong> is Go's own binary serialization format, the language's equivalent of a
         pickle: compact, self-describing about types, and much faster to read than JSON. A map's snapshot is
         one gzipped gob file, <code>&lt;label&gt;.graph.gob.gz</code>, and it is the whole point of the
-        design: it carries the parsed graph <em>and</em> every vector <em>and</em> the built search index, so
+        design: it carries the parsed graph <em>and</em> every vector, so
         loading it is neither a parse nor an embed pass.
       </p>
       <p>
@@ -633,8 +633,7 @@
       <table>
         <caption>
           <code>Meta</code> is opaque: attributes X-Ray round-trips for other tools and never reads
-          itself. <code>HNSW</code> is additive, an older snapshot without it simply decodes as absent and the
-          index is rebuilt on load.
+          itself. An older snapshot also carries a vector index, which is ignored.
         </caption>
         <thead><tr><th>Value</th><th>When it is read</th><th>What it holds</th></tr></thead>
         <tbody>
@@ -644,7 +643,7 @@
           </tr>
           <tr>
             <td>Body</td><td>on the map's first hit</td>
-            <td class="mono">Files (parsed nodes + edges, per path) · Cache (nodeText &#8594; vector) · HNSW (the built index) · Meta</td>
+            <td class="mono">Files (parsed nodes + edges, per path) · Cache (nodeText &#8594; vector) · Meta</td>
           </tr>
         </tbody>
       </table>
@@ -675,12 +674,11 @@ xray graph serve-snapshots -snapshot-dir ~/.xray-maps -addr :8084</pre>
         </p>
       </div>
       <div>
-        <h3>Why the index ships inside</h3>
+        <h3>Why the vectors ship inside</h3>
         <p>
-          The search index (HNSW, a navigable graph of vectors, so a query visits a few hundred neighbours
-          instead of scoring all of them) is expensive to build and cheap to read. Rebuilding it on load costs
-          seconds for a few thousand nodes, and it recurs on every restart and after every idle eviction.
-          Carrying it in the file turns that into a read.
+          Embedding every node is the expensive part, so the file carries the result. There is no search
+          index beside them: a query is compared with every vector, a few milliseconds at 20,000 nodes, and
+          an edited file costs only the nodes it changed.
         </p>
       </div>
     </div>
@@ -739,9 +737,9 @@ xray graph serve-snapshots -snapshot-dir ~/.xray-maps -addr :8084</pre>
       </p>
       <ul class="tight">
         <li>
-          <strong>Semantic.</strong> The query vector walks the HNSW index for nearest neighbours by cosine
-          distance. It deliberately over-fetches, because kind and repo filters are applied <em>after</em> the
-          fetch and would otherwise thin the list below what you asked for.
+          <strong>Semantic.</strong> The query vector is compared by cosine with every node that passes the kind
+          and repo filters, so the nearest ones are never missed. It fetches more than you asked for, to give
+          the merge depth.
         </li>
         <li>
           <strong>Lexical.</strong> Per-word trigram postings, plain keyword matching. It exists because an

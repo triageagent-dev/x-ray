@@ -48,7 +48,6 @@ func TestSearchNamedNodeWinsOverSemanticNeighbour(t *testing.T) {
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	ix.SetBruteForce(true) // deterministic semantic order
 
 	hits, err := ix.Search(context.Background(), "ravenlock", nil, "", Select{}, 5)
 	if err != nil {
@@ -87,7 +86,6 @@ func TestSearchStampsFusedOnSemanticOnlyPath(t *testing.T) {
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	ix.SetBruteForce(true)
 	// "what is it" is entirely stopwords, so the lexical channel abstains.
 	hits, err := ix.Search(context.Background(), "what is it", nil, "", Select{}, 3)
 	if err != nil {
@@ -115,8 +113,8 @@ func TestTitleIndexRetractsOnReindex(t *testing.T) {
 	if got := idx.exactTitle(normalizeQuery("ravenlock2")); len(got) != 1 || got[0] != "n1" {
 		t.Errorf("exactTitle after reindex = %v, want [n1]", got)
 	}
-	idx.reset()
+	idx.sync(nil, nil)
 	if got := idx.exactTitle(normalizeQuery("ravenlock2")); len(got) != 0 {
-		t.Errorf("reset did not clear the title index: %v", got)
+		t.Errorf("an empty sync did not clear the title index: %v", got)
 	}
 }

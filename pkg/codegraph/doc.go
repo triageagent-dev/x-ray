@@ -4,7 +4,7 @@
 // symbols, call edges, imports and document sections, embeds every node, and
 // answers structural questions: where something is implemented, who calls it,
 // what a change reaches, how risky it is. It is the engine the xray server and
-// "xray graph" command use: Tree-sitter for parsing, an HNSW index and a
+// "xray graph" command use: Tree-sitter for parsing, a vector index and a
 // trigram index for search, fused by reciprocal rank.
 //
 //	emb, _ := codegraph.NewEmbeddings(ctx, "http://localhost:8090", "nomic", 256, 8192)

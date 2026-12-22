@@ -6,7 +6,7 @@ package engine
 // after an idle TTL (its tiny routing vector stays resident so it can be revived).
 //
 // There is no merged graph: each project's *graph.Graph + *index.Index (with its
-// own HNSW + embedding cache) is independent, so search ranking never bleeds
+// own vectors + embedding cache) is independent, so search ranking never bleeds
 // across projects and a project's whole footprint drops in one eviction.
 
 import (
@@ -49,7 +49,7 @@ type projectEntry struct {
 	encrypted bool
 
 	mu          sync.RWMutex
-	ixr         *Indexer // nil when evicted; holds THIS project's own graph+index+HNSW
+	ixr         *Indexer // nil when evicted; holds THIS project's own graph+index
 	loaded      bool
 	dirty       bool // in-memory graph has edits not yet flushed to the snapshot
 	notesOnly   bool // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
@@ -960,8 +960,15 @@ func (r *Registry) WatchDir(ctx context.Context, dir string) error {
 				if !isSnapshotFile(ev.Name) {
 					continue
 				}
+				// A file replaced by another is a change, not a removal, though
+				// kqueue reports the old one's end first.
+				gone := false
+				if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+					_, err := os.Stat(ev.Name)
+					gone = err != nil
+				}
 				switch {
-				case ev.Op&(fsnotify.Create|fsnotify.Write) != 0:
+				case !gone && ev.Op != fsnotify.Chmod:
 					path := ev.Name
 					if t, exists := timers[path]; exists {
 						t.Reset(watchDebounce)
@@ -975,7 +982,7 @@ func (r *Registry) WatchDir(ctx context.Context, dir string) error {
 						case <-ctx.Done():
 						}
 					})
-				case ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0:
+				case gone:
 					if t, exists := timers[ev.Name]; exists {
 						t.Stop()
 						delete(timers, ev.Name)

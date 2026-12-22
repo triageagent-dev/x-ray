@@ -4,7 +4,7 @@
 
 ## Overview
 
-**X-Ray** is an agentic memory substrate for local and Kubernetes-native use, written in Go. It keeps authored memory (typed items, `MemoryCell` objects in a cluster) and derived memory (a code graph, `xray graph`), and searches both by keyword and by meaning (HNSW). The binary has two servers:
+**X-Ray** is an agentic memory substrate for local and Kubernetes-native use, written in Go. It keeps authored memory (typed items, `MemoryCell` objects in a cluster) and derived memory (a code graph, `xray graph`), and searches both by keyword and by meaning (exact cosine). The binary has two servers:
 
 - **`xray serve`, the memory server** (`cmd/xray/main.go`, `internal/xray/`): MCP, REST `/v1`, server-sent events and Gemini Live voice, with GitHub, Entra or Google sign-in and OAuth 2.1 for MCP. The Helm chart runs it by default.
 - **`xray graph serve-snapshots`, the tenant memory server** (`cmd/xray/graph_servesnapshots.go`, `internal/codegraph/`): code maps plus one private memory per tenant (`mem.<tenant>` at `/mcp/t/<tenant>`), with notes, tenants and agents in SQLite (`-store-path`) or `MemoryCell`s (`-store cells`). Locally on loopback the path names the tenant and no token is asked; with `-require-token` every route needs an agent token (only its hash is stored) and a browser signs in at `/login` (ADR-069, ADR-070, ADR-071). No voice, no REST, no OAuth.
@@ -244,7 +244,6 @@ make version           # Show computed version string
 **Backend:**
 - `github.com/danielgtaylor/huma/v2`: REST API framework with OpenAPI
 - `github.com/mark3labs/mcp-go`: MCP (Model Context Protocol) server
-- `github.com/fogfish/hnsw`: HNSW vector indexing (code graph)
 - `github.com/rs/zerolog`: Structured logging
 - `google.golang.org/genai`: Vertex AI embeddings + Gemini Live voice
 - `github.com/gorilla/websocket`: WebSocket for voice sessions

@@ -40,7 +40,7 @@ store.Upsert(ctx, xray.Write{
 store.Refute(ctx, wrongID, "the spikes predate the cache", nil, xray.WithSubject("my-agent"))
 ```
 
-The store is the one the server runs. Typed items, a keyword and trigram index, an HNSW index when you give it embeddings, merging of a restated fact on write, recall shaping, and provenance. Two behaviours matter to an agent author:
+The store is the one the server runs. Typed items, a keyword and trigram index, a vector index when you give it embeddings, merging of a restated fact on write, recall shaping, and provenance. Two behaviours matter to an agent author:
 
 - **Origin.** Every item carries who wrote it. A store opened with `WithOrigin(xray.OriginHuman)` holds what a person told the agent, and a derived write never replaces such an item. Show the origin to the model and tell it that human items outrank derived ones.
 - **Evidence.** An item saved with `EvidenceRefs` is retired when any item it cites is refuted. Passing the ids the model was shown costs nothing and makes corrections propagate.

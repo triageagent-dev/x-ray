@@ -20,7 +20,7 @@ Data crosses three boundaries: from clients into the HTTP and MCP servers, from 
 
 | Component | Role |
 |---|---|
-| HNSW | Nearest-neighbour search over embeddings. The memory store keeps one index per subject over its cells, rebuilt from the cells on restart without calling the embedder. Each map carries its own index inside its snapshot. Without an embedding endpoint both fall back to keyword search |
+| Semantic search | Nearest-neighbour search over embeddings. Exact: a query is compared with every candidate, so a change costs no index rebuild. The memory store reads the vectors from its cells on restart without calling the embedder. Each map carries its own inside its snapshot. Without an embedding endpoint both fall back to keyword search |
 | Tree-sitter | The parser behind the code graph: Go with resolved call, import and inherit edges, ten more languages through a generic extractor. The grammars are C and link into the CGO build, which is why only that build parses ([Code graph](#code-graph)) |
 | Kubernetes | `MemoryCell` custom resources are the store: etcd persists, replicates and audits them |
 | MCP | The agent interface to both kinds of memory, over streamable HTTP with OAuth 2.1 or a shared secret |
@@ -118,7 +118,7 @@ Kubernetes holds authored memory. The in-memory indexes are a cache of it and ar
 |---|---|---|
 | Authored items | A `MemoryCell` per item, written by the server when it has a cluster client | Read back from the cache. Nothing is lost |
 | Embeddings | The cell's `spec.embedding` | Reused. The index is rebuilt without calling the embedding endpoint again |
-| Keyword, trigram and HNSW indexes | Process memory | Rebuilt from the cells at start |
+| Keyword, trigram and vector indexes | Process memory | Rebuilt from the cells at start |
 | Items written with no cluster client | Process memory | Lost |
 | Sign-in sessions | Cells, with token hashes keyed by a secret shared across replicas | Survive |
 | MCP OAuth clients | Cells | Survive |
@@ -128,7 +128,7 @@ Kubernetes holds authored memory. The in-memory indexes are a cache of it and ar
 
 ### Gob snapshots
 
-A map is a pre-built graph saved as `<name>.graph.gob.gz` with its HNSW index. Loading a map embeds nothing in the pod. A snapshot reaches the server by one of three routes:
+A map is a pre-built graph saved as `<name>.graph.gob.gz` with its vectors. Loading a map embeds nothing in the pod. A snapshot reaches the server by one of three routes:
 
 - **A file.** A snapshot in the directory named by `--mental-maps-dir`. The server walks it and loads every snapshot it finds, and watches it for new files.
 - **Carried in a cell.** A cell holds the gob in `data.graph`. The cell syncer decodes it and registers the map, and skips the work when the bytes are unchanged.
@@ -148,7 +148,7 @@ The score is a bonus for the whole query in the title, a graded match per token 
 
 ### Semantic rank
 
-The query is embedded and compared to the HNSW index by cosine similarity. The default model is `gemini-embedding-001` at 128 dimensions, from Vertex AI (`--gcp-project`) or any OpenAI-compatible endpoint (`--embedding-endpoint`; for one that checks credentials, `EMBEDDING_API_KEY` is sent as `Authorization: Bearer`, and `EMBEDDING_HEADERS` adds any other headers as `name=value,name=value` with percent-encoded values, the format of `OTEL_EXPORTER_OTLP_HEADERS`, e.g. `x-litellm-api-key=sk-…`; both go to that origin only, never to a redirect target; a malformed value or a header that would break the request is refused when the embedder is built: `xray graph` commands exit, `xray serve` logs it and runs without semantic memory and, with `--mental-maps-dir`, without the code-graph tools; a non-200 response body or the error object of a 200, quoted in an error, has the credentials masked and is cut to 512 bytes on a character boundary, and a failed request's error shows the endpoint without userinfo or query; Vertex AI mode ignores both with a warning). Input is cut to 8000 bytes unless `--embedding-max-input-chars` says otherwise. That is a bound, not a fit: bytes per token vary with the text, and a dense input under it can still exceed the model's window. `--embedding-max-input-tokens` is the window (0, the default, means unknown; nomic-embed-text-v2-moe reads 512): an input over it is cut, when it is sent, to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp `POST /tokenize`), because llama.cpp refuses an over-window input instead of truncating it. Text with fewer bytes than the window is never counted. When the endpoint cannot count (an OpenAI-compatible gateway with no `/tokenize`, or a failing tokenizer), the byte-capped text is sent with a warning and the server's answer decides; a 404 or 405 from `/tokenize` turns counting off for the life of the process. Vertex AI truncates on its side and ignores the flag. `--semantic-score-gap` drops results more than a given cosine gap below the top hit.
+The query is embedded and compared with the stored vectors by cosine similarity. The default model is `gemini-embedding-001` at 128 dimensions, from Vertex AI (`--gcp-project`) or any OpenAI-compatible endpoint (`--embedding-endpoint`; for one that checks credentials, `EMBEDDING_API_KEY` is sent as `Authorization: Bearer`, and `EMBEDDING_HEADERS` adds any other headers as `name=value,name=value` with percent-encoded values, the format of `OTEL_EXPORTER_OTLP_HEADERS`, e.g. `x-litellm-api-key=sk-…`; both go to that origin only, never to a redirect target; a malformed value or a header that would break the request is refused when the embedder is built: `xray graph` commands exit, `xray serve` logs it and runs without semantic memory and, with `--mental-maps-dir`, without the code-graph tools; a non-200 response body or the error object of a 200, quoted in an error, has the credentials masked and is cut to 512 bytes on a character boundary, and a failed request's error shows the endpoint without userinfo or query; Vertex AI mode ignores both with a warning). Input is cut to 8000 bytes unless `--embedding-max-input-chars` says otherwise. That is a bound, not a fit: bytes per token vary with the text, and a dense input under it can still exceed the model's window. `--embedding-max-input-tokens` is the window (0, the default, means unknown; nomic-embed-text-v2-moe reads 512): an input over it is cut, when it is sent, to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp `POST /tokenize`), because llama.cpp refuses an over-window input instead of truncating it. Text with fewer bytes than the window is never counted. When the endpoint cannot count (an OpenAI-compatible gateway with no `/tokenize`, or a failing tokenizer), the byte-capped text is sent with a warning and the server's answer decides; a 404 or 405 from `/tokenize` turns counting off for the life of the process. Vertex AI truncates on its side and ignores the flag. `--semantic-score-gap` drops results more than a given cosine gap below the top hit.
 
 A cell is embedded as its kind, scope, subject, title and content joined by spaces, cut to 1800 bytes on a character boundary (the batch limit of a local embedder is 2048 tokens, and a longer input is rejected outright). The store knows its embedding dimension and refuses a vector or a query of another length. If a search's whole top window is rejected on lookup, because every hit is a cell deleted or retired on another replica and still indexed here, the search ranks every cell exactly instead, so the cells that qualify are not starved. The embedding and index phases of each semantic search are reported separately as `xray.memory.search.phase.duration`.
 
@@ -222,7 +222,7 @@ X-Ray is also a Go library, importable as `github.com/triageagent-dev/x-ray/v2`.
 
 | Package | What it is | Implements |
 |---|---|---|
-| memory | The memory store, run inside the program. Typed items, keyword and trigram index, an HNSW index when given an embedding endpoint, merging of restated facts, recall shaping and provenance. `WithFile` keeps it across restarts, `WithOrigin` says who the program's writes count as | `Memory` |
+| memory | The memory store, run inside the program. Typed items, keyword and trigram index, a vector index when given an embedding endpoint, merging of restated facts, recall shaping and provenance. `WithFile` keeps it across restarts, `WithOrigin` says who the program's writes count as | `Memory` |
 | codegraph | The code graph, run inside the program. `Build` parses and embeds repositories, `UpdateGraph` re-indexes edited files, `Save` and `Load` use the snapshot format the server reads, and `Handler` offers the graph over MCP. Parsing needs the cgo build; loading and searching a snapshot do not | `CodeGraph` |
 | xray | A client for a running X-Ray over MCP, with typed calls for both kinds of memory. `Connect` takes a URL and an optional bearer token; `Call` reaches any tool by name | `Memory`, `CodeGraph` |
 
@@ -240,7 +240,7 @@ The engine that the server's store and the `memory` package both run on is publi
 | Package | Holds |
 |---|---|
 | memstore | `Item`, `Store` and `Searcher`; tags; private ownership, which is a `user:<hash>` tag with the cell's `subject` naming the instance that holds the item; event time; near-duplicate detection; the kind vocabulary; `Lexicon`, the vocabulary index on its own |
-| memstore/index | The HNSW cell index, the embedder and the query cache |
+| memstore/index | The vector cell index, the embedder and the query cache |
 | memstore/hub | The live event hub. A `Transport` carries events between replicas; without one the hub is local |
 | memstore/cellsync | The decisions made when a cell is reconciled into a store: keep it, delete it at its deadline, forget it, embed it or leave it out of the vector index. Also the conversion of a private cell written with the owner in `subject` to the owner tag |
 | memstore/memtest | Fixtures for a host's tests |
@@ -394,7 +394,7 @@ A snapshot is a gzip stream holding two gob values, a header and a body, so a se
 | Part | Holds | Loaded |
 |---|---|---|
 | Header | Version, label, source path, build time, embedding fingerprint (model, dimensions, input cap), node and edge counts, routing summary and its source, routing vector | at start, always resident |
-| Body | Parsed nodes and edges, every vector verbatim, the built HNSW index, opaque per-node attributes that are round-tripped and never read | on the first hit |
+| Body | Parsed nodes and edges, every vector verbatim, opaque per-node attributes that are round-tripped and never read | on the first hit |
 
 A mismatch in dimensions between the snapshot and the server is a hard rejection, because those vectors are not comparable with a query embedding. A difference in the model name only warns, since an embedding server answers with whatever model it has loaded. When the stored index is absent the loader rebuilds it; when present it is deserialised, which skips the insert loop that dominates a cold load. A snapshot built with `-no-embed` carries no vectors and is searched lexically only.
 
@@ -406,13 +406,13 @@ The key reads and the recipient writes. A builder needs only the public recipien
 
 ### Route
 
-There is no merged graph. Each map keeps its own graph and index, with its own HNSW and embedding cache, so ranking never crosses projects. An exact `map` label is a fast path that needs no embedding. Otherwise the map hint and the query are embedded together and cosine-ranked against the summary vector of every resident map; an explicit hint reduces the fan-out to one, and `--mental-maps-route-fanout` sets it otherwise. An idle map is evicted after `--mental-maps-ttl-min` minutes; its small routing vector stays, so it is still reachable and reloads from disk on the next hit. The summary comes from an operator-written description, a README, or the symbol names, in that order, and the header records which.
+There is no merged graph. Each map keeps its own graph and index, with its own vectors and embedding cache, so ranking never crosses projects. An exact `map` label is a fast path that needs no embedding. Otherwise the map hint and the query are embedded together and cosine-ranked against the summary vector of every resident map; an explicit hint reduces the fan-out to one, and `--mental-maps-route-fanout` sets it otherwise. An idle map is evicted after `--mental-maps-ttl-min` minutes; its small routing vector stays, so it is still reachable and reloads from disk on the next hit. The summary comes from an operator-written description, a README, or the symbol names, in that order, and the header records which.
 
 ### Retrieve
 
 Each search makes one query embedding, the only embedder call on the serve path, and then runs two channels.
 
-- **Semantic.** HNSW, fetched at three times the limit and at least 20, so fusion has depth. A kind or repository filter applies after the index returns, so the fetch widens to compensate.
+- **Semantic.** An exact cosine scan of the nodes that pass the kind and repository filters, fetched at three times the limit and at least 20, so fusion has depth.
 - **Lexical.** Per-word trigram matching behind a coverage gate: a query of one or two tokens must match all of them, a longer one two thirds, rounded up. Trigrams point at the words that contain them and words point at the nodes that use them, so a token is matched once per distinct word and only matching words are expanded to nodes. In code, trigrams discriminate poorly across declarations (every declaration contains `func`) and well across the vocabulary, which is why the index is built over words.
 
 The channels are combined by reciprocal rank fusion with k = 60. Rank is used and not score, because cosine similarity sits in a narrow band while the keyword score is an unbounded integer. Replies are lean: 5 pointers by default and 20 at most (up to 100 when a kind, attribute or ordering selects a set), and `get_graph_node` returns a full body with its relations in both directions.
@@ -577,7 +577,7 @@ The chart installs the `MemoryCell` CRD from its `crds` directory on first insta
 ### Does it need a Kubernetes cluster?
 No. Without a kubeconfig the server runs on process memory and warns at start, and items live until the process stops. With a cluster, items persist as cells and survive restarts. A program can also embed the memory store and the code graph as Go packages and need no server at all ([Interfaces](#interfaces)).
 ### Does it need an embedding model?
-No. Without `--embedding-endpoint` or `--gcp-project` search is lexical only: phrase, token and trigram scoring. The semantic list and the HNSW index appear when an embedder is configured.
+No. Without `--embedding-endpoint` or `--gcp-project` search is lexical only: phrase, token and trigram scoring. The semantic list appears when an embedder is configured.
 ### What happens when the pod restarts?
 The cache reads every `MemoryCell` again and the indexes are rebuilt from them. Embeddings are stored in the cells, so no embedding calls are repeated. Sessions and MCP tokens stay valid. Only items written with no cluster client are lost.
 ### Why are cells custom resources?

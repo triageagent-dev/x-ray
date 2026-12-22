@@ -73,7 +73,6 @@ func attrCorpus(t *testing.T, entries int) *Index {
 	g.Build(graph.RepoGraph{Repo: "m", Nodes: nodes, Edges: nil})
 
 	ix := New(g, &hashEmbedder{dims: 8}, zerolog.Nop())
-	ix.SetBruteForce(true)
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}

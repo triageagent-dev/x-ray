@@ -5,10 +5,10 @@
 | Field | Value |
 |---|---|
 | Component | X-Ray (`xray`) |
-| Description | Agentic memory substrate for local and Kubernetes use: typed memory as `MemoryCell` custom resources, HNSW + keyword search, a code graph, an embedded web UI, MCP server, REST API, SSE stream and a Gemini Live voice WebSocket; `xray graph serve-snapshots` serves offline map snapshots plus per-tenant agent memory over MCP |
+| Description | Agentic memory substrate for local and Kubernetes use: typed memory as `MemoryCell` custom resources, semantic + keyword search, a code graph, an embedded web UI, MCP server, REST API, SSE stream and a Gemini Live voice WebSocket; `xray graph serve-snapshots` serves offline map snapshots plus per-tenant agent memory over MCP |
 | Repo | https://github.com/triageagent-dev/x-ray (public) |
 | Registry | ghcr.io/triageagent-dev/xray |
-| Version | v2.17.0 |
+| Version | v2.18.0 |
 | Go module | github.com/triageagent-dev/x-ray/v2 |
 | Helm chart | charts/xray, version 2.0.0, appVersion v2.0.0 |
 | CRD | xray.triageagent.dev/v1 `MemoryCell` (short name `mcell`, namespaced) |
@@ -25,7 +25,7 @@
 |---|---|
 | Class | Service (HTTP server with an in-process Kubernetes controller for `MemoryCell`); second mode `xray graph serve-snapshots` (HTTP MCP and UI server over map snapshots) |
 | Type | Memory service + MCP server + voice agent (uses models) |
-| Capabilities | Memory read/write/search (keyword, HNSW semantic), REST API, SSE live events, MCP tools, Gemini Live voice with tool calls, OAuth 2.1 authorization server for MCP (optional), code-graph read tools from mental maps, mental-map OCI pull, `xray graph` CLI (CGO build only) |
+| Capabilities | Memory read/write/search (keyword, semantic), REST API, SSE live events, MCP tools, Gemini Live voice with tool calls, OAuth 2.1 authorization server for MCP (optional), code-graph read tools from mental maps, mental-map OCI pull, `xray graph` CLI (CGO build only) |
 | Snapshot-server capabilities | MCP read tools over maps loaded from snapshot files or `mental_map` cells; browser graph UI with `/ws` live feed; `remember`, `forget`, `recall` into a notes map; per-tenant memory at `/mcp/t/<tenant>`; admin tools at `/mcp/admin`; Claude Code memory files written to and read from a per-tenant directory |
 | Model role | Voice conversation model with function calling (Gemini Live); embedding model for retrieval. The snapshot server calls an embedding model only (queries and notes); it calls no generation model |
 | Runtime | Kubernetes Deployment (1 replica default), or a local process |

@@ -513,7 +513,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	})
 
 	// GET /search?q=…&kind=all|code|docs&limit=…&project=…[&attr=k=v][&order=key[:desc]] — the same hybrid
-	// search (HNSW semantic channel + trigram lexical channel, fused by RRF —
+	// search (semantic channel + trigram lexical channel, fused by RRF —
 	// index.Index.Search) that backs search_graph/search_graph_docs, reachable
 	// over plain HTTP for the browser UI (which can't speak MCP directly outside
 	// an MCP-Apps host). project omitted lets the registry route the query
