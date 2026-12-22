@@ -1,6 +1,8 @@
 package graph
 
 import (
+	"go/scanner"
+	"go/token"
 	"path"
 	"strings"
 	"unicode"
@@ -538,9 +540,28 @@ func (st *symbolTable) methodOf(typ, method, dir, from string) (qn string, promo
 
 // isGoStruct reports whether n is a struct and not an interface or a type
 // defined as another one, which can have methods the graph does not hold.
+// The first of the two keywords outside the type parameters says which it is.
 func isGoStruct(n parser.NodeInfo) bool {
-	head, _, _ := strings.Cut(n.Body, "{")
-	return n.Kind == "Class" && !strings.Contains(head, "interface")
+	if n.Kind != "Class" || n.Body == "" {
+		return n.Kind == "Class"
+	}
+	src := []byte(n.Body)
+	var sc scanner.Scanner
+	sc.Init(token.NewFileSet().AddFile("", -1, len(src)), src, nil, 0)
+	for depth := 0; ; {
+		switch _, tok, _ := sc.Scan(); tok {
+		case token.LBRACK:
+			depth++
+		case token.RBRACK:
+			depth--
+		case token.STRUCT, token.INTERFACE:
+			if depth == 0 {
+				return tok == token.STRUCT
+			}
+		case token.EOF:
+			return false
+		}
+	}
 }
 
 // declaredIn is the candidates declared in dir.

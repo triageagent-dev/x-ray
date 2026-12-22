@@ -271,8 +271,9 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 		}
 	}
 	items, trigramHit = rankAndLimitPerKind(q, toks, cands, cover, frac, trigramCands, weights, lq.limit, lq.perKind)
-	// The candidates share their slices with the store, which changes links in
-	// place under its lock: what is returned is copied under it.
+	// The candidates share their slices with the store. What is returned is the
+	// caller's to change, so it is copied, under the lock in case a host's Mutate
+	// changes a slice in place.
 	s.mu.RLock()
 	for i := range items {
 		items[i] = items[i].Clone()

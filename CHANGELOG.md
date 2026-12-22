@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- The cell index refuses a vector whose length differs from its partition's rows. The callers already check the length, so nothing changes for them (`pkg/memstore/index`, `TestSubjectIndex_RefusesAVectorItsBlockCannotHold`).
+
+### Fixed
+- **An embedded struct is known by its declaration, not by a word in its name.** A struct named like `interfaceInfo`, or with `interface` in a type parameter's constraint, was taken for an interface, so calls to its promoted methods had no edge. An interface with `struct{}` in a constraint was taken for a struct. A map gets the edges when it is rebuilt (`internal/codegraph/graph/link.go`, `TestIsGoStruct_ReadsTheDeclaredKind`).
+
 ## [2.19.1] - 2026-12-22
 
 ### Changed
