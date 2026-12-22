@@ -7,57 +7,43 @@ import (
 	"unicode/utf8"
 )
 
-// vocabIndex is a corpus-wide inverted index restricting rankAndLimit's
+// vocabIndex is a corpus-wide inverted index restricting rankAndLimitPerKind's
 // per-candidate scan to items that can possibly match at least one query
-// token, instead of visiting every active item on every search. Built
-// incrementally at the same write-time call sites as kwIdx (trigramIndex):
-// Upsert, Mirror, Supersede, Restore, and
-// every delete/expire path.
+// token, instead of visiting every active item on every search. It is built
+// incrementally by every path that writes, expires or deletes an item.
 //
 // Words and joins are kept apart, not merged, because matchesKWTokenFields/
 // fuzzyWordMatchFields apply DIFFERENT matching rules to a real word versus
-// an adjacent-word-pair join (see candidateIDsForToken's doc comment for the
-// full derivation) — collapsing them into one map would let a query token
+// an adjacent-word-pair join (see postingsForTokenLocked for the full
+// derivation) — collapsing them into one map would let a query token
 // that only substring-matches a JOIN (never checked by the original code at
 // all) incorrectly pull in that item.
 type vocabIndex struct {
 	Mu sync.RWMutex
 
 	// ids/names intern item IDs to small integers so a posting list is a
-	// sorted []uint32 (4 bytes per posting) instead of a map[string]struct{}
-	// (a map header, bucket and 16-byte key per entry, which made every
-	// one-item word or join cost ~200 bytes of map). An id keeps its interned
-	// value for the life of the index, so names is bounded by the distinct ids
-	// ever indexed, like trigramIndex.itemNames.
+	// sorted []uint32. An id keeps its interned value for the life of the
+	// index, so names is bounded by the distinct ids ever indexed.
 	ids   map[string]uint32
 	names []string
 
-	wordPostings map[string]*posting // real lower-cased word -> items containing it
-
-	// joinPostings used to hold the adjacent-pair joins (word[i]+word[i+1], no
-	// space) the same way. Nothing ever looked a join up by value, only by
-	// length band, so the join posting lists live only in joinsByLen and a
-	// join costs one map slot instead of two.
-
-	// wordsByLen/joinsByLen are bucket VIEWS keyed by each entry's
-	// utf8.RuneCountInString, computed exactly once when the entry is first
-	// added to the vocabulary — never re-derived at query time. For words,
-	// bucket[e] and wordPostings[e] are the SAME *posting, so there is no
-	// duplicated id data, only a second key path into it:
-	// candidateIDsForToken's fuzzy half walks only the length-banded buckets
-	// here instead of every entry in the flat postings map with a
-	// RuneCountInString call on each.
+	// wordsByLen and joinsByLen hold the lower-cased words, and the
+	// adjacent-pair joins (word[i]+word[i+1], no space), by their number of
+	// runes: a search looks only at the lengths that can match.
 	wordsByLen map[int]map[string]*posting
 	joinsByLen map[int]map[string]*posting
 
-	byItemWords map[string][]string // item ID -> real words it currently contributes (for removal)
-	byItemJoins map[string][]string // item ID -> joins it currently contributes (for removal)
+	byItem map[string][]*posting // item ID -> what it contributes now (for removal)
 }
 
-// posting is the sorted set of interned item ids that contribute one
-// vocabulary entry. It is shared by pointer between wordPostings and the
-// length buckets.
-type posting struct{ ids []uint32 }
+// posting is one vocabulary entry, a word or a join, with the sorted set of the
+// interned item ids that contribute it. Items refer to it by pointer, so the text
+// of an entry is held once however many items have it.
+type posting struct {
+	entry string
+	join  bool
+	ids   []uint32
+}
 
 func (p *posting) add(id uint32) {
 	if i, found := slices.BinarySearch(p.ids, id); !found {
@@ -73,12 +59,10 @@ func (p *posting) remove(id uint32) {
 
 func newVocabIndex() *vocabIndex {
 	return &vocabIndex{
-		ids:          make(map[string]uint32),
-		wordPostings: make(map[string]*posting),
-		wordsByLen:   make(map[int]map[string]*posting),
-		joinsByLen:   make(map[int]map[string]*posting),
-		byItemWords:  make(map[string][]string),
-		byItemJoins:  make(map[string][]string),
+		ids:        make(map[string]uint32),
+		wordsByLen: make(map[int]map[string]*posting),
+		joinsByLen: make(map[int]map[string]*posting),
+		byItem:     make(map[string][]*posting),
 	}
 }
 
@@ -98,12 +82,11 @@ func (vi *vocabIndex) internLocked(id string) uint32 {
 func (vi *vocabIndex) compact() {
 	vi.Mu.Lock()
 	defer vi.Mu.Unlock()
-	for _, p := range vi.wordPostings {
-		p.ids = shrunk(p.ids)
-	}
-	for _, bucket := range vi.joinsByLen {
-		for _, p := range bucket {
-			p.ids = shrunk(p.ids)
+	for _, byLen := range []map[int]map[string]*posting{vi.wordsByLen, vi.joinsByLen} {
+		for _, bucket := range byLen {
+			for _, p := range bucket {
+				p.ids = shrunk(p.ids)
+			}
 		}
 	}
 }
@@ -123,25 +106,21 @@ func (vi *vocabIndex) compact() {
 func vocabWordsForItem(it Item) (words []string, joins []string) {
 	_, ntf, _, ncf := lowerFieldsFor(it)
 	words = make([]string, 0, ntf.Len()+ncf.Len())
-	appendWords := func(wt wordTokens) {
-		for i := 0; i < wt.Len(); i++ {
-			words = append(words, wt.Word(i))
+	joins = make([]string, 0, ntf.Len()+ncf.Len())
+	for _, wt := range []wordTokens{ntf, ncf} {
+		prev := ""
+		for w := wt.iter(); w.next(); {
+			words = append(words, w.word)
+			if prev != "" {
+				joins = append(joins, prev+w.word)
+			}
+			prev = w.word
 		}
 	}
-	appendWords(ntf)
-	appendWords(ncf)
-
-	appendJoins := func(wt wordTokens) {
-		for i := 0; i+1 < wt.Len(); i++ {
-			joins = append(joins, wt.Word(i)+wt.Word(i+1))
-		}
-	}
-	appendJoins(ntf)
-	appendJoins(ncf)
 	return words, joins
 }
 
-// index (re)computes id's contribution to the vocabulary from words/joins,
+// Index (re)computes id's contribution to the vocabulary from words/joins,
 // replacing whatever it previously contributed. Callers pass
 // vocabWordsForItem(it)'s two return values directly.
 func (vi *vocabIndex) Index(id string, words, joins []string) {
@@ -150,66 +129,43 @@ func (vi *vocabIndex) Index(id string, words, joins []string) {
 	vi.removeLocked(id)
 
 	n := vi.internLocked(id)
-	vi.byItemWords[id] = indexDedup(vi.wordPostings, vi.wordsByLen, n, words)
-	vi.byItemJoins[id] = indexDedup(nil, vi.joinsByLen, n, joins)
+	words, joins = uniqueEntries(words), uniqueEntries(joins)
+	has := make([]*posting, 0, len(words)+len(joins))
+	for _, w := range words {
+		has = append(has, addEntry(vi.wordsByLen, w, false, n))
+	}
+	for _, j := range joins {
+		has = append(has, addEntry(vi.joinsByLen, j, true, n))
+	}
+	vi.byItem[id] = has
 }
 
-// uniqueEntries returns entries without empties or repeats (an item's own
-// word/content lists can repeat the same word many times), in a slice sized
-// exactly to the result.
+// uniqueEntries sorts entries and drops the repeated ones, in place.
 func uniqueEntries(entries []string) []string {
-	uniq := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e != "" {
-			uniq = append(uniq, e)
-		}
-	}
-	slices.Sort(uniq)
-	return slices.Clone(slices.Compact(uniq))
+	slices.Sort(entries)
+	return slices.Compact(entries)
 }
 
-// postingFor returns e's posting list, from postings when the caller keeps
-// one (words) and from the length bucket otherwise (joins).
-func postingFor(postings map[string]*posting, byLen map[int]map[string]*posting, e string, rlen int) *posting {
-	if postings != nil {
-		return postings[e]
+// addEntry adds item n to the posting of entry, which it makes if there is none.
+func addEntry(byLen map[int]map[string]*posting, entry string, join bool, n uint32) *posting {
+	runes := utf8.RuneCountInString(entry)
+	bucket := byLen[runes]
+	if bucket == nil {
+		bucket = make(map[string]*posting)
+		byLen[runes] = bucket
 	}
-	return byLen[rlen][e]
+	p := bucket[entry]
+	if p == nil {
+		// Cloned: a word is part of its item's whole text, which must not stay in
+		// memory for as long as any item has the word.
+		p = &posting{entry: strings.Clone(entry), join: join}
+		bucket[p.entry] = p
+	}
+	p.add(n)
+	return p
 }
 
-// indexDedup dedupes entries, records the interned item id n under each
-// unique entry's posting list, and returns the deduped list for the caller's
-// byItem*[id] bookkeeping.
-//
-// The first time an entry is ever seen, its rune length is computed once and
-// its freshly-created posting is filed into byLen[rlen][entry] — and into
-// postings[entry] when postings is non-nil — as the SAME *posting, so every
-// later id added to (or removed from) that entry via either path is visible
-// through both. An entry already present skips all of that: only its existing
-// posting gets the id added.
-func indexDedup(postings map[string]*posting, byLen map[int]map[string]*posting, n uint32, entries []string) []string {
-	uniq := uniqueEntries(entries)
-	for _, e := range uniq {
-		rlen := utf8.RuneCountInString(e)
-		p := postingFor(postings, byLen, e, rlen)
-		if p == nil {
-			p = &posting{}
-			if postings != nil {
-				postings[e] = p
-			}
-			bucket, ok := byLen[rlen]
-			if !ok {
-				bucket = make(map[string]*posting)
-				byLen[rlen] = bucket
-			}
-			bucket[e] = p
-		}
-		p.add(n)
-	}
-	return uniq
-}
-
-// remove deletes id's contribution to the vocabulary (both words and joins).
+// Remove drops id's contribution to the vocabulary, if it has any.
 func (vi *vocabIndex) Remove(id string) {
 	vi.Mu.Lock()
 	defer vi.Mu.Unlock()
@@ -217,41 +173,23 @@ func (vi *vocabIndex) Remove(id string) {
 }
 
 func (vi *vocabIndex) removeLocked(id string) {
-	if n, ok := vi.ids[id]; ok {
-		removeDedup(vi.wordPostings, vi.wordsByLen, n, vi.byItemWords[id])
-		removeDedup(nil, vi.joinsByLen, n, vi.byItemJoins[id])
-	}
-	delete(vi.byItemWords, id)
-	delete(vi.byItemJoins, id)
-}
-
-// removeDedup is indexDedup's inverse: for each entry the item no longer
-// contributes, its id is dropped from that entry's posting, and if that was
-// the last id (the entry has vanished from the vocabulary entirely), the
-// entry is deleted from postings AND from its byLen bucket — recomputing
-// the entry's rune length once, here, to find that bucket (this runs only
-// for the entries one item is losing, never for the whole vocabulary, so it
-// carries none of the per-query cost candidateIDsForToken used to pay).
-func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting, n uint32, entries []string) {
-	for _, e := range entries {
-		rlen := utf8.RuneCountInString(e)
-		p := postingFor(postings, byLen, e, rlen)
-		if p == nil {
+	n := vi.ids[id]
+	for _, p := range vi.byItem[id] {
+		p.remove(n)
+		if len(p.ids) > 0 {
 			continue
 		}
-		p.remove(n)
-		if len(p.ids) == 0 {
-			if postings != nil {
-				delete(postings, e)
-			}
-			if bucket, ok := byLen[rlen]; ok {
-				delete(bucket, e)
-				if len(bucket) == 0 {
-					delete(byLen, rlen)
-				}
-			}
+		byLen := vi.wordsByLen
+		if p.join {
+			byLen = vi.joinsByLen
+		}
+		runes := utf8.RuneCountInString(p.entry)
+		delete(byLen[runes], p.entry)
+		if len(byLen[runes]) == 0 {
+			delete(byLen, runes)
 		}
 	}
+	delete(vi.byItem, id)
 }
 
 // candidateIDsForToken resolves a single query token t against the
@@ -274,7 +212,7 @@ func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting
 //     runs, i.e. one word of strings.Fields(h). Combined with the trivial
 //     converse (t substring of a word W substring of h implies t substring
 //     of h): strings.Contains(h, t) == ∃ w ∈ Fields(h), strings.Contains(w, t).
-//     This is the wordPostings/Contains half below.
+//     This is the wordsByLen/Contains half below.
 //
 //  3. fuzzyWordMatchFields(hf, t), reproduced here:
 //
@@ -289,7 +227,7 @@ func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting
 //     }
 //     return false
 //
-//     Two consequences that make wordPostings/joinPostings need DIFFERENT
+//     Two consequences that make words and joins need DIFFERENT
 //     rules, not one shared rule:
 //     (a) the early return at (*) means NEITHER the single-word NOR the join
 //     fuzzy check ever runs when the TOKEN's own tolerance is 0 (tn<=2) —
@@ -310,7 +248,7 @@ func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting
 //     nt/nc strings at all, since a real word boundary always has actual
 //     whitespace between the two words (see point 2), and t contains none.
 //
-// So: wordPostings entries are tested by Contains(word, t) [always] OR
+// So: words are tested by Contains(word, t) [always] OR
 // length-banded editDistanceWithin(t, word, tol) [tol from the token, gated
 // on tol>0] — reproducing point 2 and the single-word half of point 3.
 // joinPostings entries are tested ONLY by length-banded
@@ -326,7 +264,7 @@ func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting
 //
 // A CPU profile of the lexical search phase attributed 45% of it to this
 // function, almost entirely RuneCountInString calls made once per vocabulary
-// entry, on every query token, against the ENTIRE wordPostings/joinPostings
+// entry, on every query token, against the ENTIRE word and join
 // maps (see BenchmarkVocabIndex_CandidateIDsForTokens). fuzzyTolerance is 0
 // for a rune length <=2 and 1 otherwise (see fuzzyTolerance), so the length
 // band a fuzzy check can ever admit is at most [tn-1, tn+1] — a query token
@@ -345,7 +283,7 @@ func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting
 // None of this changes which entries match, only how many are visited to
 // find out — the equivalence argument above is unchanged.
 //
-// Because this is used purely as a pre-filter (rankAndLimit still runs the
+// Because this is used purely as a pre-filter (rankAndLimitPerKind still runs the
 // exact, unmodified softMatchCoverageFields/lexScoreFields on every
 // surviving candidate), any slack in the equivalence could only ever cause
 // OVER-inclusion (a performance cost, corrected by the real scoring pass),
@@ -371,12 +309,14 @@ func (vi *vocabIndex) postingsForTokenLocked(t string, add func(*posting)) {
 	tn := utf8.RuneCountInString(t)
 	tol := fuzzyTolerance(tn)
 
-	for word, p := range vi.wordPostings {
-		if len(word) < len(t) { // strings.Contains(word, t)'s own byte-length precondition: see CandidateIDsForToken
+	for wn, bucket := range vi.wordsByLen {
+		if wn < tn { // a word shorter than the token cannot contain it
 			continue
 		}
-		if strings.Contains(word, t) {
-			add(p)
+		for word, p := range bucket {
+			if strings.Contains(word, t) {
+				add(p)
+			}
 		}
 	}
 	if tol == 0 { // fuzzyWordMatchFields' outer short-circuit: see (a) above
@@ -437,7 +377,7 @@ func (vi *vocabIndex) Coverage(toks []string, visit func(id string, mask uint64)
 // wordDocFreq returns the number of active items whose vocabulary contribution
 // includes the exact lower-cased word t: the literal, word-level document
 // frequency that the distinctiveness weighting (tokenWeights, idfWeight) reads
-// at query time. It is not a new index: wordPostings already holds this posting
+// at query time. It is not a new index: wordsByLen already holds this posting
 // list for candidateIDsForToken, so this is a plain len() over it. It returns 0
 // for a token no active item has as a literal word, the usual case for
 // conversational filler against a corpus of templated text; idfWeight
@@ -445,7 +385,7 @@ func (vi *vocabIndex) Coverage(toks []string, visit func(id string, mask uint64)
 func (vi *vocabIndex) wordDocFreq(t string) int {
 	vi.Mu.RLock()
 	defer vi.Mu.RUnlock()
-	if p := vi.wordPostings[t]; p != nil {
+	if p := vi.wordsByLen[utf8.RuneCountInString(t)][t]; p != nil {
 		return len(p.ids)
 	}
 	return 0
@@ -453,7 +393,7 @@ func (vi *vocabIndex) wordDocFreq(t string) int {
 
 // candidateIDsForTokens is the union of candidateIDsForToken across every
 // token in toks — the safe restriction keywordSearchWithTrigramHit applies
-// to its candidate set before calling rankAndLimit. Any item outside this
+// to its candidate set before calling rankAndLimitPerKind. Any item outside this
 // union scores matched=0 against EVERY token (candidateIDsForToken is exact,
 // per its own doc comment, so "outside the union" means "matches no token at
 // all"); softMatchCoverage's coverage requirement (need) is always >= 1 for
@@ -463,7 +403,7 @@ func (vi *vocabIndex) wordDocFreq(t string) int {
 // results; TestLexicalSearch_GoldenEquivalence_VocabRestricted checks it.
 //
 // Returns nil for an empty token list (caller's "no tokens — everything
-// passes" branch in rankAndLimit already handles that case without needing
+// passes" branch in rankAndLimitPerKind already handles that case without needing
 // a restriction).
 func (vi *vocabIndex) CandidateIDsForTokens(toks []string) map[string]struct{} {
 	if len(toks) == 0 {

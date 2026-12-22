@@ -7,7 +7,6 @@ import (
 // lexPart is the lexical index of one partition's searchable items: active and
 // not private.
 type lexPart struct {
-	kw    *trigramIndex
 	vocab *vocabIndex
 	kinds map[string]string // item id to its kind
 	count map[string]int    // items per kind
@@ -19,7 +18,7 @@ type lexPart struct {
 
 func newLexPart() *lexPart {
 	return &lexPart{
-		kw: NewTrigramIndex(), vocab: newVocabIndex(),
+		vocab: newVocabIndex(),
 		kinds: map[string]string{}, count: map[string]int{},
 		names: map[string]map[string]struct{}{}, called: map[string][]string{},
 	}
@@ -27,7 +26,7 @@ func newLexPart() *lexPart {
 
 func (p *lexPart) name(it Item) {
 	p.unname(it.ID)
-	title := it.lex.titleNorm
+	title := it.lex.titleNorm.text
 	if !it.lex.built {
 		title = NormalizeQuery(it.Title)
 	}
@@ -79,7 +78,7 @@ func lexPartKey(it Item) string {
 	return PartitionFromTags(it.Tags)
 }
 
-func (l *lexSet) index(it Item, haystack string) {
+func (l *lexSet) index(it Item) {
 	if !it.IsActive() {
 		l.remove(it.ID)
 		return
@@ -106,7 +105,6 @@ func (l *lexSet) index(it Item, haystack string) {
 	p.kinds[it.ID] = it.Kind
 	p.count[it.Kind]++
 	p.name(it)
-	p.kw.Index(it.ID, it.Title, haystack)
 	// vocabWordsForItem reads the lexical cache, which every write path builds
 	// before it indexes; lowerFieldsFor falls back if it is not built.
 	words, joins := vocabWordsForItem(it)
@@ -129,13 +127,11 @@ func (l *lexSet) remove(id string) {
 		return
 	}
 	p.unname(id)
-	p.kw.Remove(id)
 	p.vocab.Remove(id)
 }
 
 func (l *lexSet) compact() {
 	for _, p := range l.parts {
-		p.kw.compact()
 		p.vocab.compact()
 	}
 }
@@ -263,13 +259,12 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 	}
 
 	grams := TokenGrams(toks)
-	overlap := func(id string) (float64, bool) {
-		for _, p := range parts {
-			if frac, cleared, ok := p.kw.overlap(id, grams); ok {
-				return frac, cleared
-			}
+	overlap := func(it *Item) (float64, bool) {
+		if IsPrivateItem(*it) { // its owner's search ranks it without the tie-breaker
+			return 0, false
 		}
-		return 0, false
+		_, title, _, content := lowerFieldsFor(*it)
+		return trigramOverlap(title, content, toks, grams)
 	}
 	items, trigramHit = rankAndLimitPerKind(q, toks, cands, cover, overlap, weights, lq.limit, lq.perKind)
 	// The candidates share their slices with the store. What is returned is the

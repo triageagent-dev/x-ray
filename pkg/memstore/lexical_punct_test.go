@@ -34,11 +34,11 @@ func TestLexicalCache_WordsCarryNoTrailingPunctuation(t *testing.T) {
 	it := Item{}
 	it.ID, it.Title, it.Content = "a", "Incident review.", "The bigquery, job: failed (twice)."
 	buildLexicalCache(&it)
-	assert.Equal(t, []string{"incident", "review"}, it.lex.titleLowerWT.Words())
-	assert.Contains(t, it.lex.haystackLowerWT.Words(), "bigquery")
-	assert.Contains(t, it.lex.haystackLowerWT.Words(), "job")
-	assert.Contains(t, it.lex.haystackLowerWT.Words(), "twice")
-	assert.NotContains(t, it.lex.haystackLowerWT.Words(), "bigquery,")
+	assert.Equal(t, []string{"incident", "review"}, it.lex.titleLower.Words())
+	assert.Contains(t, it.lex.haystackLower.Words(), "bigquery")
+	assert.Contains(t, it.lex.haystackLower.Words(), "job")
+	assert.Contains(t, it.lex.haystackLower.Words(), "twice")
+	assert.NotContains(t, it.lex.haystackLower.Words(), "bigquery,")
 }
 
 func TestVocabulary_DocumentFrequencyCountsAWordFollowedByPunctuation(t *testing.T) {
@@ -63,14 +63,6 @@ func TestKeywordSearch_ATrailingQuestionMarkStillMatchesExactly(t *testing.T) {
 	assert.GreaterOrEqual(t, lexScoreFields(nt, ntf, nc, ncf, q, toks, nil, 0), wExactTitle, "the whole-query title bonus is not lost to the question mark")
 }
 
-func TestTrigramIndex_IndexesWordsWithoutPunctuation(t *testing.T) {
-	idx := NewTrigramIndex()
-	idx.Index("a", "Review.", "the bigquery, job")
-	assert.Equal(t, 1.0, idx.ItemScore("a", []string{"bigquery"}))
-	assert.Equal(t, 1.0, idx.ItemScore("a", []string{"review"}))
-	assert.Equal(t, []string{"a"}, idx.Search("bigquery job?"))
-}
-
 // TestLexWordTokens_MatchesLexFields proves the span representation yields the
 // words lexFields does, with the rune count of each.
 func TestLexWordTokens_MatchesLexFields(t *testing.T) {
@@ -84,13 +76,14 @@ func TestLexWordTokens_MatchesLexFields(t *testing.T) {
 		"bad \xff\xfe bytes \xc3 here",
 		"one",
 		strings.Repeat("long", 5000) + " tail",
+		strings.Repeat("x", 255) + "-" + strings.Repeat("y", 256) + strings.Repeat(" ", 300) + "z é",
 	} {
 		want := lexFields(in)
 		got := lexWordTokens(in)
 		assert.Equal(t, len(want), got.Len(), "%q", in)
 		assert.Equal(t, want, append([]string{}, got.Words()...), "%q", in)
-		for i, w := range want {
-			assert.Equal(t, utf8.RuneCountInString(w), got.RuneLen(i), "%q word %d", in, i)
+		for i, w := 0, got.iter(); w.next(); i++ {
+			assert.Equal(t, utf8.RuneCountInString(want[i]), w.runes, "%q word %d", in, i)
 		}
 	}
 }
