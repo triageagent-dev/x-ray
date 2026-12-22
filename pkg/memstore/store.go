@@ -1628,9 +1628,10 @@ func (s *Store) LenLocked() int { return len(s.cells) }
 // Mutate applies fn to the item with id under the lock. When fn reports a
 // change the item's UpdatedAt is stamped and the host told to rebuild what it
 // derives. It reports whether the item exists. For a host-owned amendment of a
-// single field, such as an item's evidence refs or its tags; the item is indexed
-// again, since its tags say which partition it is in. fn must put a new slice in
-// place of one it changes.
+// single field, such as an item's evidence refs or its tags; the word index takes
+// the item again, since its tags say which partition it is in. The vector index
+// (index.CellStore) does not: a host that keeps one updates it. fn must put a new
+// slice in place of one it changes.
 func (s *Store) Mutate(id string, fn func(item *Item) (changed bool)) (found bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

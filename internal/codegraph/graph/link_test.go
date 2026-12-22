@@ -875,3 +875,29 @@ func TestBuild_PromotedMethodOfAnotherPackageMustBeExported(t *testing.T) {
 		}
 	}
 }
+
+// Only the declared kind says what a type is: the word interface in its name or
+// in a type parameter's constraint does not make a struct an interface.
+func TestIsGoStruct_ReadsTheDeclaredKind(t *testing.T) {
+	for _, c := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"interfaceInfo", "type interfaceInfo struct {\n\tn int\n}", true},
+		{"Box", "type Box[T interface{ Run() }] struct {\n\tv T\n}", true},
+		{"Grid", "type Grid[K [2]int, V interface{ ~[]K }] struct{}", true},
+		{"Plain", "type Plain struct{ v interface{} }", true},
+		{"Runner", "type Runner interface { Run() }", false},
+		{"structLike", "type structLike interface{}", false},
+		{"Set", "type Set[T struct{}] interface { Has(T) bool }", false},
+		{"Ring", "type Ring[\n\tK comparable, // slot in [0, n)\n\tV any,\n] struct {\n\tBase\n}", true},
+		{"Shut", "type Shut[\n\tK any, // up to n] {\n\tV any,\n] interface{ Run() }", false},
+		{"Said", "type Said /* not an interface */ struct{}", true},
+		{"Noted", "type Noted /* see Runner */ interface { Run() }", false},
+		{"Cut", "type Cut[T interface{ Run()", false},
+	} {
+		if got := isGoStruct(parser.NodeInfo{Kind: "Class", Name: c.name, Body: c.body}); got != c.want {
+			t.Errorf("%s: isGoStruct = %v, want %v", c.body, got, c.want)
+		}
+	}
+}

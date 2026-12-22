@@ -73,12 +73,20 @@ func newSubjectIndex() *subjectIndex {
 	return &subjectIndex{blocks: make(map[string]*block), home: make(map[string]string)}
 }
 
-func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) {
+// insert puts doc in the block of its partition and reports whether it did. A
+// block's rows all have one length, so a vector of another is refused, unless
+// doc is the only cell there. The callers check the length before; this keeps a
+// mistake of theirs from shifting the rows of every other cell.
+func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) bool {
 	key := blockKey(&doc)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[key]
-	if old, ok := s.home[doc.ID]; ok && (old != key || b.dim != len(embedding)) {
+	old, ok := s.home[doc.ID]
+	if alone := ok && old == key && len(b.docs) == 1; b != nil && b.dim != len(embedding) && !alone {
+		return false
+	}
+	if ok && (old != key || b.dim != len(embedding)) {
 		s.removeLocked(doc.ID)
 		b = s.blocks[key]
 	}
@@ -88,6 +96,7 @@ func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) {
 	}
 	b.put(doc, embedding)
 	s.home[doc.ID] = key
+	return true
 }
 
 // remove drops id and reports whether it was there.
@@ -378,7 +387,10 @@ func (s *CellStore) put(doc IndexEntry, embedding []float32) {
 			idx.remove(doc.ID)
 		}
 	}
-	target.insert(doc, embedding)
+	if !target.insert(doc, embedding) {
+		s.logger.Error().Str("id", doc.ID).Int("got", len(embedding)).
+			Msg("memory cell store: vector length differs from its partition's, cell not indexed")
+	}
 }
 
 // Search returns the top-k results across every subject's index. An optional

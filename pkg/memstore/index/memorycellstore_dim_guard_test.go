@@ -182,3 +182,38 @@ func TestSearch_RejectsDimensionMismatchQuery(t *testing.T) {
 		t.Fatalf("expected no results for a mismatched-dimension query, got %+v", results)
 	}
 }
+
+// TestSubjectIndex_RefusesAVectorItsBlockCannotHold: rows lie at multiples of
+// the block's dimension, so one vector of another length would shift every later
+// row. It is refused, and what the block holds stays as it was.
+func TestSubjectIndex_RefusesAVectorItsBlockCannotHold(t *testing.T) {
+	idx := newSubjectIndex()
+	idx.insert(IndexEntry{ID: "a"}, []float32{1, 0, 0, 0})
+	if !idx.insert(IndexEntry{ID: "b"}, []float32{0, 1, 0, 0}) {
+		t.Fatal("a vector of the block's length must be accepted")
+	}
+	if idx.insert(IndexEntry{ID: "new"}, []float32{1, 0}) {
+		t.Error("a new cell with a shorter vector must be refused")
+	}
+	if idx.insert(IndexEntry{ID: "a", Title: "edited"}, []float32{1, 0}) {
+		t.Error("an edit with a shorter vector must be refused")
+	}
+	if !idx.insert(IndexEntry{ID: "c"}, []float32{0, 0, 1, 0}) {
+		t.Fatal("the block must still take vectors of its own length")
+	}
+	b := idx.blocks[""]
+	if len(b.docs) != 3 || len(b.vecs) != 3*b.dim {
+		t.Fatalf("%d cells, %d numbers of dimension %d", len(b.docs), len(b.vecs), b.dim)
+	}
+	for i, id := range []string{"a", "b", "c"} {
+		if v := b.vec(b.rows[id]); v[i] != 1 || b.docs[b.rows[id]].Title != "" {
+			t.Errorf("%s changed: %v", id, v)
+		}
+	}
+	// The only cell of a block takes its dimension with it.
+	one := newSubjectIndex()
+	one.insert(IndexEntry{ID: "a"}, []float32{1, 0, 0, 0})
+	if !one.insert(IndexEntry{ID: "a"}, []float32{1, 0}) || one.blocks[""].dim != 2 {
+		t.Error("the only cell of a block may change its length")
+	}
+}
