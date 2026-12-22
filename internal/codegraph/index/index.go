@@ -2,12 +2,14 @@
 // node's text via the shared embedder (internal/embedder, any OpenAI-compatible
 // endpoint) and answers queries with exact cosine similarity.
 //
-// At ~10^3-10^4 nodes a brute-force scan is fast (sub-millisecond) and exact, so
-// no ANN index is used; swap in HNSW (github.com/fogfish/hnsw, as the snapshot
-// codec already does) if the node count grows past ~10^5.
+// A search compares the query with every node, which is exact and costs about
+// 8 ms at 20,000 nodes of 256 dimensions. An approximate graph (HNSW) stood
+// here before: it cannot forget a vector, so every edited file and every saved
+// note rebuilt it whole, seconds on a large map, while searches waited.
 package index
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"maps"
@@ -18,8 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fogfish/hnsw"
-	"github.com/kshard/vector"
 	"github.com/rs/zerolog"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/embedder"
@@ -33,27 +33,13 @@ type Embedder interface {
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
 }
 
-// annNode is the HNSW vector node: the node's qualified name keyed to its vector.
-type annNode struct {
-	QN  string
-	Vec vector.F32
-}
-
-// annSurface maps an annNode to its vector under cosine distance — the metric
-// HNSW traverses on. Mirrors the parent memory store's surface.
-var annSurface = vector.ContraMap[vector.F32, annNode]{
-	Surface:   vector.Cosine(),
-	ContraMap: func(n annNode) vector.F32 { return n.Vec },
-}
-
 // Index embeds graph nodes and serves semantic searches. It caches embeddings
 // by node text so an incremental rebuild only embeds genuinely new/changed text
 // — unchanged nodes (which become fresh *Node objects on each rebuild) reuse
 // their cached vector instead of hitting the embedder again.
 //
-// Search runs over an HNSW approximate-nearest-neighbour index (O(log N) per
-// query) so it scales to many-repo node counts; a brute-force exact fallback is
-// retained (useBruteForce) for correctness A/B testing.
+// Neither channel is rebuilt by a change: Search scans the graph's own vectors,
+// and the keyword index re-reads only the nodes whose text changed.
 type Index struct {
 	g        *graph.Graph
 	embedder Embedder
@@ -62,27 +48,18 @@ type Index struct {
 	mu    sync.Mutex
 	cache map[string][]float32 // node text -> vector
 
-	ann           *hnsw.HNSW[annNode] // approximate-nearest-neighbour index
-	useBruteForce bool                // force the exact O(N·D) scan (for A/B testing)
-
-	// pendingHNSW is a serialized ANN graph from a snapshot. When set (via
-	// LoadCacheAndHNSW), Build deserializes it instead of rebuilding from vectors
-	// — the rebuild is the dominant cold-load cost. Cleared after a successful
-	// load; on any mismatch (vector count differs) Build falls back to rebuild.
-	pendingHNSW map[string][]byte
-
 	// noEmbed marks an Index that must never call the embedder for a node with
 	// no cached vector — set when building a `snapshot -no-embed` map (the
 	// embed pass is being skipped on purpose) or when loading one back
 	// (SnapshotHeader.NoEmbed). Build leaves such nodes unembedded instead of
 	// calling out, so a search over a no-embed map degrades to its lexical
-	// channel (rebuildLexLocked still indexes every node's text) rather than
+	// channel (which still indexes every node's text) rather than
 	// silently re-embedding a whole repo per query, or failing outright when
 	// the embedder is unreachable — the exact situation -no-embed exists for.
 	noEmbed bool
 
 	// lex is the keyword channel fused with the semantic one in Search (see
-	// lexical.go). Rebuilt from the graph whenever Build completes, so it tracks
+	// lexical.go). Synced with the graph whenever Build completes, so it tracks
 	// cold builds, snapshot seeds, and incremental updates alike. It carries its
 	// own RWMutex rather than sharing ix.mu, since searches read it concurrently.
 	lex *trigramIndex
@@ -122,27 +99,6 @@ func (ix *Index) Stats() *SearchStats {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	return ix.stats
-}
-
-// rebuildLexLocked repopulates the keyword index from the current graph. Called
-// at the end of every Build path so the lexical channel can never describe an
-// older graph than the vectors do. Caller must hold ix.mu.
-func (ix *Index) rebuildLexLocked() {
-	if ix.lex == nil {
-		ix.lex = newTrigramIndex()
-	}
-	ix.lex.reset()
-	for _, n := range ix.g.Nodes() {
-		ix.lex.index(n.QN, nodeTitle(n), nodeText(n))
-	}
-}
-
-// SetBruteForce toggles the exact brute-force scan instead of HNSW — used to
-// A/B test recall/latency of the ANN index against the exact baseline.
-func (ix *Index) SetBruteForce(b bool) {
-	ix.mu.Lock()
-	ix.useBruteForce = b
-	ix.mu.Unlock()
 }
 
 // SetNoEmbed marks the index as never calling the embedder for a node with no
@@ -195,41 +151,11 @@ func (ix *Index) PruneCache() int {
 
 // LoadCache pre-populates the text→vector cache from a snapshot before Build, so
 // a snapshot-backed graph embeds nothing: every node's text is already a cache
-// hit and Build only (re)builds the HNSW index. Used by the read-only snapshot
-// server.
+// hit. Used by the read-only snapshot server.
 func (ix *Index) LoadCache(c map[string][]float32) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	maps.Copy(ix.cache, c)
-}
-
-// SetPendingHNSW stages a serialized ANN graph (from a snapshot body) for Build
-// to deserialize instead of rebuilding. Pass nil/empty to keep the rebuild path.
-func (ix *Index) SetPendingHNSW(dump map[string][]byte) {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.pendingHNSW = dump
-}
-
-// rebuildANNLocked builds a fresh HNSW graph from every node that currently has
-// a vector. Caller holds ix.mu. Called after Build/EmbedMissing so the ANN index
-// always reflects the embedded graph.
-func (ix *Index) rebuildANNLocked() {
-	g := hnsw.New(annSurface,
-		hnsw.WithEfConstruction(200),
-		hnsw.WithM(16),
-		hnsw.WithM0(32),
-	)
-	n := 0
-	for _, nd := range ix.g.Nodes() {
-		if nd.Vec == nil {
-			continue
-		}
-		g.Insert(annNode{QN: nd.QN, Vec: vector.F32(nd.Vec)})
-		n++
-	}
-	ix.ann = g
-	ix.logger.Debug().Int("vectors", n).Msg("built HNSW index")
 }
 
 // NewEmbedder builds the shared embedder pointed at a llama.cpp-compatible
@@ -249,59 +175,42 @@ func NewEmbedder(ctx context.Context, endpoint, model string, dims, maxInputChar
 // rebuild — it becomes an incremental embed.
 func (ix *Index) Build(ctx context.Context) error {
 	nodes := ix.g.Nodes()
+	texts := make([]string, len(nodes))
+	for i, n := range nodes {
+		texts[i] = nodeText(n)
+	}
 
 	ix.mu.Lock()
 	// Partition into cache hits (apply immediately) and misses (embed in batch).
 	var missNodes []*graph.Node
 	var missTexts []string
 	hits := 0
-	for _, n := range nodes {
-		txt := nodeText(n)
-		if vec, ok := ix.cache[txt]; ok {
+	for i, n := range nodes {
+		if vec, ok := ix.cache[texts[i]]; ok {
 			ix.g.SetVec(n.QN, vec)
 			hits++
 			continue
 		}
 		missNodes = append(missNodes, n)
-		missTexts = append(missTexts, txt)
+		missTexts = append(missTexts, texts[i])
 	}
 	noEmbed := ix.noEmbed
 	ix.mu.Unlock()
 
 	if noEmbed && len(missTexts) > 0 {
 		// Never call the embedder: leave these nodes without a vector. The
-		// lexical channel still indexes every node's text (rebuildLexLocked),
-		// so Search degrades to its lexical channel instead of silently
-		// re-embedding a whole repo per query, or failing outright when the
-		// embedder is unreachable — see the noEmbed field's doc comment.
-		ix.mu.Lock()
-		ix.rebuildLexLocked()
-		ix.mu.Unlock()
+		// lexical channel still indexes every node's text, so Search degrades to
+		// it instead of silently re-embedding a whole repo per query, or failing
+		// outright when the embedder is unreachable — see the noEmbed field's
+		// doc comment.
+		ix.lex.sync(nodes, texts)
 		ix.logger.Info().Int("cache_hits", hits).Int("embedded", 0).Int("unembedded", len(missTexts)).Bool("noEmbed", true).
 			Msg("recall index ready (no-embed: lexical search only)")
 		return nil
 	}
 
 	if len(missTexts) == 0 {
-		// All vectors cached (snapshot load). If the snapshot also carried a
-		// serialized HNSW, deserialize it and SKIP the rebuild — the rebuild is
-		// the dominant cold-load cost. Fall back to rebuild on any load failure or
-		// vector-count mismatch (stale/partial dump).
-		ix.mu.Lock()
-		dump := ix.pendingHNSW
-		ix.pendingHNSW = nil
-		ix.mu.Unlock()
-		if loaded := ix.tryLoadHNSW(dump); loaded {
-			ix.mu.Lock()
-			ix.rebuildLexLocked()
-			ix.mu.Unlock()
-			ix.logger.Info().Int("cache_hits", hits).Int("embedded", 0).Msg("recall index ready (all cached, HNSW from snapshot)")
-			return nil
-		}
-		ix.mu.Lock()
-		ix.rebuildANNLocked()
-		ix.rebuildLexLocked()
-		ix.mu.Unlock()
+		ix.lex.sync(nodes, texts)
 		ix.logger.Info().Int("cache_hits", hits).Int("embedded", 0).Msg("recall index ready (all cached)")
 		return nil
 	}
@@ -315,10 +224,8 @@ func (ix *Index) Build(ctx context.Context) error {
 		ix.g.SetVec(n.QN, vecs[i])
 		ix.cache[missTexts[i]] = vecs[i]
 	}
-	// The graph's vectors are now complete; (re)build the ANN index over them.
-	ix.rebuildANNLocked()
-	ix.rebuildLexLocked()
 	ix.mu.Unlock()
+	ix.lex.sync(nodes, texts)
 	ix.logger.Info().Int("cache_hits", hits).Int("embedded", len(vecs)).Msg("recall index embedded")
 	return nil
 }
@@ -441,10 +348,8 @@ func (s Select) matches(n *graph.Node) bool {
 // Search returns the top-k nodes most similar to query. kinds restricts results
 // to those node kinds (nil/empty = any); repoFilter restricts to one repository.
 //
-// Default path is HNSW (O(log N) traversal of the ANN index); a kind/repo filter
-// is applied AFTER the ANN fetch, so the fetch is widened to compensate for hits
-// dropped by the filter. SetBruteForce switches to the exact O(N·D) scan for A/B
-// comparison of recall and latency.
+// The semantic channel compares the query with every node that passes the
+// filters, so it is exact; its time grows with nodes times dimensions.
 func (ix *Index) Search(ctx context.Context, query string, kinds map[string]bool, repoFilter string, sel Select, k int) ([]Hit, error) {
 	t0 := time.Now()
 	qv, err := ix.embedder.EmbedQuery(ctx, query)
@@ -455,17 +360,13 @@ func (ix *Index) Search(ctx context.Context, query string, kinds map[string]bool
 	t1 := time.Now()
 
 	ix.mu.Lock()
-	brute, ann, stats := ix.useBruteForce, ix.ann, ix.stats
+	stats := ix.stats
 	ix.mu.Unlock()
 
 	// The caller named a SET. Resolve it from the graph, then rank inside it.
-	// The similarity channels cannot do this: they choose candidates by the
-	// query and only then drop the ones outside the set, so a member is returned
-	// solely when the query happened to retrieve it — the reason searchHNSW
-	// over-fetches, and the reason a predicate matching 30 entries could answer
-	// with 2. The tool's own kinds stay a filter: scoping is not naming, and
-	// selecting on every search would trade an O(log N) traversal for a
-	// whole-graph scan.
+	// The two channels below cannot do this: each keeps its best few for the
+	// query, so a predicate matching 30 entries could answer with fewer. The
+	// tool's own kinds stay a filter: scoping is not naming.
 	if !sel.Empty() {
 		hits := ix.searchSelected(query, qv, kinds, repoFilter, sel, k)
 		stats.recordSearch()
@@ -481,12 +382,7 @@ func (ix *Index) Search(ctx context.Context, query string, kinds map[string]bool
 	if semK < 20 {
 		semK = 20
 	}
-	var sem []Hit
-	if brute || ann == nil {
-		sem = ix.searchBrute(qv, kinds, repoFilter, sel, semK)
-	} else {
-		sem = ix.searchHNSW(qv, ann, kinds, repoFilter, sel, semK)
-	}
+	sem := ix.searchSemantic(qv, kinds, repoFilter, sel, semK)
 	stats.recordSemanticCall()
 
 	q := normalizeQuery(query)
@@ -945,66 +841,61 @@ func wants(n *graph.Node, kinds map[string]bool, repoFilter string, sel Select) 
 	return sel.matches(n)
 }
 
-// searchHNSW traverses the ANN index. With a filter present it over-fetches
-// (×4, min +20) so enough survivors remain after filtering to fill k. Only the
-// tool's scope is compensated for here: a set the caller NAMED never reaches
-// this path, because Search resolves it against the graph instead of hoping the
-// ANN neighbourhood contains enough of it.
-func (ix *Index) searchHNSW(qv []float32, ann *hnsw.HNSW[annNode], kinds map[string]bool, repoFilter string, sel Select, k int) []Hit {
-	fetchK := k
-	if len(kinds) > 0 || repoFilter != "" {
-		// Over-fetch generously: when a kind filter is set (e.g. code-only),
-		// the nearest ANN neighbours can ALL be the excluded kind (docs/sections),
-		// which would filter down to zero. Fetch a large fixed floor so enough of
-		// the requested kind survives to fill k. Cheap at this graph size.
-		fetchK = k*4 + 20
-		if fetchK < 200 {
-			fetchK = 200
-		}
+// searchSemantic returns the k embedded nodes closest to qv by cosine, best
+// first, equal scores by QN. It compares every node that passes the filters, so
+// a filter never costs a result, and keeps only k of them.
+func (ix *Index) searchSemantic(qv []float32, kinds map[string]bool, repoFilter string, sel Select, k int) []Hit {
+	if k <= 0 {
+		return nil
 	}
-	q := annNode{Vec: vector.F32(qv)}
-	neighbors := ann.Search(q, fetchK, 64)
-
-	hits := make([]Hit, 0, k)
-	for _, nb := range neighbors {
-		n, ok := ix.g.Get(nb.QN)
-		if !ok || n.Vec == nil {
-			continue
-		}
-		if !wants(n, kinds, repoFilter, sel) {
-			continue
-		}
-		hits = append(hits, ix.hit(n, cosine(qv, n.Vec)))
-		if len(hits) >= k {
-			break
-		}
-	}
-	return hits
-}
-
-// searchBrute is the exact O(N·D) cosine scan over every embedded node — the
-// correctness baseline the HNSW path is A/B tested against.
-func (ix *Index) searchBrute(qv []float32, kinds map[string]bool, repoFilter string, sel Select, k int) []Hit {
-	type scored struct {
-		n     *graph.Node
-		score float32
-	}
-	var all []scored
+	sim := cosineTo(qv)
+	best := make(scoredHeap, 0, k)
 	for _, n := range ix.g.Nodes() {
 		if n.Vec == nil || !wants(n, kinds, repoFilter, sel) {
 			continue
 		}
-		all = append(all, scored{n: n, score: cosine(qv, n.Vec)})
+		s := scoredNode{n: n, score: sim(n.Vec)}
+		switch {
+		case s.score != s.score: // NaN: no rank, and at the root it would never leave
+		case len(best) < k:
+			heap.Push(&best, s)
+		case s.above(best[0]):
+			best[0] = s
+			heap.Fix(&best, 0)
+		}
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
-	if k > len(all) {
-		k = len(all)
-	}
-	hits := make([]Hit, 0, k)
-	for _, s := range all[:k] {
-		hits = append(hits, ix.hit(s.n, s.score))
+	sort.Slice(best, func(i, j int) bool { return best[i].above(best[j]) })
+	hits := make([]Hit, len(best))
+	for i, s := range best {
+		hits[i] = ix.hit(s.n, s.score)
 	}
 	return hits
+}
+
+type scoredNode struct {
+	n     *graph.Node
+	score float32
+}
+
+func (a scoredNode) above(b scoredNode) bool {
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	return a.n.QN < b.n.QN
+}
+
+// scoredHeap is a min-heap on rank: its root is the weakest node kept.
+type scoredHeap []scoredNode
+
+func (h scoredHeap) Len() int           { return len(h) }
+func (h scoredHeap) Less(i, j int) bool { return h[j].above(h[i]) }
+func (h scoredHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *scoredHeap) Push(x any)        { *h = append(*h, x.(scoredNode)) }
+func (h *scoredHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }
 
 // hit renders a graph node + its similarity score as a search Hit. A child
@@ -1087,18 +978,29 @@ func nodeTitle(n *graph.Node) string {
 	return graph.DisplayTitle(n)
 }
 
-func cosine(a, b []float32) float32 {
-	if len(a) != len(b) || len(a) == 0 {
-		return 0
+func cosine(a, b []float32) float32 { return cosineTo(a)(b) }
+
+// cosineTo returns the cosine similarity to a, with a's norm computed once for
+// all the vectors it is compared with.
+func cosineTo(a []float32) func(b []float32) float32 {
+	var na float64
+	for _, x := range a {
+		na += float64(x) * float64(x)
 	}
-	var dot, na, nb float64
-	for i := range a {
-		dot += float64(a[i]) * float64(b[i])
-		na += float64(a[i]) * float64(a[i])
-		nb += float64(b[i]) * float64(b[i])
+	na = math.Sqrt(na)
+	return func(b []float32) float32 {
+		if len(a) != len(b) || na == 0 {
+			return 0
+		}
+		var dot, nb float64
+		for i, x := range a {
+			y := float64(b[i])
+			dot += float64(x) * y
+			nb += y * y
+		}
+		if nb == 0 {
+			return 0
+		}
+		return float32(dot / (na * math.Sqrt(nb)))
 	}
-	if na == 0 || nb == 0 {
-		return 0
-	}
-	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))
 }

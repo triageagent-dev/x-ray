@@ -138,7 +138,7 @@ func TestIndex_RejectsDimensionMismatch(t *testing.T) {
 }
 
 // TestSearchByEmbedding_RejectsDimensionMismatchQuery: a caller-supplied
-// query vector of the wrong length must not reach fogfish/hnsw. It is a
+// query vector of the wrong length must not reach the cosine scan. It is a
 // clean miss, not a panic.
 func TestSearchByEmbedding_RejectsDimensionMismatchQuery(t *testing.T) {
 	store := newRawStore(nil)
@@ -160,7 +160,7 @@ func TestSearchByEmbedding_RejectsDimensionMismatchQuery(t *testing.T) {
 
 // TestSearch_RejectsDimensionMismatchQuery: once the index dimension is
 // established, a live query embed of a different length (e.g. a provider
-// swap mid-process) is rejected, not passed into fogfish/hnsw.
+// swap mid-process) is rejected, not passed into the cosine scan.
 func TestSearch_RejectsDimensionMismatchQuery(t *testing.T) {
 	ctx := context.Background()
 	srv := statefulEmbeddingServer(t, []float32{1, 0, 0, 0}, []float32{1, 0, 0, 0, 0, 0, 0, 0})

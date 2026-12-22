@@ -53,7 +53,7 @@ turns counting off for the life of the process.
 
 ## Snapshot
 
-Owner: `internal/codegraph/engine/snapshot.go`, `hnswcodec.go`.
+Owner: `internal/codegraph/engine/snapshot.go`.
 
 `WriteSnapshot` encodes the header and then the body as two consecutive gob
 values into one gzip stream, so a reader can decode the first value and stop.
@@ -62,7 +62,7 @@ That is how a server registers dozens of maps without decoding a single graph.
 * **Header** (small, always resident): Version, Label, RepoPath, BuiltAt,
   Fingerprint, Nodes, Edges, Summary, SummarySource, SummaryVec.
 * **Body** (heavy, loaded on first hit): `Files` (parsed nodes and edges),
-  `Cache` (every vector, verbatim), `HNSW` (the built ANN), `Meta` (opaque
+  `Cache` (every vector, verbatim), `Meta` (opaque
   per-node attributes that X-Ray round-trips and never reads).
 
 A `Dims` mismatch in the fingerprint is a hard rejection, because those vectors
@@ -71,10 +71,10 @@ cap (`MaxInputChars`, `MaxInputTokens`): a map built before the token window
 existed carries 0 and is rebuilt. A model *name* difference only warns:
 a llama.cpp sidecar serves whatever GGUF is loaded regardless of its label.
 
-`Body.HNSW` is additive. When absent the loader rebuilds the ANN; when present
-it deserializes, skipping the insert loop that is the dominant cold-load cost
-(several seconds for a 4.5k-node graph, recurring on every pod start and after
-every idle eviction).
+There is no vector index to store or to load: a search scans the vectors
+themselves. A file written before that carries one in `Body.HNSW`, which is
+ignored. An older server that reads a newer file finds none and builds its own
+at load.
 
 **Encryption** (`snapshotkeys.go`). gob keeps strings as plain bytes, so a
 snapshot is a readable dump of every node under gzip — and maps travel as OCI
@@ -95,7 +95,7 @@ at rest, not the MCP API.
 Owner: `internal/codegraph/engine/registry.go`.
 
 There is no merged graph. Each map keeps its own graph and index, with its own
-HNSW and embedding cache, so ranking never bleeds across projects. An exact
+vectors and embedding cache, so ranking never bleeds across projects. An exact
 `map=` label is a free fast path with no embedding. Otherwise the map hint and
 the query are embedded together and cosine-ranked against every resident
 summary vector; an explicit hint collapses fanout to 1.
@@ -112,9 +112,9 @@ Owner: `internal/codegraph/index/index.go`, `lexical.go`.
 One `EmbedQuery` per search, the only embedder call on the hot path. Two
 channels then run:
 
-* **Semantic**, over HNSW, over-fetched to `max(3k, 20)` so fusion has depth.
-  Kind and repo filters apply after the ANN fetch, so the fetch widens to
-  compensate.
+* **Semantic**, an exact cosine scan of every node that passes the kind and repo
+  filters, over-fetched to `max(3k, 20)` so fusion has depth. Its time grows with
+  nodes times dimensions: about 8 ms at 20,000 nodes of 256 dimensions.
 * **Lexical**, per-word trigram matching behind a `minCoverage` gate on query
   tokens, resolved through the corpus vocabulary rather than through documents.
   Trigrams point at the words containing them and words point at the nodes using
@@ -175,7 +175,8 @@ Owner: `internal/codegraph/engine/update.go`.
 The serving process holds the live graph, so `xray graph update <file>` is a
 thin HTTP client onto it and works in the static build too. Changed files are
 re-parsed, and because the cache is keyed by node text only genuinely changed
-nodes reach the embedder. A one-file edit lands in roughly 10 to 70 ms.
+nodes reach the embedder. The keyword index re-reads the same nodes and no
+others, and the vectors need no index. A one-file edit lands in roughly 10 to 70 ms.
 
 A CGO-free build indexes the Markdown and YAML in a batch and reports code
 files as skipped rather than refusing the whole thing. Paths that resolve to no

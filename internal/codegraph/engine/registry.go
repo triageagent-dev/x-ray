@@ -6,7 +6,7 @@ package engine
 // after an idle TTL (its tiny routing vector stays resident so it can be revived).
 //
 // There is no merged graph: each project's *graph.Graph + *index.Index (with its
-// own HNSW + embedding cache) is independent, so search ranking never bleeds
+// own vectors + embedding cache) is independent, so search ranking never bleeds
 // across projects and a project's whole footprint drops in one eviction.
 
 import (
@@ -49,7 +49,7 @@ type projectEntry struct {
 	encrypted bool
 
 	mu          sync.RWMutex
-	ixr         *Indexer // nil when evicted; holds THIS project's own graph+index+HNSW
+	ixr         *Indexer // nil when evicted; holds THIS project's own graph+index
 	loaded      bool
 	dirty       bool // in-memory graph has edits not yet flushed to the snapshot
 	notesOnly   bool // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes

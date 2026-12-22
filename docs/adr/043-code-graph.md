@@ -138,8 +138,9 @@ repos ──► parse (Tree-sitter + doc/yaml ingesters) ──► in-mem graph
   X-Ray's `internal/vectorstore.Embedder`.
 - Search is an **exact brute-force cosine scan**. At 10³–10⁴ nodes it is
   sub-millisecond and the query-embedding round-trip dominates; recall is 100%.
-  The `Index.Search` interface hides this so HNSW can swap in past ~10⁵ nodes
-  (e.g. many repos) without touching callers.
+  An HNSW graph stood here for a while. It cannot forget a vector, so every edit
+  rebuilt it (seconds at 20,000 nodes), and it missed some of the nearest nodes;
+  the exact scan came back (`TestSearchSemantic_IsExactUnderAFilter`).
 - Embeddings are **cached by node text**, so an incremental rebuild only embeds
   genuinely changed nodes.
 
@@ -212,8 +213,8 @@ so editor/agent hooks keep it current without a full rebuild:
 **Negative / risks**
 - Call resolution is heuristic; common-name methods stay external until Tier-2
   coverage grows (per-language extractors are real work).
-- Brute-force cosine is exact but linear; many-repo scale (≥~10⁵ nodes) will need
-  the HNSW swap behind `Index.Search`.
+- Brute-force cosine is exact but linear: a map of ~10⁵ nodes pays tens of
+  milliseconds per search.
 - In-memory only: a restart re-parses (fast) but loses nothing durable — there is
   no persistence story yet (acceptable; the repo on disk is the source of truth).
 - The local mode depends on a running llama.cpp embeddings endpoint.

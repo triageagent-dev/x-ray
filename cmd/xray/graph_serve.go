@@ -41,8 +41,8 @@ func runServe(argv []string) error {
 	dims := fs.Int("embedding-dims", 256, "embedding output dimensions (Matryoshka truncation)")
 	maxInputChars := fs.Int("embedding-max-input-chars", 8192, "hard cap in bytes on a node's text before embedding — set below the model's token window × ~3.5 (nomic 2048-tok → 8192; bge/MiniLM 512-tok → ~1800). A bound, not a fit: bytes per token vary with the text, so a dense input under the cap can still exceed the window and be rejected by the model; -embedding-max-input-tokens cuts it to the window")
 	maxInputTokens := fs.Int("embedding-max-input-tokens", 0, "the model's input window in tokens (0 = unknown); an input over it is cut to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp POST /tokenize). nomic-embed-text-v2-moe reads 512.")
-	bruteForce := fs.Bool("brute-force", false, "use the exact O(N·D) brute-force cosine scan instead of the HNSW ANN index (for A/B comparison; HNSW is the default)")
-	snapshotDir := fs.String("snapshot-dir", "", "if set, periodically + on shutdown write each repo's live graph to <dir>/<label>.graph.gob.gz (with persisted HNSW), so the latest .gob is always on disk and pushable as an OCI snapshot image. Empty = in-memory only.")
+	bruteForce := fs.Bool("brute-force", false, "no effect: every search is an exact scan; accepted so that existing commands keep working")
+	snapshotDir := fs.String("snapshot-dir", "", "if set, periodically + on shutdown write each repo's live graph to <dir>/<label>.graph.gob.gz, so the latest .gob is always on disk and pushable as an OCI snapshot image. Empty = in-memory only.")
 	snapshotEvery := fs.Duration("snapshot-interval", 5*time.Minute, "how often to flush the live graph to -snapshot-dir (0 = only on shutdown)")
 	noSeed := fs.Bool("no-seed", false, "ignore an existing <snapshot-dir>/<label>.graph.gob.gz and always cold-build (parse + embed every node)")
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
@@ -72,7 +72,7 @@ func runServe(argv []string) error {
 
 	// Warm seed: when -snapshot-dir already holds this repo's gob, rebuild the live
 	// graph from it instead of re-parsing and re-embedding every node. The gob
-	// carries the text→vector cache and the serialized HNSW, so startup is a load
+	// carries the text→vector cache, so startup is a load
 	// rather than a full embed pass. Falls back to a cold build whenever the gob is
 	// absent, unreadable, or built under a different embedding fingerprint — seeding
 	// is an optimization and must never be the reason the server refuses to start.
@@ -87,8 +87,7 @@ func runServe(argv []string) error {
 		}
 	}
 	if *bruteForce {
-		ixr.Index().SetBruteForce(true)
-		logger.Info().Msg("search: brute-force exact scan (HNSW disabled via -brute-force)")
+		logger.Warn().Msg("-brute-force has no effect: every search is an exact scan")
 	}
 
 	// Parsing allocates large transient Tree-sitter trees; once the graph +
@@ -118,7 +117,7 @@ func runServe(argv []string) error {
 	logger.Info().Str("addr", *addr).Msg("recall MCP server ready")
 
 	// In-memory only unless -snapshot-dir is set. When set, flush the live graph
-	// (with its persisted HNSW) to disk periodically AND on SIGINT/SIGTERM, so the
+	// to disk periodically AND on SIGINT/SIGTERM, so the
 	// latest .gob.gz is always available — instant warm reload, and pushable as an
 	// OCI snapshot image. The graph stays the source of truth; this just mirrors it.
 	srv := &http.Server{Addr: *addr, Handler: httpguard.Wrap(mux, accessCfg)}
@@ -257,8 +256,8 @@ func seedFromSnapshot(ctx context.Context, specs []string, snapshotDir string, n
 	return ixr, encrypted, nil
 }
 
-// snapshotAll writes each served repo's current in-memory graph (with its built
-// HNSW) to <dir>/<label>.graph.gob.gz. Returns the number of repos written.
+// snapshotAll writes each served repo's current in-memory graph
+// to <dir>/<label>.graph.gob.gz. Returns the number of repos written.
 // SnapshotFor requires a single-repo indexer; with multiple repos served it logs
 // and skips (the local-dev graph is single-repo — the common case).
 //
@@ -316,7 +315,7 @@ func registerAdminEndpoints(mux *http.ServeMux, ixr *engine.Indexer, logger zero
 	})
 
 	// GET /search?q=…&kind=all|code|docs&limit=…[&attr=k=v][&order=key[:desc]][&project=repo-label] — the same
-	// hybrid search (HNSW semantic + trigram lexical, fused by RRF) that backs
+	// hybrid search (semantic + trigram lexical, fused by RRF) that backs
 	// search_graph/search_graph_docs, reachable over plain HTTP for the browser
 	// UI (which can't speak MCP directly outside an MCP-Apps host). project, when
 	// this server serves more than one repo (-repo a=...,b=...), narrows to one

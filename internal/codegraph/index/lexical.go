@@ -1,9 +1,12 @@
 package index
 
 import (
+	"hash/maphash"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 )
 
 // Lexical (keyword) retrieval for the graph index, fused with the semantic
@@ -54,6 +57,21 @@ type trigramIndex struct {
 	// channel in Search.
 	titleDocs map[string]map[string]struct{}
 	titles    map[string]string
+
+	// sigs is a hash of the title and text each QN was indexed with, so sync
+	// can tell the nodes that changed from the ones that did not.
+	sigs map[string]uint64
+}
+
+var sigSeed = maphash.MakeSeed()
+
+func textSig(title, content string) uint64 {
+	var h maphash.Hash
+	h.SetSeed(sigSeed)
+	h.WriteString(title)
+	h.WriteByte(0)
+	h.WriteString(content)
+	return h.Sum64()
 }
 
 func newTrigramIndex() *trigramIndex {
@@ -63,6 +81,7 @@ func newTrigramIndex() *trigramIndex {
 		gramWords: make(map[string]map[string]struct{}),
 		titleDocs: make(map[string]map[string]struct{}),
 		titles:    make(map[string]string),
+		sigs:      make(map[string]uint64),
 	}
 }
 
@@ -79,16 +98,45 @@ func trigrams(s string) []string {
 	return out
 }
 
-// reset drops every posting. Callers rebuilding the whole index take the write
-// lock once via this rather than deleting item by item.
-func (idx *trigramIndex) reset() {
+// sync makes the index describe exactly nodes, whose texts are given alongside.
+// Only a node that is new, gone, or reads differently is touched, and a search
+// sees the index before the change or after it, never between.
+func (idx *trigramIndex) sync(nodes []*graph.Node, texts []string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	idx.words = make(map[string][]string)
-	idx.wordDocs = make(map[string]map[string]struct{})
-	idx.gramWords = make(map[string]map[string]struct{})
-	idx.titleDocs = make(map[string]map[string]struct{})
-	idx.titles = make(map[string]string)
+	live := make(map[string]struct{}, len(nodes))
+	for i, n := range nodes {
+		live[n.QN] = struct{}{}
+		title := nodeTitle(n)
+		sig := textSig(title, texts[i])
+		if old, ok := idx.sigs[n.QN]; ok && old == sig {
+			continue
+		}
+		idx.indexLocked(n.QN, title, texts[i])
+		idx.sigs[n.QN] = sig
+	}
+	for qn := range idx.words {
+		if _, ok := live[qn]; !ok {
+			idx.removeLocked(qn)
+		}
+	}
+}
+
+// removeLocked drops one node's postings. Caller must hold idx.mu for writing.
+func (idx *trigramIndex) removeLocked(qn string) {
+	for _, w := range idx.words[qn] {
+		idx.dropWordLocked(w, qn)
+	}
+	if nt, ok := idx.titles[qn]; ok {
+		docs := idx.titleDocs[nt]
+		delete(docs, qn)
+		if len(docs) == 0 {
+			delete(idx.titleDocs, nt)
+		}
+	}
+	delete(idx.words, qn)
+	delete(idx.titles, qn)
+	delete(idx.sigs, qn)
 }
 
 // index adds or replaces one node's postings. Trigrams are computed only for a
@@ -96,24 +144,14 @@ func (idx *trigramIndex) reset() {
 // growth rather than corpus size — the later files of a repo are nearly free
 // because they reuse words the earlier ones already introduced.
 func (idx *trigramIndex) index(qn, title, content string) {
-	words := lexFields(strings.ToLower(title + " " + content))
-
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.indexLocked(qn, title, content)
+}
 
-	if old, ok := idx.words[qn]; ok {
-		for _, w := range old {
-			idx.dropWordLocked(w, qn)
-		}
-	}
-	if old, ok := idx.titles[qn]; ok {
-		if docs := idx.titleDocs[old]; docs != nil {
-			delete(docs, qn)
-			if len(docs) == 0 {
-				delete(idx.titleDocs, old)
-			}
-		}
-	}
+func (idx *trigramIndex) indexLocked(qn, title, content string) {
+	words := lexFields(strings.ToLower(title + " " + content))
+	idx.removeLocked(qn)
 	if nt := normalizeQuery(title); nt != "" {
 		idx.titles[qn] = nt
 		docs, seen := idx.titleDocs[nt]

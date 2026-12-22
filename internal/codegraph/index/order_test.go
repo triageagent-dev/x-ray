@@ -39,7 +39,6 @@ func studentCorpus(t *testing.T) *Index {
 	g := graph.New()
 	g.Build(graph.RepoGraph{Repo: "h", Nodes: nodes, Edges: edges})
 	ix := New(g, &hashEmbedder{dims: 8}, zerolog.Nop())
-	ix.SetBruteForce(true)
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -148,7 +147,6 @@ func TestSearch_OrderFallsBackToStringCompare(t *testing.T) {
 	g := graph.New()
 	g.Build(graph.RepoGraph{Repo: "m", Nodes: nodes})
 	ix := New(g, &hashEmbedder{dims: 8}, zerolog.Nop())
-	ix.SetBruteForce(true)
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}

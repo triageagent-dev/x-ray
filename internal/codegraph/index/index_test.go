@@ -95,10 +95,6 @@ func TestSearchStatsPartitionInvariant(t *testing.T) {
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	// Force the exact scan so the semantic ranking (hence which nodes survive
-	// the top-20 over-fetch) is deterministic, not an HNSW approximation.
-	ix.SetBruteForce(true)
-
 	ctx := context.Background()
 	totalHits := 0
 	search := func(query string, k int) []Hit {
@@ -188,10 +184,6 @@ func TestSearchStatsSharedAcrossUseStats(t *testing.T) {
 	g.Build(graph.RepoGraph{Repo: "t", Nodes: []parser.NodeInfo{
 		{Kind: "Doc", Name: "a", FilePath: "a.md", Content: "alpha content"},
 	}})
-	// Dims must be a multiple of 4 — the vector library's SIMD cosine path
-	// (used internally by the HNSW index this test deliberately exercises,
-	// unlike TestSearchStatsPartitionInvariant which forces brute-force)
-	// requires it.
 	emb := &statsStubEmbedder{
 		vecByText: map[string][]float32{"alpha content": {1, 0, 0, 0}},
 		queryVec:  []float32{1, 0, 0, 0},
@@ -297,7 +289,6 @@ func TestSearchAttrFilter(t *testing.T) {
 	if err := ix.Build(context.Background()); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	ix.SetBruteForce(true)
 
 	names := func(f AttrFilter) []string {
 		t.Helper()

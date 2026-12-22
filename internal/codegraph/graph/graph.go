@@ -208,12 +208,15 @@ func (g *Graph) Nodes() []*Node {
 	return out
 }
 
-// SetVec attaches an embedding to a node by qn.
+// SetVec attaches an embedding to a node by qn. The node is replaced, not
+// changed: a search reads nodes it got from Nodes or Get without the lock.
 func (g *Graph) SetVec(qn string, vec []float32) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if n, ok := g.nodes[qn]; ok {
-		n.Vec = vec
+		c := *n
+		c.Vec = vec
+		g.nodes[qn] = &c
 	}
 }
 

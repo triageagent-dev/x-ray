@@ -78,8 +78,7 @@ func (ixr *Indexer) Labels() []string {
 
 // NewIndexerFromSnapshot reconstructs an indexer from a pre-built snapshot
 // WITHOUT calling the embedder for any node: the snapshot's text→vec
-// cache is loaded first, so Build is all cache-hits and only (re)builds the HNSW
-// index. The embedder is retained solely for embedding queries at search time.
+// cache is loaded first, so Build is all cache-hits. The embedder is retained solely for embedding queries at search time.
 //
 // A snapshot built with `snapshot -no-embed` (snap.Header.NoEmbed) carries an
 // empty cache on purpose: this marks the loaded Index no-embed too
@@ -111,8 +110,7 @@ func NewIndexerFromSnapshot(ctx context.Context, snap *Snapshot, embedder index.
 	if snap.Header.NoEmbed {
 		ixr.ix.SetNoEmbed(true)
 	}
-	ixr.ix.LoadCache(snap.Body.Cache)     // every node text is now a cache hit (empty for a no-embed snapshot)
-	ixr.ix.SetPendingHNSW(snap.Body.HNSW) // deserialize the ANN instead of rebuilding (if present)
+	ixr.ix.LoadCache(snap.Body.Cache) // every node text is now a cache hit (empty for a no-embed snapshot)
 	if err := ixr.ix.Build(ctx); err != nil {
 		return nil, fmt.Errorf("build index from snapshot: %w", err)
 	}
@@ -122,7 +120,7 @@ func NewIndexerFromSnapshot(ctx context.Context, snap *Snapshot, embedder index.
 
 // NewIndexerFromResults builds an indexer from pre-constructed per-"file"
 // parser.Results (nodes + edges) rather than by parsing a repo on disk, then
-// runs the embed pass so every node gets a vector and the HNSW is built. This is
+// runs the embed pass so every node gets a vector. This is
 // the entry point for NON-code mental maps — e.g. a service dependency graph
 // (services as nodes, calls as edges) built from a JSON file — which reuse the
 // exact same graph/index/snapshot pipeline as code maps without any parsing (so
@@ -139,7 +137,7 @@ func NewIndexerFromResults(ctx context.Context, label, repoPath string, files ma
 	ixr.buildGraphLocked()
 
 	ixr.ix = index.New(ixr.g, embedder, logger)
-	if err := ixr.ix.Build(ctx); err != nil { // embed pass: embeds every node, builds HNSW
+	if err := ixr.ix.Build(ctx); err != nil { // embed pass: embeds every node
 		return nil, fmt.Errorf("build index from results: %w", err)
 	}
 	ixr.lastBuilt = time.Now()
@@ -226,8 +224,7 @@ func (ixr *Indexer) SnapshotFor(ctx context.Context, label string, fp EmbedFinge
 		Body: SnapshotBody{
 			Files: files,
 			Cache: ixr.ix.CacheSnapshot(),
-			HNSW:  ixr.ix.DumpHNSW(), // serialized ANN; load skips the rebuild
-			Meta:  ixr.meta,          // opaque attribute bag, round-tripped verbatim
+			Meta:  ixr.meta, // opaque attribute bag, round-tripped verbatim
 		},
 	}, nil
 }

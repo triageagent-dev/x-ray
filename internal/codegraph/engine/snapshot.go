@@ -89,7 +89,7 @@ type SnapshotHeader struct {
 	// unreadable — StaleFacts reports it, and nothing rejects the snapshot.
 	Facts int
 	// NoEmbed records that this snapshot was built with `snapshot -no-embed`:
-	// Body.Cache and Body.HNSW are empty on purpose (the embed pass was
+	// Body.Cache is empty on purpose (the embed pass was
 	// skipped), and SummaryVec is empty too. Additive like SummarySource/Facts
 	// — an older snapshot decodes it as false, correctly, since none of them
 	// were ever built this way. NewIndexerFromSnapshot reads it back to mark
@@ -106,11 +106,9 @@ func (h SnapshotHeader) StaleFacts() bool { return h.Facts < parser.FactsVersion
 type SnapshotBody struct {
 	Files map[string]parser.Result // relpath -> parsed Nodes+Edges
 	Cache map[string][]float32     // nodeText -> vector (the index cache, verbatim)
-	// HNSW is the serialized ANN index over Cache's vectors. Optional and
-	// additive (older snapshots leave it nil): when present, load deserializes it
-	// and SKIPS the rebuild (the dominant cold-load cost); when absent, load
-	// rebuilds the ANN from the vectors. No version bump — gob reads a missing
-	// field as nil and the load path falls back to rebuild.
+	// HNSW is the approximate vector index older versions wrote. Nothing writes
+	// or searches it since a search scans the vectors; it is declared so that
+	// `graph dump` can say how much of an older file it takes.
 	HNSW map[string][]byte
 	// Meta is an opaque, schema-free attribute bag per node: QN → arbitrary
 	// string key/values. The snapshot format assigns it NO meaning — recall never
@@ -118,7 +116,7 @@ type SnapshotBody struct {
 	// schema: a code graph might write {"visibility":"public"}, a service graph
 	// {"tier":"1","domain":"Platform","symptoms":"..."}. Keys live as constants in
 	// the writer's/reader's code, so adding an attribute is a change
-	// there with no format bump here. Optional and additive like HNSW — old
+	// there with no format bump here. Optional and additive — old
 	// snapshots decode it as nil, old readers ignore it, new readers tolerate it. All
 	// values are strings by design (a consumer does its own strconv), matching how
 	// mmap-cell data already stores typed values as text.

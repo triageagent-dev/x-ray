@@ -203,7 +203,7 @@ pre .token.comment { color: #8C877C; font-style: italic; }
 
       <rect class="box" x="496" y="52" width="190" height="100" rx="8"/><text class="t" x="512" y="78">Memory store</text>
       <text class="ts" x="512" y="98">keyword and trigram index</text>
-      <text class="ts" x="512" y="114">HNSW index, optional</text>
+      <text class="ts" x="512" y="114">vectors, optional</text>
       <text class="ts" x="512" y="130">public and private scope</text>
       <rect class="box hot" x="496" y="188" width="190" height="64" rx="8"/><text class="t" x="512" y="214">Cell cache</text><text class="ts" x="512" y="232">informer on MemoryCell</text>
       <rect class="box" x="496" y="276" width="190" height="64" rx="8"/><text class="t" x="512" y="302">Maps</text><text class="ts" x="512" y="320">gob snapshots, read only</text>
@@ -250,7 +250,7 @@ pre .token.comment { color: #8C877C; font-style: italic; }
   <h3>Base components</h3>
   <div class="tablewrap"><table>
     <tr><th>Component</th><th>Role</th></tr>
-    <tr><td class="k">HNSW</td><td>Nearest-neighbour search over embeddings. The memory store keeps one index per subject over its cells, rebuilt from the cells on restart without calling the embedder. Each map carries its own index inside its snapshot. Without an embedding endpoint both fall back to keyword search</td></tr>
+    <tr><td class="k">Semantic search</td><td>Nearest-neighbour search over embeddings. Exact: a query is compared with every candidate, so a change costs no index rebuild. The memory store reads the vectors from its cells on restart without calling the embedder. Each map carries its own inside its snapshot. Without an embedding endpoint both fall back to keyword search</td></tr>
     <tr><td class="k">Tree-sitter</td><td>The parser behind the code graph: Go with resolved call, import and inherit edges, ten more languages through a generic extractor. The grammars are C and link into the CGO build, which is why only that build parses (<a href="#s9">section 09</a>)</td></tr>
     <tr><td class="k">Kubernetes</td><td><code>MemoryCell</code> custom resources are the store: etcd persists, replicates and audits them</td></tr>
     <tr><td class="k">MCP</td><td>The agent interface to both kinds of memory, over streamable HTTP with OAuth 2.1 or a shared secret</td></tr>
@@ -338,7 +338,7 @@ spec:
     <tr><th>What</th><th>Where it lives</th><th>After a restart</th></tr>
     <tr><td class="k">Authored items</td><td>A <code>MemoryCell</code> per item, written by the server when it has a cluster client</td><td>Read back from the cache. Nothing is lost</td></tr>
     <tr><td class="k">Embeddings</td><td>The cell's <code>spec.embedding</code></td><td>Reused. The index is rebuilt without calling the embedding endpoint again</td></tr>
-    <tr><td class="k">Keyword, trigram and HNSW indexes</td><td>Process memory</td><td>Rebuilt from the cells at start</td></tr>
+    <tr><td class="k">Keyword, trigram and vector indexes</td><td>Process memory</td><td>Rebuilt from the cells at start</td></tr>
     <tr><td class="k">Items written with no cluster client</td><td>Process memory</td><td>Lost</td></tr>
     <tr><td class="k">Sign-in sessions</td><td>Cells, with token hashes keyed by a secret shared across replicas</td><td>Survive</td></tr>
     <tr><td class="k">MCP OAuth clients</td><td>Cells</td><td>Survive</td></tr>
@@ -347,7 +347,7 @@ spec:
     <tr><td class="k">Maps</td><td>A gob snapshot, mounted or carried in a cell</td><td>Reloaded from the snapshot</td></tr>
   </table></div>
   <h3>Gob snapshots</h3>
-  <p>A map is a pre-built graph saved as <code>&lt;name&gt;.graph.gob.gz</code> with its HNSW index. Loading a map embeds nothing in the pod. A snapshot reaches the server by one of three routes:</p>
+  <p>A map is a pre-built graph saved as <code>&lt;name&gt;.graph.gob.gz</code> with its vectors. Loading a map embeds nothing in the pod. A snapshot reaches the server by one of three routes:</p>
   <ul>
     <li><strong>A file.</strong> A snapshot in the directory named by <code>--mental-maps-dir</code>. The server walks it and loads every snapshot it finds, and watches it for new files.</li>
     <li><strong>Carried in a cell.</strong> A cell holds the gob in <code>data.graph</code>. The cell syncer decodes it and registers the map, and skips the work when the bytes are unchanged.</li>
@@ -367,7 +367,7 @@ spec:
       </defs>
       <rect class="box" x="16" y="88" width="124" height="56" rx="8"/><text class="t" x="30" y="112">Query</text><text class="ts" x="30" y="130">text · kind</text>
       <rect class="box" x="170" y="36" width="196" height="64" rx="8"/><text class="t" x="184" y="62">Lexical rank</text><text class="ts" x="184" y="82">phrase · tokens · trigrams</text>
-      <rect class="box" x="170" y="132" width="196" height="64" rx="8"/><text class="t" x="184" y="158">Semantic rank</text><text class="ts" x="184" y="178">embed query · HNSW cosine</text>
+      <rect class="box" x="170" y="132" width="196" height="64" rx="8"/><text class="t" x="184" y="158">Semantic rank</text><text class="ts" x="184" y="178">embed query · cosine</text>
       <rect class="box hot" x="396" y="84" width="132" height="64" rx="8"/><text class="t" x="410" y="110">Rank fusion</text><text class="ts" x="410" y="130">reciprocal rank</text>
       <rect class="box" x="558" y="84" width="148" height="64" rx="8"/><text class="t" x="572" y="110">Shaping</text><text class="ts" x="572" y="130">collapse · re-rank</text>
       <rect class="box" x="736" y="84" width="128" height="64" rx="8"/><text class="t" x="750" y="110">Results</text><text class="ts" x="750" y="130">capped per tool</text>
@@ -385,7 +385,7 @@ spec:
   <p>A candidate is admitted when it matches enough of the query: every token of a one- or two-token query, all but one of three or more. A token matches as a substring or within one edit of a word (none for tokens of one or two characters), so a misheard word still finds the item. An item's id is part of what it matches, and a query that is exactly an id returns that item first.</p>
   <p>The score is a bonus for the whole query in the title, a graded match per token (title above content, exact above fuzzy), a small trigram overlap, and a penalty for each token missed. Tokens are weighted by how distinctive they are among the candidates, as a smoothed inverse document frequency: a word nearly every item contains counts for little, matched or missed, and a word few contain dominates both. For a query of three or more tokens an item that fails the coverage rule is still admitted when the tokens it did match carry 35% of the query's weight, so "what is wrong with the bigquery export" finds the item that names BigQuery.</p>
   <h3>Semantic rank</h3>
-  <p>The query is embedded and compared to the HNSW index by cosine similarity. The default model is <code>gemini-embedding-001</code> at 128 dimensions, from Vertex AI (<code>--gcp-project</code>) or any OpenAI-compatible endpoint (<code>--embedding-endpoint</code>). Input is cut to 8000 bytes unless <code>--embedding-max-input-chars</code> says otherwise. That is a bound, not a fit: bytes per token vary with the text, and a dense input under it can still exceed the model's window. <code>--embedding-max-input-tokens</code> is the window (0, the default, means unknown; nomic-embed-text-v2-moe reads 512): an input over it is cut, when it is sent, to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp <code>POST /tokenize</code>), because llama.cpp refuses an over-window input instead of truncating it. Text with fewer bytes than the window is never counted. When the endpoint cannot count (an OpenAI-compatible gateway with no <code>/tokenize</code>, or a failing tokenizer), the byte-capped text is sent with a warning and the server's answer decides; a 404 or 405 from <code>/tokenize</code> turns counting off for the life of the process. Vertex AI truncates on its side and ignores the flag. <code>--semantic-score-gap</code> drops results more than a given cosine gap below the top hit.</p>
+  <p>The query is embedded and compared with the stored vectors by cosine similarity. The default model is <code>gemini-embedding-001</code> at 128 dimensions, from Vertex AI (<code>--gcp-project</code>) or any OpenAI-compatible endpoint (<code>--embedding-endpoint</code>). Input is cut to 8000 bytes unless <code>--embedding-max-input-chars</code> says otherwise. That is a bound, not a fit: bytes per token vary with the text, and a dense input under it can still exceed the model's window. <code>--embedding-max-input-tokens</code> is the window (0, the default, means unknown; nomic-embed-text-v2-moe reads 512): an input over it is cut, when it is sent, to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp <code>POST /tokenize</code>), because llama.cpp refuses an over-window input instead of truncating it. Text with fewer bytes than the window is never counted. When the endpoint cannot count (an OpenAI-compatible gateway with no <code>/tokenize</code>, or a failing tokenizer), the byte-capped text is sent with a warning and the server's answer decides; a 404 or 405 from <code>/tokenize</code> turns counting off for the life of the process. Vertex AI truncates on its side and ignores the flag. <code>--semantic-score-gap</code> drops results more than a given cosine gap below the top hit.</p>
   <p>A cell is embedded as its kind, scope, subject, title and content joined by spaces, cut to 1800 bytes on a character boundary (the batch limit of a local embedder is 2048 tokens, and a longer input is rejected outright). The store knows its embedding dimension and refuses a vector or a query of another length. If a search's whole top window is rejected on lookup, because every hit is a cell deleted or retired on another replica and still indexed here, the search ranks every cell exactly instead, so the cells that qualify are not starved. The embedding and index phases of each semantic search are reported separately as <code>xray.memory.search.phase.duration</code>.</p>
   <h3>Fusion</h3>
   <p>The two lists are combined by reciprocal rank, <code>1/(60+rank)</code> summed over the lists an item appears in. Ranks are used because cosine similarity and lexical scores are on different scales. An item in one list contributes one term. By default every query fuses both lists. <code>--search-lexical-shortcircuit</code> restores the older behaviour of skipping the embedding call when a keyword hit already covers the query.</p>
@@ -444,7 +444,7 @@ spec:
   <p>X-Ray is also a Go library, importable as <code>github.com/triageagent-dev/x-ray/v2</code>. Three packages cover the two ways an agent uses it, and they share one interface per kind of memory, so an agent written against the interface runs on either.</p>
   <div class="tablewrap"><table>
     <tr><th>Package</th><th>What it is</th><th>Implements</th></tr>
-    <tr><td class="k">memory</td><td>The memory store, run inside the program. Typed items, keyword and trigram index, an HNSW index when given an embedding endpoint, merging of restated facts, recall shaping and provenance. <code>WithFile</code> keeps it across restarts, <code>WithOrigin</code> says who the program's writes count as</td><td><code>Memory</code></td></tr>
+    <tr><td class="k">memory</td><td>The memory store, run inside the program. Typed items, keyword and trigram index, a vector index when given an embedding endpoint, merging of restated facts, recall shaping and provenance. <code>WithFile</code> keeps it across restarts, <code>WithOrigin</code> says who the program's writes count as</td><td><code>Memory</code></td></tr>
     <tr><td class="k">codegraph</td><td>The code graph, run inside the program. <code>Build</code> parses and embeds repositories, <code>UpdateGraph</code> re-indexes edited files, <code>Save</code> and <code>Load</code> use the snapshot format the server reads, and <code>Handler</code> offers the graph over MCP. Parsing needs the cgo build; loading and searching a snapshot do not</td><td><code>CodeGraph</code></td></tr>
     <tr><td class="k">xray</td><td>A client for a running X-Ray over MCP, with typed calls for both kinds of memory. <code>Connect</code> takes a URL and an optional bearer token; <code>Call</code> reaches any tool by name</td><td><code>Memory</code>, <code>CodeGraph</code></td></tr>
   </table></div>
@@ -459,7 +459,7 @@ spec:
   <div class="tablewrap"><table>
     <tr><th>Package</th><th>Holds</th></tr>
     <tr><td class="k">memstore</td><td><code>Item</code>, <code>Store</code> and <code>Searcher</code>; tags; private ownership, which is a <code>user:&lt;hash&gt;</code> tag with the cell's <code>subject</code> naming the instance that holds the item; event time; near-duplicate detection; the kind vocabulary; <code>Lexicon</code>, the vocabulary index on its own</td></tr>
-    <tr><td class="k">memstore/index</td><td>The HNSW cell index, the embedder and the query cache</td></tr>
+    <tr><td class="k">memstore/index</td><td>The vector cell index, the embedder and the query cache</td></tr>
     <tr><td class="k">memstore/hub</td><td>The live event hub. A <code>Transport</code> carries events between replicas; without one the hub is local</td></tr>
     <tr><td class="k">memstore/cellsync</td><td>The decisions made when a cell is reconciled into a store: keep it, delete it at its deadline, forget it, embed it or leave it out of the vector index. Also the conversion of a private cell written with the owner in <code>subject</code> to the owner tag</td></tr>
     <tr><td class="k">memstore/memtest</td><td>Fixtures for a host's tests</td></tr>
@@ -598,7 +598,7 @@ spec:
       <rect class="box" x="16" y="52" width="150" height="76" rx="8"/><text class="t" x="32" y="78">Sources</text><text class="ts" x="32" y="98">code, docs, manifests</text>
       <rect class="box" x="196" y="52" width="150" height="76" rx="8"/><text class="t" x="212" y="78">Parse</text><text class="ts" x="212" y="98">nodes and edges</text>
       <rect class="box" x="376" y="52" width="150" height="76" rx="8"/><text class="t" x="392" y="78">Embed</text><text class="ts" x="392" y="98">cached by node text</text>
-      <rect class="box hot" x="546" y="52" width="150" height="76" rx="8"/><text class="t" x="562" y="78">Snapshot</text><text class="ts" x="562" y="98">graph, vectors, HNSW</text>
+      <rect class="box hot" x="546" y="52" width="150" height="76" rx="8"/><text class="t" x="562" y="78">Snapshot</text><text class="ts" x="562" y="98">graph, vectors</text>
       <rect class="box cool" x="716" y="52" width="150" height="76" rx="8"/><text class="t" x="732" y="78">Registry</text><text class="ts" x="732" y="98">route, retrieve, fuse</text>
 
       <rect class="box ghost" x="446" y="-68" width="270" height="48" rx="8"/><text class="t" x="462" y="-46">Embedding endpoint</text><text class="ts" x="462" y="-30">OpenAI-compatible, run by you</text>
@@ -626,18 +626,18 @@ spec:
   <div class="tablewrap"><table>
     <tr><th>Part</th><th>Holds</th><th>Loaded</th></tr>
     <tr><td class="k">Header</td><td>Version, label, source path, build time, embedding fingerprint (model, dimensions, input cap), node and edge counts, routing summary and its source, routing vector</td><td>at start, always resident</td></tr>
-    <tr><td class="k">Body</td><td>Parsed nodes and edges, every vector verbatim, the built HNSW index, opaque per-node attributes that are round-tripped and never read</td><td>on the first hit</td></tr>
+    <tr><td class="k">Body</td><td>Parsed nodes and edges, every vector verbatim, opaque per-node attributes that are round-tripped and never read</td><td>on the first hit</td></tr>
   </table></div>
   <p>A mismatch in dimensions between the snapshot and the server is a hard rejection, because those vectors are not comparable with a query embedding. A difference in the model name only warns, since an embedding server answers with whatever model it has loaded. When the stored index is absent the loader rebuilds it; when present it is deserialised, which skips the insert loop that dominates a cold load. A snapshot built with <code>-no-embed</code> carries no vectors and is searched lexically only.</p>
   <h3>Encrypted snapshots</h3>
   <p>Strings in a gob are plain bytes, so an unencrypted snapshot is a readable dump of every node, and maps travel as OCI images. A snapshot can be written through age instead. The file keeps its name and layout and starts with the age header in place of the gzip magic; readers sniff for either, so one directory can hold both.</p>
   <p>The key reads and the recipient writes. A builder needs only the public recipient (<code>-snapshot-recipient</code>), so a CI job never holds a secret. A server holds the identity (<code>-snapshot-key</code>, or <code>--mental-maps-snapshot-key</code> on the memory server). A map read encrypted is re-encrypted to the identity's own public key on every flush, and the flush refuses rather than write plaintext. The identity encrypts nothing else, so a plaintext map and the notes map stay plaintext unless a recipient is also given. An encrypted map found with no matching key is skipped with a warning that names the flag, and the other maps still serve. This protects the file at rest. The running server holds every map in memory and answers in the clear, so access to the server stays the boundary for the data itself.</p>
   <h3>Route</h3>
-  <p>There is no merged graph. Each map keeps its own graph and index, with its own HNSW and embedding cache, so ranking never crosses projects. An exact <code>map</code> label is a fast path that needs no embedding. Otherwise the map hint and the query are embedded together and cosine-ranked against the summary vector of every resident map; an explicit hint reduces the fan-out to one, and <code>--mental-maps-route-fanout</code> sets it otherwise. An idle map is evicted after <code>--mental-maps-ttl-min</code> minutes; its small routing vector stays, so it is still reachable and reloads from disk on the next hit. The summary comes from an operator-written description, a README, or the symbol names, in that order, and the header records which.</p>
+  <p>There is no merged graph. Each map keeps its own graph and index, with its own vectors and embedding cache, so ranking never crosses projects. An exact <code>map</code> label is a fast path that needs no embedding. Otherwise the map hint and the query are embedded together and cosine-ranked against the summary vector of every resident map; an explicit hint reduces the fan-out to one, and <code>--mental-maps-route-fanout</code> sets it otherwise. An idle map is evicted after <code>--mental-maps-ttl-min</code> minutes; its small routing vector stays, so it is still reachable and reloads from disk on the next hit. The summary comes from an operator-written description, a README, or the symbol names, in that order, and the header records which.</p>
   <h3>Retrieve</h3>
   <p>Each search makes one query embedding, the only embedder call on the serve path, and then runs two channels.</p>
   <ul>
-    <li><strong>Semantic.</strong> HNSW, fetched at three times the limit and at least 20, so fusion has depth. A kind or repository filter applies after the index returns, so the fetch widens to compensate.</li>
+    <li><strong>Semantic.</strong> An exact cosine scan of the nodes that pass the kind and repository filters, fetched at three times the limit and at least 20, so fusion has depth.</li>
     <li><strong>Lexical.</strong> Per-word trigram matching behind a coverage gate: a query of one or two tokens must match all of them, a longer one two thirds, rounded up. Trigrams point at the words that contain them and words point at the nodes that use them, so a token is matched once per distinct word and only matching words are expanded to nodes. In code, trigrams discriminate poorly across declarations (every declaration contains <code>func</code>) and well across the vocabulary, which is why the index is built over words.</li>
   </ul>
   <p>The channels are combined by reciprocal rank fusion with k = 60. Rank is used and not score, because cosine similarity sits in a narrow band while the keyword score is an unbounded integer. Replies are lean: 5 pointers by default and 20 at most (up to 100 when a kind, attribute or ordering selects a set), and <code>get_graph_node</code> returns a full body with its relations in both directions.</p>
@@ -788,7 +788,7 @@ spec:
   </details>
 
   <details class="faq"><summary>Does it need an embedding model?</summary>
-  <p>No. Without <code>--embedding-endpoint</code> or <code>--gcp-project</code> search is lexical only: phrase, token and trigram scoring. The semantic list and the HNSW index appear when an embedder is configured.</p>
+  <p>No. Without <code>--embedding-endpoint</code> or <code>--gcp-project</code> search is lexical only: phrase, token and trigram scoring. The semantic list appears when an embedder is configured.</p>
   </details>
 
   <details class="faq"><summary>What happens when the pod restarts?</summary>

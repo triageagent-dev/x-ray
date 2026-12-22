@@ -97,7 +97,7 @@ var _ xray.CodeGraph = (*Graph)(nil)
 
 // Load reads a snapshot written by Save or by "xray graph snapshot" and returns
 // a graph over it. Nothing is parsed or embedded: the snapshot carries the
-// graph, the vectors and the built HNSW index, so loading is fast and works in a
+// graph and the vectors, so loading is fast and works in a
 // build without cgo. The embeddings must match the snapshot's fingerprint.
 func Load(ctx context.Context, path string, emb *Embeddings, opts ...LoadOption) (*Graph, error) {
 	var cfg loadConfig
@@ -135,7 +135,7 @@ type loadConfig struct{ keyFile string }
 // (made by "xray graph keygen").
 func WithSnapshotKey(file string) LoadOption { return func(c *loadConfig) { c.keyFile = file } }
 
-// Save writes the graph, with its vectors and HNSW index, to a snapshot file
+// Save writes the graph, with its vectors, to a snapshot file
 // that Load and "xray graph serve-snapshots" read. A
 // snapshot holds one repository, so Save needs a graph built from one; build
 // one Graph per repository to snapshot several.
