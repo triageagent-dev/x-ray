@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.19.3] - 2026-12-22
+
 ### Changed
 - **A lexical search works out the trigram overlap only for the items it could still bring into the result.** The overlap is a tie-breaker worth at most 20 points, but was worked out for every item that shares a trigram with the query, which took most of the time. The results are the same. At 20,000 items a search takes 24 ms, 94 ms before (`BenchmarkKeywordSearch`). The counter `search.kw_trigram_hits` now looks at those items only (`pkg/memstore`, `TestRankAndLimit_TheBoundIsWideEnough`, `TestKeywordSearch_TheBoundLeavesOutNoResult`).
 
