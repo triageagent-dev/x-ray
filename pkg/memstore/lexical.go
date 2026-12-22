@@ -155,6 +155,9 @@ func editDistanceWithin(a, b string, max int) bool {
 	if max <= 0 {
 		return false // a != b, so distance >= 1 > max
 	}
+	if max == 1 {
+		return withinOneEdit(a, b)
+	}
 	if asciiOnly(a) && asciiOnly(b) {
 		if absDiff(len(a), len(b)) > max {
 			return false
@@ -172,6 +175,37 @@ func editDistanceWithin(a, b string, max int) bool {
 // strings, indexed directly by byte (byte index == rune index for ASCII).
 // Mirrors editDistance's DP shape exactly (same recurrence, same min3), plus
 // the row-minimum early exit described on editDistanceWithin.
+// withinOneEdit is editDistanceWithin for the only tolerance the lexical search
+// uses: a and b are at most one inserted, deleted or replaced rune apart. After
+// their common prefix the rest must be equal once that one rune is skipped, so
+// it is one pass with no table and no allocation.
+func withinOneEdit(a, b string) bool {
+	i := 0
+	for i < len(a) && i < len(b) && a[i] == b[i] {
+		i++
+	}
+	// Back to the start of a rune the two strings share only a part of.
+	for i > 0 && ((i < len(a) && !utf8.RuneStart(a[i])) || (i < len(b) && !utf8.RuneStart(b[i]))) {
+		i--
+	}
+	a, b = a[i:], b[i:]
+	if a == "" || b == "" {
+		return utf8.RuneCountInString(a+b) <= 1
+	}
+	_, na := utf8.DecodeRuneInString(a)
+	_, nb := utf8.DecodeRuneInString(b)
+	return a[na:] == b[nb:] || a[na:] == b || a == b[nb:]
+}
+
+// joinWithinOneEdit is withinOneEdit(t, a+b) without building a+b.
+func joinWithinOneEdit(t, a, b string) bool {
+	if strings.HasPrefix(t, a) {
+		return withinOneEdit(t[len(a):], b)
+	}
+	// The one edit is in a, or at its end, so t must end in b.
+	return strings.HasSuffix(t, b) && withinOneEdit(t[:len(t)-len(b)], a)
+}
+
 func editDistanceWithinASCII(a, b string, max int) bool {
 	la, lb := len(a), len(b)
 	prev := make([]int, lb+1)
@@ -390,19 +424,24 @@ func idfWeight(df, n int) float64 {
 // ranks the same as a uniform weight. A repeated token computes its weight once.
 // It returns nil for an empty token list.
 func tokenWeights(toks []string, vocab *vocabIndex, n int) map[string]float64 {
+	return tokenWeightsFunc(toks, n, func(t string) int {
+		if vocab == nil {
+			return 0
+		}
+		return vocab.wordDocFreq(t)
+	})
+}
+
+// tokenWeightsFunc is tokenWeights with the document frequency from df.
+func tokenWeightsFunc(toks []string, n int, df func(string) int) map[string]float64 {
 	if len(toks) == 0 {
 		return nil
 	}
 	w := make(map[string]float64, len(toks))
 	for _, t := range toks {
-		if _, ok := w[t]; ok {
-			continue
+		if _, ok := w[t]; !ok {
+			w[t] = idfWeight(df(t), n)
 		}
-		df := 0
-		if vocab != nil {
-			df = vocab.wordDocFreq(t)
-		}
-		w[t] = idfWeight(df, n)
 	}
 	return w
 }
@@ -448,6 +487,31 @@ func tokenMatchQualityFields(nt string, ntf wordTokens, nc string, ncf wordToken
 		return wTokFuzzyCnt
 	}
 	return 0
+}
+
+// normSplitsNoWord reports whether the normalised text has the same words as the
+// lower-cased one. NormalizeQuery only ever splits a word further ("FooBar"), so
+// the same number of words is the same words. A token has no separator in it, so
+// it matches the one text exactly when it matches the other.
+func (c *lexicalCache) normSplitsNoWord() bool {
+	return c.built && c.titleNormWT.Len() == c.titleLowerWT.Len() && c.haystackNormWT.Len() == c.haystackLowerWT.Len()
+}
+
+// tokenMatchQualityKnown is tokenMatchQualityFields for a token of which it is
+// known whether the item matches it at all: one that does not is not looked for,
+// and one that matches nowhere else is a fuzzy match in the content.
+func tokenMatchQualityKnown(nt string, ntf wordTokens, nc string, t string, matches bool) int {
+	switch {
+	case !matches:
+		return 0
+	case strings.Contains(nt, t):
+		return wTokExactTle
+	case fuzzyWordMatchFields(ntf, t):
+		return wTokFuzzyTle
+	case strings.Contains(nc, t):
+		return wTokExactCnt
+	}
+	return wTokFuzzyCnt
 }
 
 // fuzzyTolerance is the allowed Levenshtein distance for a fuzzy word match,
@@ -498,7 +562,7 @@ func fuzzyWordMatchFields(wt wordTokens, t string) bool {
 			// concatenation only when its length could possibly match.
 			jn := wn + wt.RuneLen(i+1)
 			jtol := fuzzyTolerance(jn)
-			if absDiff(jn, tn) <= jtol && editDistanceWithin(t, word+wt.Word(i+1), jtol) {
+			if absDiff(jn, tn) <= jtol && jtol == 1 && joinWithinOneEdit(t, word, wt.Word(i+1)) {
 				return true
 			}
 		}
@@ -538,11 +602,7 @@ func softMatchCoverageFields(nt string, ntf wordTokens, nc string, ncf wordToken
 			matched++
 		}
 	}
-	need := len(toks)
-	if len(toks) >= 3 {
-		need = len(toks) - 1
-	}
-	return matched, matched >= need
+	return matched, matched >= neededTokens(len(toks))
 }
 
 // lexScoreFields scores an item against a query. Title and content arrive
@@ -560,6 +620,13 @@ func softMatchCoverageFields(nt string, ntf wordTokens, nc string, ncf wordToken
 //
 // The exact-phrase title bonus and the trigram tie-breaker are unweighted.
 func lexScoreFields(nt string, ntf wordTokens, nc string, ncf wordTokens, q string, toks []string, weights map[string]float64, trigramFrac float64) int {
+	return lexScore(nt, q, toks, weights, trigramFrac, func(i int) int {
+		return tokenMatchQualityFields(nt, ntf, nc, ncf, toks[i])
+	})
+}
+
+// lexScore is lexScoreFields with each token's match quality from quality.
+func lexScore(nt, q string, toks []string, weights map[string]float64, trigramFrac float64, quality func(token int) int) int {
 	score := 0
 	if q != "" && nt == q {
 		score += wExactTitle
@@ -568,10 +635,10 @@ func lexScoreFields(nt string, ntf wordTokens, nc string, ncf wordTokens, q stri
 	}
 
 	var matchedWeight, totalWeight float64
-	for _, t := range toks {
+	for i, t := range toks {
 		w := tokenWeight(weights, t)
 		totalWeight += w
-		tq := tokenMatchQualityFields(nt, ntf, nc, ncf, t)
+		tq := quality(i)
 		if tq > 0 {
 			matchedWeight += w
 		}
@@ -696,16 +763,22 @@ func normFieldsFor(it Item) (nt string, ntf wordTokens, nc string, ncf wordToken
 }
 
 func rankAndLimit(q string, toks []string, cands []Item, idx *trigramIndex, trigramCands map[string]struct{}, weights map[string]float64, limit int) ([]Item, bool) {
-	return rankAndLimitPerKind(q, toks, cands, idx, trigramCands, weights, limit, 0)
+	var frac map[string]float64
+	if idx != nil && len(toks) > 0 {
+		frac = idx.QueryOverlapScores(TokenGrams(toks))
+	}
+	return rankAndLimitPerKind(q, toks, cands, nil, frac, trigramCands, weights, limit, 0)
 }
 
 // rankAndLimitPerKind is rankAndLimit with a per-kind quota: when perKind is
 // positive, at most that many results of any one kind are returned, so a
 // dominant kind cannot fill the limit and starve the smaller ones. Relevance
 // order within a kind is kept and limit still caps the total.
-func rankAndLimitPerKind(q string, toks []string, cands []Item, idx *trigramIndex, trigramCands map[string]struct{}, weights map[string]float64, limit, perKind int) ([]Item, bool) {
+// cover holds the tokens an item is known to match (see vocabIndex.Coverage); an
+// item it does not name is read.
+func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string]uint64, fracByID map[string]float64, trigramCands map[string]struct{}, weights map[string]float64, limit, perKind int) ([]Item, bool) {
 	type scored struct {
-		it      Item
+		it      *Item // in cands: an item is large to move while sorting
 		score   int
 		matched int
 		// viaFallback marks an item admitted only through the
@@ -715,51 +788,65 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, idx *trigramInde
 		// from the coverage cutoff below, which enforces count-based coverage
 		// among items admitted by count.
 		viaFallback bool
+		// mass is the share of the query's weight the matched tokens carry.
+		mass float64
 	}
 	var hits []scored
 	trigramContributed := false
-	// Token trigrams are query-scoped: computing them once here instead of once
-	// per candidate keeps the allocations at O(tokens) per search.
-	//
-	// fracByID is computed once for the whole candidate set by
-	// QueryOverlapScores (one posting-list merge per query token) instead of per
-	// candidate. A nil map read (no index, or no overlap for an id) returns the
-	// zero value, so the per-candidate lookup needs no nil check.
-	var fracByID map[string]float64
-	if idx != nil && len(toks) > 0 {
-		fracByID = idx.QueryOverlapScores(TokenGrams(toks))
-	}
-	for _, it := range cands {
+	// fracByID is each item's trigram overlap with the query, computed once for the
+	// whole candidate set; an item it does not name has none.
+	hits = make([]scored, 0, len(cands))
+	for i := range cands {
+		it := &cands[i]
 		if len(toks) > 0 {
 			// lowerFieldsFor/normFieldsFor read it.lex, built once at index time,
 			// instead of redoing ToLower, NormalizeQuery and Fields on this
 			// candidate's title and content on every search.
-			nt, ntf, nc, ncf := lowerFieldsFor(it)
-			matched, ok := softMatchCoverageFields(nt, ntf, nc, ncf, toks)
+			var matched int
+			var ok bool
+			var mass float64
+			if mask, known := cover[it.ID]; known {
+				matched, mass = maskCoverage(mask, toks, weights)
+				ok = matched >= neededTokens(len(toks))
+			} else {
+				nt, ntf, nc, ncf := lowerFieldsFor(*it)
+				matched, ok = softMatchCoverageFields(nt, ntf, nc, ncf, toks)
+				mass = weightedMatchFraction(nt, ntf, nc, ncf, toks, weights)
+			}
 			viaFallback := false
 			if !ok {
 				// The strict count-based gate says too many tokens are missing, but
 				// if the tokens this item did match carry enough of the query's
 				// distinctiveness mass, admit it anyway. Purely additive: an item
 				// that passed above never reaches this branch.
-				if weightedMatchFraction(nt, ntf, nc, ncf, toks, weights) < wCoverageMassThreshold {
+				if mass < wCoverageMassThreshold {
 					continue
 				}
 				viaFallback = true
 			}
 			frac := fracByID[it.ID]
-			ntN, ntfN, ncN, ncfN := normFieldsFor(it)
-			sc := lexScoreFields(ntN, ntfN, ncN, ncfN, q, toks, weights, frac)
+			var ntN, ncN string
+			var ntfN, ncfN wordTokens
+			if it.lex.built { // read in place: an item is large to pass
+				ntN, ntfN, ncN, ncfN = it.lex.titleNorm, it.lex.titleNormWT, it.lex.haystackNorm, it.lex.haystackNormWT
+			} else {
+				ntN, ntfN, ncN, ncfN = normFieldsFor(*it)
+			}
+			quality := func(i int) int { return tokenMatchQualityFields(ntN, ntfN, ncN, ncfN, toks[i]) }
+			if mask, known := cover[it.ID]; known && it.lex.normSplitsNoWord() {
+				quality = func(i int) int { return tokenMatchQualityKnown(ntN, ntfN, ncN, toks[i], mask&(1<<i) != 0) }
+			}
+			sc := lexScore(ntN, q, toks, weights, frac, quality)
 			if _, ok := trigramCands[it.ID]; ok {
 				trigramContributed = true
 			}
-			hits = append(hits, scored{it, sc, matched, viaFallback})
+			hits = append(hits, scored{it, sc, matched, viaFallback, mass})
 		} else {
-			hits = append(hits, scored{it, 0, 0, false})
+			hits = append(hits, scored{it, 0, 0, false, 0})
 		}
 	}
 
-	sort.SliceStable(hits, func(i, j int) bool {
+	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
 			return hits[i].score > hits[j].score
 		}
@@ -789,7 +876,7 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, idx *trigramInde
 		}
 		kept := hits[:0]
 		for _, h := range hits {
-			if h.viaFallback || h.matched >= topCov || carriesMass(h.it, toks, weights) {
+			if h.viaFallback || h.matched >= topCov || h.mass >= wCoverageMassThreshold {
 				kept = append(kept, h)
 			}
 		}
@@ -814,18 +901,42 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, idx *trigramInde
 			}
 			perKindCount[h.it.Kind]++
 		}
-		out = append(out, h.it)
+		out = append(out, *h.it)
 	}
 	return out, trigramContributed
 }
 
-// carriesMass reports whether an item's matched tokens account for at least
-// wCoverageMassThreshold of the query's weight. The coverage cutoff spares such
-// an item: a raw token count would drop it because another item happens to
-// contain every filler word of the query.
-func carriesMass(it Item, toks []string, weights map[string]float64) bool {
-	nt, ntf, nc, ncf := lowerFieldsFor(it)
-	return weightedMatchFraction(nt, ntf, nc, ncf, toks, weights) >= wCoverageMassThreshold
+// neededTokens is how many of n query tokens an item must match: all of one or
+// two, one less of three or more.
+func neededTokens(n int) int {
+	if n >= 3 {
+		return n - 1
+	}
+	return n
+}
+
+// maskCoverage is softMatchCoverageFields' count and weightedMatchFraction's
+// share, from a coverage mask.
+func maskCoverage(mask uint64, toks []string, weights map[string]float64) (matched int, mass float64) {
+	var matchedWeight, totalWeight float64
+	for i, t := range toks {
+		w := tokenWeight(weights, t)
+		totalWeight += w
+		if mask&(1<<i) != 0 {
+			matched++
+			matchedWeight += w
+		}
+	}
+	if totalWeight <= 0 {
+		return matched, 0
+	}
+	return matched, matchedWeight / totalWeight
+}
+
+// passesCoverage reports whether the ranking would admit an item with this mask.
+func passesCoverage(mask uint64, toks []string, weights map[string]float64) bool {
+	matched, mass := maskCoverage(mask, toks, weights)
+	return matched >= neededTokens(len(toks)) || mass >= wCoverageMassThreshold
 }
 
 // ── Reciprocal Rank Fusion ────────────────────────────────────────────────

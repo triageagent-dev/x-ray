@@ -90,9 +90,8 @@ type Store struct {
 	// seen is the last cell version Mirror took or confirmed per id: its
 	// resourceVersion and a hash of its content. It tells a cell that is only a
 	// mirror of the cluster from one with a local change not yet written back.
-	seen  map[string]seenCell
-	kw    *trigramIndex
-	vocab *vocabIndex
+	seen map[string]seenCell
+	lex  *lexSet
 
 	changeHook func(op string, item *Item, id string, kind string)
 	hitHook    func(itemIDs []string, query, kind string, kinds []string)
@@ -109,7 +108,7 @@ func WithConfig(cfg Config) StoreOption { return func(s *Store) { s.cfg = cfg } 
 
 // NewStore builds an empty store.
 func NewStore(opts ...StoreOption) *Store {
-	s := &Store{cells: make(map[string]Item), seen: make(map[string]seenCell), kw: NewTrigramIndex(), vocab: newVocabIndex()}
+	s := &Store{cells: make(map[string]Item), seen: make(map[string]seenCell), lex: newLexSet()}
 	for _, o := range opts {
 		o(s)
 	}
@@ -795,12 +794,7 @@ func (s *Store) Delete(id string) bool {
 	delete(s.cells, id)
 	delete(s.seen, id)
 	s.dirty()
-	if s.kw != nil {
-		s.kw.Remove(id)
-	}
-	if s.vocab != nil {
-		s.vocab.Remove(id)
-	}
+	s.lex.remove(id)
 	s.signal()
 	s.mu.Unlock()
 	s.notifyChange("delete", nil, id, item.Kind)
@@ -821,12 +815,7 @@ func (s *Store) Expire(id string) bool {
 	s.dirty()
 	// Stale items are excluded from search; drop them from the lexical index
 	// too.
-	if s.kw != nil {
-		s.kw.Remove(id)
-	}
-	if s.vocab != nil {
-		s.vocab.Remove(id)
-	}
+	s.lex.remove(id)
 	s.signal()
 	s.mu.Unlock()
 	// Expiry is a soft delete, but the change feed only has upsert and delete, so
@@ -958,12 +947,7 @@ func (s *Store) PruneExcept(keep map[string]struct{}) int {
 		}
 		delete(s.cells, id)
 		delete(s.seen, id)
-		if s.kw != nil {
-			s.kw.Remove(id)
-		}
-		if s.vocab != nil {
-			s.vocab.Remove(id)
-		}
+		s.lex.remove(id)
 		pruned++
 	}
 	return pruned
@@ -1003,12 +987,7 @@ func (s *Store) Supersede(oldID string, newItem Item) (Item, string) {
 	old.Status = "superseded"
 	old.UpdatedAt = nowMeta
 	s.cells[oldID] = old
-	if s.kw != nil {
-		s.kw.Remove(oldID)
-	}
-	if s.vocab != nil {
-		s.vocab.Remove(oldID)
-	}
+	s.lex.remove(oldID)
 
 	if strings.TrimSpace(newItem.ID) == "" {
 		newItem.ID = s.newID(now)
@@ -1230,16 +1209,14 @@ func (s *Store) Restore(items []Item) {
 	s.mu.Lock()
 	s.cells = make(map[string]Item, len(items))
 	s.seen = make(map[string]seenCell)
-	s.kw = NewTrigramIndex()
-	s.vocab = newVocabIndex()
+	s.lex = newLexSet()
 	for _, item := range items {
 		item.Origin = RestoredOrigin(item)
 		s.buildCache(&item) // restored from CR — no prior in-process cache to reuse
 		s.cells[item.ID] = item.Clone()
 		s.indexLocked(item)
 	}
-	s.kw.compact()
-	s.vocab.compact()
+	s.lex.compact()
 	s.dirty()
 	s.signal()
 	s.mu.Unlock()
@@ -1251,26 +1228,9 @@ func (s *Store) Restore(items []Item) {
 // post-update state. The caller holds s.mu. It is in-memory only and never
 // writes a cell.
 func (s *Store) indexLocked(item Item) {
-	if !item.IsActive() || IsPrivateItem(item) {
-		if s.kw != nil {
-			s.kw.Remove(item.ID)
-		}
-		if s.vocab != nil {
-			s.vocab.Remove(item.ID)
-		}
-		return
-	}
-	// idHaystack folds the item's ID into the indexed text, so an id-shaped or
+	// The haystack folds the item's ID into the indexed text, so an id-shaped or
 	// partial-id query trigram-matches it too.
-	if s.kw != nil {
-		s.kw.Index(item.ID, item.Title, s.haystackOf(item))
-	}
-	if s.vocab != nil {
-		// vocabWordsForItem reads the lexical cache, which every write path builds
-		// before calling indexLocked; lowerFieldsFor falls back if it is not built.
-		words, joins := vocabWordsForItem(item)
-		s.vocab.Index(item.ID, words, joins)
-	}
+	s.lex.index(item, s.haystackOf(item))
 }
 
 // expireStaleItemsIfNeeded checks under RLock whether any active item has
@@ -1305,12 +1265,7 @@ func (s *Store) expireStaleItemsLocked() {
 			item.Status = "stale"
 			item.UpdatedAt = metav1.NewTime(now)
 			s.cells[id] = item
-			if s.kw != nil {
-				s.kw.Remove(id)
-			}
-			if s.vocab != nil {
-				s.vocab.Remove(id)
-			}
+			s.lex.remove(id)
 			changed = true
 		}
 	}
@@ -1359,7 +1314,16 @@ func (s *Store) KeywordSearchScored(query, kind, subject string, limit int) (ite
 // KeywordSearchScoredWithTrigramHit is KeywordSearchScored plus whether the
 // trigram index contributed a candidate (see KeywordSearchWithTrigramHit).
 func (s *Store) KeywordSearchScoredWithTrigramHit(query, kind, subject string, limit int) (items []Item, confident bool, trigramHit bool) {
-	items, trigramHit, toks, weights := s.keywordSearch("", query, kind, subject, limit, 0)
+	return s.KeywordSearchScoredKeep(query, kind, subject, limit, nil, nil)
+}
+
+// KeywordSearchScoredKeep is KeywordSearchScoredWithTrigramHit over the partitions
+// scope accepts (every one when it is nil; items of no partition and shared ones
+// are always read), and of those the items keep lets through (all when it is
+// nil). Both apply before the ranking, so the limit is filled with items the
+// caller may see. keep must not change the item it is given.
+func (s *Store) KeywordSearchScoredKeep(query, kind, subject string, limit int, scope func(partition string) bool, keep func(Item) bool) (items []Item, confident bool, trigramHit bool) {
+	items, trigramHit, toks, weights := s.keywordSearchOpt(lexQuery{query: query, kind: kind, subject: subject, limit: limit, scope: scope, keep: keep})
 	if len(items) == 0 {
 		return items, false, trigramHit
 	}
@@ -1421,86 +1385,7 @@ func (s *Store) KeywordSearchPerKind(query, kind, subject string, limit, perKind
 // keywordSearch is KeywordSearchWithTrigramHit that also returns the query
 // tokens and the distinctiveness weights the ranking used.
 func (s *Store) keywordSearch(userHash, query, kind, subject string, limit, perKind int) (items []Item, trigramHit bool, toks []string, weights map[string]float64) {
-	return s.keywordSearchOpt(userHash, query, kind, subject, limit, perKind, false)
-}
-
-// keywordSearchOpt is keywordSearch that, with ownOnly, ranks only the private
-// items userHash owns.
-func (s *Store) keywordSearchOpt(userHash, query, kind, subject string, limit, perKind int, ownOnly bool) (items []Item, trigramHit bool, toks []string, weights map[string]float64) {
-	q := NormalizeQuery(query)
-	toks = KwTokens(q)
-
-	s.mu.RLock()
-	cands := make([]Item, 0, len(s.cells))
-	var own []Item // the caller's own private items, which no index holds
-	for _, it := range s.cells {
-		if !it.IsActive() {
-			continue
-		}
-		// A private item is a lexical search candidate only for its owner. The
-		// shared search names no caller, so it never sees one; KeywordSearchForUser
-		// does.
-		private := IsPrivateItem(it)
-		if private && !VisibleToUser(it, userHash) {
-			continue
-		}
-		if ownOnly && !private {
-			continue
-		}
-		if kind != "" && it.Kind != kind {
-			continue
-		}
-		if kind == "" && s.cfg.Vocabulary.IsNonSearchable(it.Kind) {
-			continue
-		}
-		if subject != "" && !strings.EqualFold(it.Subject, subject) {
-			continue
-		}
-		if private {
-			own = append(own, it.Clone())
-			continue
-		}
-		cands = append(cands, it.Clone())
-	}
-	idx := s.kw
-	vocab := s.vocab
-	s.mu.RUnlock()
-
-	// Distinctiveness weights are computed once per query, against the corpus
-	// size before the vocabulary restriction below, which is a prefilter over the
-	// same corpus, not a smaller one (see tokenWeights).
-	weights = tokenWeights(toks, vocab, len(cands)+len(own))
-
-	// Restrict the scan to items the vocabulary says could match a query token.
-	// An item outside the set would score matched=0 and fail the coverage gate
-	// anyway, so results do not change (see vocabIndex.candidateIDsForTokens).
-	if vocab != nil && len(toks) > 0 && len(cands) > 0 {
-		restrict := vocab.CandidateIDsForTokens(toks)
-		if restrict != nil {
-			filtered := cands[:0]
-			for _, it := range cands {
-				if _, ok := restrict[it.ID]; ok {
-					filtered = append(filtered, it)
-				}
-			}
-			cands = filtered
-		}
-	}
-
-	cands = append(cands, own...)
-
-	var trigramCands map[string]struct{}
-	if q != "" && idx != nil {
-		if ids := idx.Search(q); len(ids) > 0 {
-			trigramCands = make(map[string]struct{}, len(ids))
-			for _, id := range ids {
-				trigramCands[id] = struct{}{}
-			}
-		}
-	}
-
-	items, trigramHit = rankAndLimitPerKind(q, toks, cands, idx, trigramCands, weights, limit, perKind)
-	return items, trigramHit, toks, weights
+	return s.keywordSearchOpt(lexQuery{userHash: userHash, query: query, kind: kind, subject: subject, limit: limit, perKind: perKind})
 }
 
 // MarkSuperseded retires id's cell as superseded by byID, in place. Unlike
@@ -1531,12 +1416,7 @@ func (s *Store) MarkSuperseded(id, byID string) bool {
 	old.Status = "superseded"
 	old.UpdatedAt = nowMeta
 	s.cells[id] = old
-	if s.kw != nil {
-		s.kw.Remove(id)
-	}
-	if s.vocab != nil {
-		s.vocab.Remove(id)
-	}
+	s.lex.remove(id)
 
 	if !ContainsString(keeper.Supersedes, id) {
 		keeper.Supersedes = append(keeper.Supersedes, id)
@@ -1776,8 +1656,7 @@ func (s *Store) ForgetLocked(match func(Item) bool) []Removed {
 		}
 		delete(s.cells, id)
 		delete(s.seen, id)
-		s.kw.Remove(id)
-		s.vocab.Remove(id)
+		s.lex.remove(id)
 		gone = append(gone, Removed{ID: id, Kind: it.Kind})
 	}
 	return gone
@@ -1808,7 +1687,8 @@ func (s *Store) Put(item Item) {
 func (s *Store) Indexed(id string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.kw.HasItem(id)
+	_, ok := s.lex.home[id]
+	return ok
 }
 
 // ExactMatches returns the active, non-private items whose whole title, or the
@@ -1816,34 +1696,33 @@ func (s *Store) Indexed(id string) bool {
 // a caller who typed a name means. kind and subject narrow the match as they do
 // in a keyword search; empty means any. The newest come first.
 func (s *Store) ExactMatches(query, kind, subject string) []Item {
+	return s.exactMatches(query, kind, subject, nil)
+}
+
+// exactMatches is ExactMatches over the partitions scope accepts, the items of
+// no partition and the shared ones.
+func (s *Store) exactMatches(query, kind, subject string, scope func(partition string) bool) []Item {
 	q := NormalizeQuery(query)
 	if q == "" {
 		return nil
 	}
 	s.mu.RLock()
 	var out []Item
-	for _, it := range s.cells {
-		if !it.IsActive() || IsPrivateItem(it) {
-			continue
-		}
-		if kind != "" && it.Kind != kind {
-			continue
-		}
-		if kind == "" && s.cfg.Vocabulary.IsNonSearchable(it.Kind) {
-			continue
-		}
-		if subject != "" && !strings.EqualFold(it.Subject, subject) {
-			continue
-		}
-		title := it.lex.titleNorm
-		if !it.lex.built {
-			title = NormalizeQuery(it.Title)
-		}
-		if title == q {
-			out = append(out, it.Clone())
-			continue
-		}
-		if svc, ok := ServiceTagValue(it); ok && NormalizeQuery(svc) == q {
+	for _, p := range s.lex.in(scope) {
+		for id := range p.names[q] {
+			it := s.cells[id]
+			if !it.IsActive() || IsPrivateItem(it) {
+				continue
+			}
+			if kind != "" && it.Kind != kind {
+				continue
+			}
+			if kind == "" && s.cfg.Vocabulary.IsNonSearchable(it.Kind) {
+				continue
+			}
+			if subject != "" && !strings.EqualFold(it.Subject, subject) {
+				continue
+			}
 			out = append(out, it.Clone())
 		}
 	}
@@ -1872,6 +1751,6 @@ func (s *Store) KeywordSearchOwn(userHash, query, kind string, limit int) []Item
 	if userHash == "" {
 		return nil
 	}
-	items, _, _, _ := s.keywordSearchOpt(userHash, query, kind, "", limit, 0, true)
+	items, _, _, _ := s.keywordSearchOpt(lexQuery{userHash: userHash, query: query, kind: kind, limit: limit, ownOnly: true})
 	return items
 }

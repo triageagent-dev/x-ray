@@ -46,7 +46,7 @@ func TestVocabulary_DocumentFrequencyCountsAWordFollowedByPunctuation(t *testing
 	upsert(t, s, mk("a", "note", "t", "We use bigquery. It is fast."))
 	upsert(t, s, mk("b", "note", "t", "Costs of bigquery, again, matter."))
 	upsert(t, s, mk("c", "note", "t", "Nothing relevant here at all."))
-	assert.Equal(t, 2, s.vocab.wordDocFreq("bigquery"), "a trailing period or comma does not hide the word from the document frequency")
+	assert.Equal(t, 2, s.lex.sole().vocab.wordDocFreq("bigquery"), "a trailing period or comma does not hide the word from the document frequency")
 }
 
 func TestKeywordSearch_ATrailingQuestionMarkStillMatchesExactly(t *testing.T) {

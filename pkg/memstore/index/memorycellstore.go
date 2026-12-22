@@ -1,7 +1,6 @@
 package index
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"sort"
@@ -10,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/kshard/vector"
 	"github.com/rs/zerolog"
 )
 
@@ -60,130 +58,90 @@ type CellSearchResult struct {
 	Score    float32
 }
 
-// cellEntry is a single indexed cell with its embedding.
-type cellEntry struct {
-	Cell      IndexEntry
-	Embedding []float32
-}
-
-// cellDistance is the distance between two embeddings: (1-cos)/2.
-var cellDistance = vector.Cosine()
-
-// subjectIndex holds one subject's cells and answers a search by comparing the
-// query with every one of them. That is exact, and a change costs nothing but
-// itself: milliseconds at 12,500 cells of 256 dimensions, growing with cells times
-// dimensions. An approximate graph (HNSW) stood here before. It answers a larger
-// store faster, but it cannot forget a vector, so every deleted or edited cell
-// cost a rebuild of the whole graph, seconds at 10,000 cells, on a store whose
-// cells change all the time.
+// subjectIndex holds one subject's cells, in one block per partition. A search
+// compares the query with every cell of the blocks it is allowed, so its cost
+// follows the size of the caller's own partition. An approximate graph (HNSW)
+// stood here before. It answers a larger store faster, but it cannot forget a
+// vector, so every deleted or edited cell cost a rebuild of the whole graph.
 type subjectIndex struct {
-	mu      sync.RWMutex
-	entries map[string]cellEntry
+	mu     sync.RWMutex
+	blocks map[string]*block
+	home   map[string]string // cell id to the key of its block
 }
 
 func newSubjectIndex() *subjectIndex {
-	return &subjectIndex{entries: make(map[string]cellEntry)}
+	return &subjectIndex{blocks: make(map[string]*block), home: make(map[string]string)}
 }
 
 func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) {
-	s.mu.Lock()
-	s.entries[doc.ID] = cellEntry{Cell: doc, Embedding: embedding}
-	s.mu.Unlock()
-}
-
-// remove drops id from entries and reports whether it was there.
-func (s *subjectIndex) remove(id string) bool {
+	key := blockKey(&doc)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.entries[id]
-	delete(s.entries, id)
-	return ok
+	b := s.blocks[key]
+	if old, ok := s.home[doc.ID]; ok && (old != key || b.dim != len(embedding)) {
+		s.removeLocked(doc.ID)
+		b = s.blocks[key]
+	}
+	if b == nil {
+		b = newBlock(len(embedding))
+		s.blocks[key] = b
+	}
+	b.put(doc, embedding)
+	s.home[doc.ID] = key
 }
 
-// search is the topK cells closest to embedding, best first, of one kind when
-// kindFilter is set.
-func (s *subjectIndex) search(embedding []float32, topK int, kindFilter string) []CellSearchResult {
+// remove drops id and reports whether it was there.
+func (s *subjectIndex) remove(id string) bool {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if len(s.entries) == 0 {
-		return nil
+	_, ok := s.home[id]
+	s.mu.RUnlock()
+	if !ok { // the usual answer when a store asks every subject
+		return false
 	}
-	return scanEntriesByKind(embedding, s.entries, topK, kindFilter)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removeLocked(id)
 }
 
-// scanEntriesByKind scores every entry of kind (every entry when kind is empty)
-// against embedding by cosine, best first,
-// truncated to topK (all of them when topK <= 0). The caller holds the index's
-// read lock.
-func scanEntriesByKind(embedding []float32, entries map[string]cellEntry, topK int, kind string) []CellSearchResult {
-	return scanEntries(embedding, entries, topK, kind, nil)
+func (s *subjectIndex) removeLocked(id string) bool {
+	key, ok := s.home[id]
+	if !ok {
+		return false
+	}
+	delete(s.home, id)
+	b := s.blocks[key]
+	b.remove(id)
+	if len(b.docs) == 0 {
+		delete(s.blocks, key)
+	}
+	return true
 }
 
-// scanEntries is scanEntriesByKind with a document pre-filter: keep, when set,
-// decides before scoring whether an entry is a candidate.
-func scanEntries(embedding []float32, entries map[string]cellEntry, topK int, kind string, keep func(IndexEntry) bool) []CellSearchResult {
-	// With a topK only that many results are ever kept, in a min-heap, so a
-	// search over thousands of entries holds topK results instead of one per
-	// candidate.
-	capacity := len(entries)
-	if topK > 0 && topK < capacity {
-		capacity = topK
-	}
-	results := make(resultHeap, 0, capacity)
-	for _, entry := range entries {
-		if (kind != "" && entry.Cell.Kind != kind) || len(entry.Embedding) == 0 {
-			continue
-		}
-		if keep != nil && !keep(entry.Cell) {
-			continue
-		}
-		dist := cellDistance.Distance(embedding, entry.Embedding)
-		r := CellSearchResult{Document: entry.Cell, Score: float32(1.0) - dist/2.0}
-		switch {
-		case topK <= 0 || len(results) < topK:
-			heap.Push(&results, r)
-		case ranksAbove(&r, &results[0]):
-			results[0] = r
-			heap.Fix(&results, 0)
+// allowed is the blocks scope lets a search into: the common one always, and
+// every one when scope is nil. The caller holds the read lock.
+func (s *subjectIndex) allowed(scope func(partition string) bool) []*block {
+	out := make([]*block, 0, len(s.blocks))
+	for key, b := range s.blocks {
+		if key == "" || scope == nil || scope(key) {
+			out = append(out, b)
 		}
 	}
-	out := []CellSearchResult(results)
-	sort.Slice(out, func(i, j int) bool { return ranksAbove(&out[i], &out[j]) })
 	return out
 }
 
-// ranksAbove orders results best score first with NaN last. A zero-norm embedding
-// scores NaN (0/0 in the cosine), and every comparison with NaN is false, so
-// a NaN at the heap root would never be displaced and the scan would drop every
-// later candidate. Equal scores (templated texts embed alike) go to the newer
-// cell, then to the lower id: entries is a map, so without a rule the same
-// search would answer differently from one call to the next.
-func ranksAbove(a, b *CellSearchResult) bool {
-	aNaN, bNaN := a.Score != a.Score, b.Score != b.Score
-	switch {
-	case aNaN != bNaN:
-		return bNaN
-	case !aNaN && a.Score != b.Score:
-		return a.Score > b.Score
-	case !a.Document.Timestamp.Equal(b.Document.Timestamp):
-		return a.Document.Timestamp.After(b.Document.Timestamp)
-	}
-	return a.Document.ID < b.Document.ID
+func (s *subjectIndex) search(embedding []float32, topK int, kindFilter string) []CellSearchResult {
+	return s.searchScoped(embedding, nil, scan{topK: topK, kind: kindFilter})
 }
 
-// resultHeap is a min-heap on rank: its root is the weakest result kept.
-type resultHeap []CellSearchResult
+func (s *subjectIndex) searchScoped(embedding []float32, scope func(string) bool, sc scan) []CellSearchResult {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return results(scanBlocks(embedding, s.allowed(scope), sc))
+}
 
-func (h resultHeap) Len() int           { return len(h) }
-func (h resultHeap) Less(i, j int) bool { return ranksAbove(&h[j], &h[i]) }
-func (h resultHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *resultHeap) Push(x any)        { *h = append(*h, x.(CellSearchResult)) }
-func (h *resultHeap) Pop() any {
-	old := *h
-	n := len(old)
-	x := old[n-1]
-	*h = old[:n-1]
-	return x
+// ranksAbove is ahead for results already copied out.
+func ranksAbove(a, b *CellSearchResult) bool {
+	return ahead(&hit{doc: &a.Document, cos: a.Score}, &hit{doc: &b.Document, cos: b.Score})
 }
 
 // CellStore holds a per-subject index. Each subject's cells are
@@ -429,6 +387,15 @@ func (s *CellStore) Search(ctx context.Context, query string, topK int, kindFilt
 
 // SearchTimed is Search that also returns the embed-versus-index split.
 func (s *CellStore) SearchTimed(ctx context.Context, query string, topK int, kindFilter string) ([]CellSearchResult, SearchTiming, error) {
+	return s.SearchScoped(ctx, query, topK, kindFilter, nil, nil)
+}
+
+// SearchScoped is SearchTimed over the partitions scope accepts, and the cells of
+// no partition and the shared ones, which it always reads. Another partition's
+// cells are not looked at. keep, when set, further decides cell by cell: it is
+// asked before a cell takes one of the topK places (all, when topK is not positive), so a cell the caller may not
+// have never costs it one it may. Neither may call the store.
+func (s *CellStore) SearchScoped(ctx context.Context, query string, topK int, kindFilter string, scope func(partition string) bool, keep func(IndexEntry) bool) ([]CellSearchResult, SearchTiming, error) {
 	embedStart := time.Now()
 	embedding, err := s.embedQuery(ctx, query)
 	timing := SearchTiming{Embed: time.Since(embedStart)}
@@ -439,11 +406,11 @@ func (s *CellStore) SearchTimed(ctx context.Context, query string, topK int, kin
 		return nil, timing, nil
 	}
 	indexStart := time.Now()
-	all := s.searchAll(embedding, topK, kindFilter)
+	all := s.searchScoped(embedding, scope, newScan(topK, kindFilter, keep))
 	timing.Index = time.Since(indexStart)
 	reportTiming(ctx, timing)
 	logSearchScores(s.logger, "Search", query, all)
-	if len(all) > topK {
+	if topK > 0 && len(all) > topK {
 		all = all[:topK]
 	}
 	return all, timing, nil
@@ -452,12 +419,24 @@ func (s *CellStore) SearchTimed(ctx context.Context, query string, topK int, kin
 // searchAll merges the top-k of every subject's index, best first, with no
 // score cutoff.
 func (s *CellStore) searchAll(embedding []float32, topK int, kindFilter string) []CellSearchResult {
+	return s.searchScoped(embedding, nil, scan{topK: topK, kind: kindFilter})
+}
+
+func (s *CellStore) searchScoped(embedding []float32, scope func(string) bool, sc scan) []CellSearchResult {
 	var all []CellSearchResult
 	for _, idx := range s.snapshotSubjects() {
-		all = append(all, idx.search(embedding, topK, kindFilter)...)
+		all = append(all, idx.searchScoped(embedding, scope, sc)...)
 	}
 	sort.Slice(all, func(i, j int) bool { return ranksAbove(&all[i], &all[j]) })
 	return all
+}
+
+func newScan(topK int, kind string, keep func(IndexEntry) bool) scan {
+	sc := scan{topK: topK, kind: kind}
+	if keep != nil {
+		sc.keep = func(e *IndexEntry) bool { return keep(*e) }
+	}
+	return sc
 }
 
 // SearchSubject searches within the given subject's index and merges results
@@ -538,7 +517,7 @@ func (s *CellStore) CollectionSize() int64 {
 	var n int64
 	for _, idx := range s.snapshotSubjects() {
 		idx.mu.RLock()
-		n += int64(len(idx.entries))
+		n += int64(len(idx.home))
 		idx.mu.RUnlock()
 	}
 	return n
@@ -613,9 +592,7 @@ func (s *CellStore) SearchExhaustive(ctx context.Context, query, subject string,
 	}
 	var all []CellSearchResult
 	for _, idx := range idxs {
-		idx.mu.RLock()
-		all = append(all, scanEntriesByKind(embedding, idx.entries, 0, kindFilter)...)
-		idx.mu.RUnlock()
+		all = append(all, idx.search(embedding, 0, kindFilter)...)
 	}
 	sort.Slice(all, func(i, j int) bool { return ranksAbove(&all[i], &all[j]) })
 	return all, nil

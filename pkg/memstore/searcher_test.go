@@ -133,16 +133,24 @@ func TestHybridSearch_VisibilityAppliesToEveryChannel(t *testing.T) {
 func TestHybridSearch_StarvationFallbackRescuesAWindowFilledByInvisibleCells(t *testing.T) {
 	visible := func(it Item, partition string) bool { return PartitionFromTags(it.Tags) == partition }
 	docVisible := func(d xindex.IndexEntry, partition string) bool { return PartitionFromTags(d.Tags) == partition }
-	f := newFixture(t, SearchConfig{Visible: visible, DocVisible: docVisible})
-	for i := 0; i < 8; i++ {
-		f.add(t, mk(fmt.Sprintf("other-%d", i), "note", "zzz", fmt.Sprintf("qqq%d", i), "tenant/b"), vec4(1, float32(i)*0.01, 0, 0))
-	}
-	f.add(t, mk("wanted", "note", "yyy", "xxx", "tenant/a"), vec4(0.2, 1, 0, 0))
-	f.vecs["a question with no shared words"] = vec4(1, 0, 0, 0)
+	for name, tc := range map[string]struct {
+		cfg       SearchConfig
+		fallbacks int64
+	}{
+		"an entry can be judged before it takes a place":      {SearchConfig{Visible: visible, DocVisible: docVisible}, 0},
+		"only the item can: the window fills, all are ranked": {SearchConfig{Visible: visible}, 1},
+	} {
+		f := newFixture(t, tc.cfg)
+		for i := 0; i < 8; i++ {
+			f.add(t, mk(fmt.Sprintf("other-%d", i), "note", "zzz", fmt.Sprintf("qqq%d", i), "tenant/b"), vec4(1, float32(i)*0.01, 0, 0))
+		}
+		f.add(t, mk("wanted", "note", "yyy", "xxx", "tenant/a"), vec4(0.2, 1, 0, 0))
+		f.vecs["a question with no shared words"] = vec4(1, 0, 0, 0)
 
-	got := f.search.HybridSearch(context.Background(), "a question with no shared words", "", "", "a", 1)
-	assert.Equal(t, []string{"wanted"}, resultIDs(got), "limit 1 fetches 4 cells, all invisible; the exact scan finds the visible one")
-	assert.Equal(t, int64(1), f.search.Stats().Snapshot().ExhaustiveFallbacks)
+		got := f.search.HybridSearch(context.Background(), "a question with no shared words", "", "", "a", 1)
+		assert.Equal(t, []string{"wanted"}, resultIDs(got), name)
+		assert.Equal(t, tc.fallbacks, f.search.Stats().Snapshot().ExhaustiveFallbacks, name)
+	}
 }
 
 func TestHybridSearch_ExactIDGoesFirstAtTheFixedScore(t *testing.T) {

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- **A search can be limited to partitions before it ranks (`pkg/memstore`).** `SearchConfig.SamePartition` names the partitions a search may read; without it every index is read, as before. `Store.KeywordSearchScoredKeep` and `index.CellStore.SearchScoped` are the two channels on their own, each with a scope and a per-cell predicate.
+
+### Changed
+- **The cell index and the word index are kept per partition.** A search reads the caller's own partition, the cells of none and the shared ones, so its cost follows the size of that partition and not of the store (`TestHybridSearch_ReadsNoOtherPartition`, `TestLexSet_FollowsTheItem`).
+- **What a caller may see is settled before the ranking.** Hits of other partitions were dropped from the ranked window afterwards, so enough of them left it empty or half full, and one could pass for the confident lexical answer. Token weights of a scoped search now come from the partitions it reads.
+- **Vectors lie side by side, scaled to length 1.** Comparing a query with a cell is one multiplication per number over adjacent memory, on every processor: 0.26 ms for 6,250 cells of 256 dimensions, 4 ms for 100,000. A change overwrites one row (`pkg/memstore/index`, `TestCellStore_BlocksMatchAPlainScan`).
+- **A lexical search takes from the vocabulary what it used to work out by reading every item.** Which words match which query token is settled once per search, one typo is found in one pass without a table, and only the returned items are copied. The results are the same: 336 ms became 27 ms at 12,500 items (`TestCoverage_SaysWhatReadingTheItemsSays`, `TestWithinOneEdit_IsTheEditDistance`).
+
 ## [2.17.0] - 2026-12-22
 
 ### Fixed

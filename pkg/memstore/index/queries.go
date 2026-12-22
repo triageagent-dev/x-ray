@@ -60,13 +60,7 @@ func (s *CellStore) SearchExhaustiveTimed(ctx context.Context, query, kind strin
 		return nil, timing, nil
 	}
 	indexStart := time.Now()
-	var all []CellSearchResult
-	for _, idx := range s.snapshotSubjects() {
-		idx.mu.RLock()
-		all = append(all, scanEntries(embedding, idx.entries, 0, kind, keep)...)
-		idx.mu.RUnlock()
-	}
-	sort.Slice(all, func(i, j int) bool { return ranksAbove(&all[i], &all[j]) })
+	all := s.searchScoped(embedding, nil, newScan(0, kind, keep))
 	timing.Index = time.Since(indexStart)
 	reportTiming(ctx, timing)
 	return all, timing, nil
@@ -86,26 +80,16 @@ func (s *CellStore) SearchByEmbedding(_ context.Context, partition string, embed
 		return nil, nil
 	}
 	var best *CellSearchResult
+	sc := scan{topK: 1, keep: func(c *IndexEntry) bool {
+		return c.Disposition != "" && (c.Partition == "" || c.Partition == partition) &&
+			(since.IsZero() || !c.Timestamp.Before(since)) && (source == "" || c.Source == source)
+	}}
 	for _, idx := range s.snapshotSubjects() {
 		idx.mu.RLock()
-		for _, entry := range idx.entries {
-			cell := entry.Cell
-			if len(entry.Embedding) == 0 || cell.Disposition == "" || (cell.Partition != "" && cell.Partition != partition) {
-				continue
-			}
-			if !since.IsZero() && cell.Timestamp.Before(since) {
-				continue
-			}
-			if source != "" && cell.Source != source {
-				continue
-			}
-			// The distance is (1-cos)/2, so cos = 1-2*dist.
-			r := CellSearchResult{Document: cell, Score: float32(1.0) - 2*cellDistance.Distance(embedding, entry.Embedding)}
+		for _, h := range scanBlocks(embedding, idx.allowed(func(p string) bool { return p == partition }), sc) {
+			r := CellSearchResult{Document: *h.doc, Score: h.cos}
 			// Written so that a NaN (a zero-norm vector) is no hit.
-			if !(r.Score >= minSimilarity) {
-				continue
-			}
-			if best == nil || ranksAbove(&r, best) {
+			if h.cos >= minSimilarity && (best == nil || ranksAbove(&r, best)) {
 				best = &r
 			}
 		}
@@ -123,18 +107,20 @@ func (s *CellStore) GetRecentBySubject(_ context.Context, partition, service str
 	docs := make([]IndexEntry, 0)
 	for _, idx := range s.snapshotSubjects() {
 		idx.mu.RLock()
-		for _, e := range idx.entries {
-			c := e.Cell
-			if c.Service != service || c.Disposition == "" {
-				continue
+		for _, b := range idx.allowed(func(p string) bool { return p == partition }) {
+			for i := range b.docs {
+				c := &b.docs[i]
+				if c.Service != service || c.Disposition == "" {
+					continue
+				}
+				if c.Partition != "" && c.Partition != partition {
+					continue
+				}
+				if !since.IsZero() && c.Timestamp.Before(since) {
+					continue
+				}
+				docs = append(docs, *c)
 			}
-			if c.Partition != "" && c.Partition != partition {
-				continue
-			}
-			if !since.IsZero() && c.Timestamp.Before(since) {
-				continue
-			}
-			docs = append(docs, c)
 		}
 		idx.mu.RUnlock()
 	}

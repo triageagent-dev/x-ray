@@ -530,6 +530,42 @@ func (idx *trigramIndex) bestOverlapInto(tgrams []string, counts map[uint64]int3
 	}
 }
 
+// overlapInto is QueryOverlapScores and Search in one pass over the postings:
+// it puts each item's mean overlap with the tokens into frac, and the ids whose
+// overlap clears every token's threshold into matched.
+func (idx *trigramIndex) overlapInto(tokGrams [][]string, frac map[string]float64, matched map[string]struct{}) {
+	if len(tokGrams) == 0 {
+		return
+	}
+	idx.Mu.RLock()
+	defer idx.Mu.RUnlock()
+	sums := make(map[string]float64)
+	cleared := make(map[string]int)
+	counts := make(map[uint64]int32)
+	best := make(map[string]float64)
+	for _, tg := range tokGrams {
+		clear(counts)
+		clear(best)
+		idx.bestOverlapInto(tg, counts, best)
+		need := tokThreshold(len(tg))
+		for id, f := range best {
+			sums[id] += f
+			if f >= need {
+				cleared[id]++
+			}
+		}
+	}
+	n := float64(len(tokGrams))
+	for id, sum := range sums {
+		frac[id] = sum / n
+	}
+	for id, c := range cleared {
+		if c == len(tokGrams) {
+			matched[id] = struct{}{}
+		}
+	}
+}
+
 // queryOverlapScores is itemScoreGrams computed for every candidate item AT
 // ONCE instead of once per candidate — the production replacement for
 // rankAndLimit's old per-candidate `idx.ItemScoreGrams(it.ID, tokGrams)`
