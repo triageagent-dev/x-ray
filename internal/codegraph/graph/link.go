@@ -3,6 +3,8 @@ package graph
 import (
 	"path"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
@@ -244,6 +246,7 @@ const (
 	ruleRecvPkg    = "recvPkg"    // receiver whose type/value came from a known package
 	ruleRecvType   = "recvType"   // receiver of a known, package-local type
 	ruleChain      = "chain"      // receiver reached through declared field/result types
+	rulePromoted   = "promoted"   // method of an embedded struct, called on the type that embeds it
 	ruleBare       = "bare"       // unqualified foo() in the caller's own package
 )
 
@@ -273,7 +276,10 @@ const (
 //  4. receiver type known      → Type.method in the caller's OWN package: an
 //     (recvType, unqualified)    unqualified type name is package-local in Go;
 //     a known type with no such method is external
-//     or promoted from an embedded field
+//
+// Rules 2 to 4 look for the method on the type itself, then on the structs it
+// embeds (methodOf).
+//
 //  5. bare foo()               → func foo in the caller's own package
 func (st *symbolTable) resolveCallTarget(e parser.EdgeInfo) (qn, rule string) {
 	callName := e.Extra["callName"]
@@ -326,14 +332,14 @@ func (st *symbolTable) resolveCallTarget(e parser.EdgeInfo) (qn, rule string) {
 		}
 		there := map[string]bool{dir: true}
 		if rt != "" {
-			return pick(ruleRecvPkg, st.byTypeMethod[rt+"."+callName], there)
+			return st.pickMethod(ruleRecvPkg, rt, callName, dir, path.Dir(file))
 		}
 		return pick(ruleRecvPkg, st.byMethodName[callName], there)
 	}
 
 	// 4) receiver of a package-local type → exact method match, own package.
 	if rt != "" {
-		return pick(ruleRecvType, st.byTypeMethod[rt+"."+callName], own)
+		return st.pickMethod(ruleRecvType, rt, callName, path.Dir(file), path.Dir(file))
 	}
 
 	// 5) bare foo() → the caller's own package, only if unambiguous there.
@@ -406,7 +412,7 @@ func (st *symbolTable) resolveChain(e parser.EdgeInfo, callName, file string) (s
 			var qn string
 			var ok bool
 			if cur.Name != "" {
-				qn, ok = uniqueIn(st.byTypeMethod[cur.Name+"."+m], only(dir))
+				qn, _, ok = st.methodOf(cur.Name, m, dir, path.Dir(file))
 			} else {
 				qn, ok = uniqueIn(st.byMethodName[m], only(dir))
 			}
@@ -451,7 +457,101 @@ func (st *symbolTable) resolveChain(e parser.EdgeInfo, callName, file string) (s
 	if cur.Coll != "" || cur.Name == "" {
 		return "", ""
 	}
-	return pick(ruleChain, st.byTypeMethod[cur.Name+"."+callName], only(dir))
+	return st.pickMethod(ruleChain, cur.Name, callName, dir, path.Dir(file))
+}
+
+// pickMethod is the method a call on a value of type typ, declared in dir,
+// reaches from the package from, tagged with the rule that asked, or with
+// rulePromoted when the method is an embedded type's.
+func (st *symbolTable) pickMethod(rule, typ, method, dir, from string) (qn, matched string) {
+	qn, promoted, ok := st.methodOf(typ, method, dir, from)
+	if !ok {
+		return "", ""
+	}
+	if promoted {
+		rule = rulePromoted
+	}
+	return qn, rule
+}
+
+// methodOf finds the method as Go does: the type's own, else the one at the
+// shallowest depth among its embedded structs. A field of that name hides the
+// deeper ones. An embedded type whose methods are not nodes (an interface, a
+// type of another module) may have the method too, so nothing deeper than it is
+// taken: no edge beats a wrong edge. An unexported name of another package is a
+// different name in from, the calling package: it neither matches nor hides.
+func (st *symbolTable) methodOf(typ, method, dir, from string) (qn string, promoted, ok bool) {
+	first, _ := utf8.DecodeRuneInString(method)
+	exported := unicode.IsUpper(first)
+	type declared struct{ name, dir string }
+	level := []declared{{typ, dir}}
+	seen := map[declared]bool{level[0]: true}
+	for depth := 0; len(level) > 0; depth++ {
+		var found []string
+		for _, t := range level {
+			if depth > 0 && !exported && t.dir != from {
+				continue
+			}
+			found = append(found, declaredIn(st.byTypeMethod[t.name+"."+method], t.dir)...)
+		}
+		if len(found) > 0 {
+			return found[0], depth > 0, len(found) == 1
+		}
+		var next []declared
+		for _, t := range level {
+			class := declaredIn(st.byClass[t.name], t.dir)
+			if len(class) != 1 {
+				return "", false, false
+			}
+			n := st.nodes[class[0]]
+			if !isGoStruct(n) {
+				return "", false, false
+			}
+			_, field := n.Fields[method]
+			_, funcField := n.Fields[method+"()"]
+			if (field || funcField) && (exported || t.dir == from) {
+				return "", false, false
+			}
+			for _, f := range n.Fields {
+				if !f.Embedded {
+					continue
+				}
+				e := declared{f.Name, path.Dir(n.FilePath)}
+				if f.Pkg != "" {
+					// A type of another module has no node: the next round,
+					// which looks for its methods first, ends there.
+					e.dir = "\x00" + f.Pkg
+					if d, ok := st.importDir(f.Pkg); ok {
+						e.dir = d
+					}
+				}
+				if !seen[e] {
+					seen[e] = true
+					next = append(next, e)
+				}
+			}
+		}
+		level = next
+	}
+	return "", false, false
+}
+
+// isGoStruct reports whether n is a struct and not an interface or a type
+// defined as another one, which can have methods the graph does not hold.
+func isGoStruct(n parser.NodeInfo) bool {
+	head, _, _ := strings.Cut(n.Body, "{")
+	return n.Kind == "Class" && !strings.Contains(head, "interface")
+}
+
+// declaredIn is the candidates declared in dir.
+func declaredIn(cands []string, dir string) []string {
+	var out []string
+	for _, qn := range cands {
+		if path.Dir(fileOfQN(qn)) == dir {
+			out = append(out, qn)
+		}
+	}
+	return out
 }
 
 // pick returns the one candidate declared in any of dirs, tagged with the rule

@@ -231,10 +231,10 @@ func registerGetNodeRO(s *server.MCPServer, d Deps) {
 func registerImpactRO(s *server.MCPServer, d Deps) {
 	s.AddTool(mcp.NewTool("get_graph_impact",
 		readOnlyTool(),
-		mcp.WithDescription(impactDescription),
+		mcp.WithDescription(ImpactDescription),
 		mcp.WithArray("seeds", mcp.Description("Qualified names of the symbols to walk from"), mcp.Required()),
-		mcp.WithString("direction", mcp.Description("both (default), callers (upstream only) or callees (downstream only)"), mcp.Enum("both", "callers", "callees")),
-		mcp.WithBoolean("exclude_tests", mcp.Description("Leave test functions out of the result (default false)")),
+		mcp.WithString("direction", mcp.Description(ImpactDirectionDesc), mcp.Enum("both", "callers", "callees")),
+		mcp.WithBoolean("exclude_tests", mcp.Description(ImpactTestsDesc)),
 		mcp.WithNumber("depth", mcp.Description("Max traversal depth (default 2)")),
 		mcp.WithNumber("max_nodes", mcp.Description("Cap on impacted nodes (default 200)")),
 	), logged(d, "get_graph_impact", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -256,7 +256,7 @@ func registerImpactRO(s *server.MCPServer, d Deps) {
 		if mn, ok := args["max_nodes"].(float64); ok && mn > 0 {
 			maxNodes = int(mn)
 		}
-		opt, err := impactOptions(args)
+		opt, err := ImpactOptions(args)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

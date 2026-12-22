@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+- **Grouping near-duplicate notes splits each note into words once.** Every comparison split both notes again, and most of the time of a search that returned a full list went there. 40 notes of 60 words, all different: 22 ms before, 2 ms now (`pkg/memstore`, `TestClusterNearDuplicates_SplitsEachItemOnce`, `BenchmarkClusterNearDuplicates`).
+- **`get_graph_impact` says how to ask for callers only.** Its description starts with `direction=callers` and `exclude_tests=true`, and a long reply that mixes callers and callees points at them. The defaults are the same. The voice tool of that name takes both arguments too (`TestImpactResult_ALongMixedReplyPointsAtCallers`, `TestVoiceImpact_TakesDirectionAndExcludeTests`).
+
+### Fixed
+- **A call to a method of an embedded Go struct has an edge.** With `type A struct{ B }`, `a.MethodOfB()` was left unresolved. The linker now looks on the embedded structs, the shallowest first, and stops at an embedded interface or a type of another module, whose methods it cannot know. Against the Go type checker on five projects it finds 251 of 263 such calls (10 before), with no wrong edge added and none lost. A map gets the edges when it is rebuilt: `FactsVersion` is 3, so an older map is reported as stale, and `xray graph serve` parses it again with its stored vectors (`internal/codegraph/graph/link.go`, `TestBuild_PromotedMethodResolvesToTheEmbeddedStruct`, `TestBuild_PromotedMethodNeedsProof`).
+- **A server killed while it saves a map leaves no file behind for good.** The unfinished `.tmp-*` file stayed beside the map. The next save, and the start of a `-writable` server, remove those that nothing has written to for an hour (`TestWriteSnapshot_RemovesAbandonedTemporaryFiles`).
+
 ## [2.19.0] - 2026-12-22
 
 ### Added

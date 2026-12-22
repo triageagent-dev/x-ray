@@ -166,6 +166,8 @@ type Server struct {
 	nodes   []*Node
 	byLabel map[*Entry]*Runner
 	fn      func() int
+	Close   func()
+	rows    [][]string
 }
 
 func (s *Server) Nodes() []*Node { return s.nodes }
@@ -226,19 +228,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 	srv := byQN["p/a.go::Server"]
 	wantFields := map[string]TypeRef{
-		"memory": {Name: "MemoryStore"}, "Handler": {Name: "Handler", Pkg: "net/http"},
+		"memory": {Name: "MemoryStore"}, "Handler": {Name: "Handler", Pkg: "net/http", Embedded: true},
 		"a": {Name: "int"}, "b": {Name: "int"}, "idx": {Name: "Index", Pkg: idx},
 		"m":       {Name: "int", Coll: "map", Key: &TypeRef{Name: "string"}},
 		"nodes":   {Name: "Node", Coll: "slice"},
 		"byLabel": {Name: "Runner", Coll: "map", Key: &TypeRef{Name: "Entry"}},
 		// fn: a func type is no step of a chain, but calling it yields its result
 		"fn()": {Name: "int"},
+		// no type to follow: listed, since the name hides a promoted method
+		"Close": {}, "rows": {},
 	}
 	if len(srv.Fields) != len(wantFields) {
 		t.Fatalf("Server.Fields = %v, want %v", srv.Fields, wantFields)
 	}
 	for k, v := range wantFields {
-		if got := srv.Fields[k]; !sameRef(got, v) {
+		if got := srv.Fields[k]; !sameRef(got, v) || got.Embedded != v.Embedded {
 			t.Errorf("Server.Fields[%s] = %v, want %v", k, got, v)
 		}
 	}

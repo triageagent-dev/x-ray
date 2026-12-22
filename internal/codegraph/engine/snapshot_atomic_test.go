@@ -5,7 +5,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 )
@@ -57,5 +59,42 @@ func TestWriteSnapshot_AFailedWriteKeepsTheOldFile(t *testing.T) {
 	}
 	if files, _ := os.ReadDir(dir); len(files) != 2 {
 		t.Errorf("temporary files left behind: %v", files)
+	}
+}
+
+// What a killed writer left behind goes with the next write. A file written to
+// lately may be another process at work, and only map leftovers are ours.
+func TestWriteSnapshot_RemovesAbandonedTemporaryFiles(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-2 * leftoverAge)
+	for name, abandoned := range map[string]bool{
+		".m.graph.gob.gz.tmp-1":     true,
+		".other.graph.gob.gz.tmp-2": true,
+		".m.graph.gob.gz.tmp-3":     false,
+		"kept.graph.gob.gz":         true,
+		".notes.tmp-4":              true,
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if abandoned {
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	path := filepath.Join(dir, "m.graph.gob.gz")
+	if err := WriteSnapshot(path, &Snapshot{Header: SnapshotHeader{Version: SnapshotVersion, Label: "m"}}); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := os.ReadDir(dir)
+	var got []string
+	for _, f := range files {
+		got = append(got, f.Name())
+	}
+	want := []string{".m.graph.gob.gz.tmp-3", ".notes.tmp-4", "kept.graph.gob.gz", "m.graph.gob.gz"}
+	if !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
 	}
 }

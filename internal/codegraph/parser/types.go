@@ -17,6 +17,9 @@ type TypeRef struct {
 	// Only one level deep: [][]T or map[K][]T records nothing.
 	Coll string
 	Key  *TypeRef
+	// Embedded marks a struct's embedded field: its type's methods are the
+	// struct's own.
+	Embedded bool
 }
 
 // NodeInfo is an extracted structural entity: a file, function, class, type,
@@ -181,7 +184,9 @@ const ExtraArgURLParam0 = "argUrlParam0"
 //	   of tags-extracted languages carry their class (ParentName)
 //	2  TypeScript and Python import bindings and receiver-hinted calls;
 //	   tsconfig/jsconfig as Config nodes (compilerOptions.paths)
-const FactsVersion = 2
+//	3  a Go struct's embedded fields are marked, and its fields of unnamed types
+//	   are listed
+const FactsVersion = 3
 
 // Hints on TypeScript and Python facts (parser/script_calls.go, resolved in
 // graph/scriptlink.go). An imports edge with ExtraScriptImport binds

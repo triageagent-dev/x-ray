@@ -18,7 +18,8 @@ codebase before falling back to Grep/Glob/Read.
 3. `get_graph_node <qn>` — the full body of the one node a search returned,
    **plus its relations in both directions** (`calls`, `called_by`, `imports`).
    One call gives content and connections; there is no separate trace tool.
-4. `get_graph_impact` (`seeds`) — blast radius of changing a symbol.
+4. `get_graph_impact` (`seeds`, `direction=callers`, `exclude_tests=true`) — who
+   calls a symbol; without them, everything around it.
 5. `get_graph_risk` (`qn`) — LOW/MEDIUM/HIGH triage from caller count and how
    many modules the radius spans. Coarse; use `get_graph_impact` for detail.
 6. `get_graph_stats` — node/edge counts, languages, and the map's router

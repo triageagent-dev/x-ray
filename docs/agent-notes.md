@@ -318,6 +318,7 @@ and Kubernetes manifests.
 - **Find rationale/decisions**: `search_graph_docs` (ADRs, todos, READMEs) instead of reading whole docs
 - **Read one result in full**: `get_graph_node` (search returns lean pointers; fetch the full body for the one node you need)
 - **See a node's relations** (what it depends on + what depends on it, both directions): `get_graph_node` returns them alongside the node's content
+- **Who calls X**: `get_graph_impact` with `direction=callers`, `exclude_tests=true`: one call, callers only
 - **Understand impact**: `get_graph_impact` instead of manually tracing edges
 - **Refresh after edits (if no hook ran)**: `update_code_graph` with the changed file paths
 
@@ -331,7 +332,7 @@ Fall back to Grep/Glob/Read **only** when the graph doesn't cover what you need.
 | `search_graph_docs` | Find docs by meaning — the "why / what" (decisions, conventions) |
 | `get_graph_node` | Full content of one node (qn) PLUS its relations both ways (calls / called_by / imports) |
 | `get_graph_risk` | LOW/MEDIUM/HIGH change-risk triage for one symbol |
-| `get_graph_impact` | Blast radius of changing one or more symbols |
+| `get_graph_impact` | Who calls a symbol (`direction=callers`, `exclude_tests=true`), or the blast radius of changing one or more symbols |
 | `get_graph_stats` | Node/edge counts, languages, embedded count, and the map's router summary + source (explicit/readme/stats) |
 | `update_code_graph` | Re-index changed files into the live graph (after edits, if no hook ran) |
 | `recall`, `remember`, `forget` | Agent notes in the notes map (`remember` and `forget` need `-writable`) |

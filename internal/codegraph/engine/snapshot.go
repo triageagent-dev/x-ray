@@ -171,6 +171,7 @@ func writeSnapshotTo(path string, s *Snapshot, rcpt age.Recipient) error {
 	}
 	// The name does not end in .graph.gob.gz, so the directory watcher and a
 	// server starting beside a leftover do not take it for a map.
+	RemoveLeftovers(filepath.Dir(path))
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -192,8 +193,28 @@ func writeSnapshotTo(path string, s *Snapshot, rcpt age.Recipient) error {
 	return os.Rename(f.Name(), path)
 }
 
-func encodeSnapshot(f io.Writer, s *Snapshot, rcpt age.Recipient) error {
+// leftoverAge is how long a temporary map file must have gone without a write
+// before it counts as abandoned. Another process may be writing one right now.
+const leftoverAge = time.Hour
 
+// RemoveLeftovers deletes the temporary files that writers killed in the middle
+// of a map left in dir. A file that cannot be removed stays for the next time.
+func RemoveLeftovers(dir string) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, f := range files {
+		if ok, _ := filepath.Match(".*.graph.gob.gz.tmp-*", f.Name()); !ok || !f.Type().IsRegular() {
+			continue
+		}
+		if fi, err := f.Info(); err == nil && time.Since(fi.ModTime()) > leftoverAge {
+			_ = os.Remove(filepath.Join(dir, f.Name()))
+		}
+	}
+}
+
+func encodeSnapshot(f io.Writer, s *Snapshot, rcpt age.Recipient) error {
 	// Layering, outermost first: file ← age (optional) ← gzip ← gob. age must
 	// be closed AFTER gzip so the final gzip trailer is inside the last
 	// authenticated chunk.

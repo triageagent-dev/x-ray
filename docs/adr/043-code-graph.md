@@ -107,7 +107,9 @@ repos ──► parse (Tree-sitter + doc/yaml ingesters) ──► in-mem graph
   names; a chain by walking field and result types step by step (a foreign
   package ends it as external); a receiver of known origin in that package; a
   receiver of an unqualified type in the caller's own package; a bare `foo()`
-  in the caller's own package. **There is no name-matching fallback.** The
+  in the caller's own package. A method the type does not declare is looked for
+  on the structs it embeds, the shallowest first, as Go does; the walk ends at an
+  embedded interface or a type of another module, whose methods are not nodes. **There is no name-matching fallback.** The
   original "unique method name across the repo" last resort was removed after
   it was measured to link an `internal/xray` test's call to the k8s client's
   promoted `Update()` to `internal/recall/engine`'s `Indexer.Update`, and
@@ -116,8 +118,8 @@ repos ──► parse (Tree-sitter + doc/yaml ingesters) ──► in-mem graph
   type, import or package — and `LinkStats.ResolvedByRule` reports which rule
   produced each, so a regression in evidence shows up as a shift between rules.
   Known limits, all "external, not guessed": interface method calls (interface
-  method specs are not nodes and Go has no `implements` edges), promoted
-  methods from embedded fields, values reached through a type assertion or a
+  method specs are not nodes and Go has no `implements` edges), methods promoted
+  from an embedded interface or a type of another module, values reached through a type assertion or a
   func-typed field, and build-tagged twin declarations (`cgo`/`!cgo` files
   declaring the same name are ambiguous within their package).
 - **Impact radius** is a bidirectional BFS that traverses **only real graph

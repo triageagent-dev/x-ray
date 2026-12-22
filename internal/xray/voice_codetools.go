@@ -118,14 +118,16 @@ func buildMemsnapVoiceTools(deps *recallmcp.Deps, headroomLimit int, logger zero
 		{
 			decl: &genai.FunctionDeclaration{
 				Name:        "get_graph_impact",
-				Description: "Compute the blast radius of changing one or more symbols: a bidirectional traversal over calls/imports returning impacted symbols and their distance.",
+				Description: recallmcp.ImpactDescription,
 				Parameters: &genai.Schema{
 					Type:     genai.TypeObject,
 					Required: []string{"seeds"},
 					Properties: map[string]*genai.Schema{
-						"seeds":     {Type: genai.TypeArray, Description: "Qualified names of the symbols being changed", Items: &genai.Schema{Type: genai.TypeString}},
-						"depth":     {Type: genai.TypeInteger, Description: "Max traversal depth (default 2)"},
-						"max_nodes": {Type: genai.TypeInteger, Description: "Cap on impacted nodes (default 200)"},
+						"seeds":         {Type: genai.TypeArray, Description: "Qualified names of the symbols to walk from", Items: &genai.Schema{Type: genai.TypeString}},
+						"direction":     {Type: genai.TypeString, Description: recallmcp.ImpactDirectionDesc, Enum: []string{"both", "callers", "callees"}},
+						"exclude_tests": {Type: genai.TypeBoolean, Description: recallmcp.ImpactTestsDesc},
+						"depth":         {Type: genai.TypeInteger, Description: "Max traversal depth (default 2)"},
+						"max_nodes":     {Type: genai.TypeInteger, Description: "Cap on impacted nodes (default 200)"},
 					},
 				},
 			},
@@ -138,8 +140,12 @@ func buildMemsnapVoiceTools(deps *recallmcp.Deps, headroomLimit int, logger zero
 						}
 					}
 				}
+				opt, err := recallmcp.ImpactOptions(args)
+				if err != nil {
+					return "", err
+				}
 				// Exempt: returns a node list already bounded by max_nodes.
-				return recallmcp.ImpactDirect(ctx, d, seeds, intArg(args, "depth"), intArg(args, "max_nodes"))
+				return recallmcp.ImpactDirect(ctx, d, seeds, intArg(args, "depth"), intArg(args, "max_nodes"), opt)
 			},
 		},
 		{

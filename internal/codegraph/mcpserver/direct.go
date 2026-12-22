@@ -231,7 +231,7 @@ func GetNodeDirect(ctx context.Context, d Deps, qn string) (string, error) {
 
 // ImpactDirect returns the blast radius of changing seeds. Direct-call twin of
 // get_graph_impact.
-func ImpactDirect(ctx context.Context, d Deps, seeds []string, depth, maxNodes int) (string, error) {
+func ImpactDirect(ctx context.Context, d Deps, seeds []string, depth, maxNodes int, opts ...graph.ImpactOptions) (string, error) {
 	if len(seeds) == 0 {
 		return "", fmt.Errorf("seeds is required")
 	}
@@ -239,7 +239,7 @@ func ImpactDirect(ctx context.Context, d Deps, seeds []string, depth, maxNodes i
 	if err != nil {
 		return "", err
 	}
-	return ImpactDirectGraph(r.Graph, seeds, depth, maxNodes)
+	return ImpactDirectGraph(r.Graph, seeds, depth, maxNodes, opts...)
 }
 
 // ImpactDirectGraph is ImpactDirect over a graph the caller already holds —

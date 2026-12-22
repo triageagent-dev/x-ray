@@ -310,6 +310,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 
 	var matches []string
 	if *snapDir != "" {
+		if *writable {
+			engine.RemoveLeftovers(*snapDir)
+		}
 		matches, err = filepath.Glob(filepath.Join(*snapDir, "*.graph.gob.gz"))
 		if err != nil {
 			return nil, fmt.Errorf("glob snapshots: %w", err)

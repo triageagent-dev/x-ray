@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -143,14 +144,14 @@ func TestImpactDirectGraph_ZeroMeansToolDefaults(t *testing.T) {
 }
 
 func TestImpactOptions_ReadsDirectionAndRefusesAnUnknownOne(t *testing.T) {
-	opt, err := impactOptions(map[string]any{"direction": "Callers", "exclude_tests": true})
+	opt, err := ImpactOptions(map[string]any{"direction": "Callers", "exclude_tests": true})
 	if err != nil || opt.Direction != graph.ImpactCallers || !opt.ExcludeTests {
 		t.Fatalf("callers + exclude_tests: opt=%+v err=%v", opt, err)
 	}
-	if opt, err = impactOptions(map[string]any{}); err != nil || opt.Direction != graph.ImpactBoth || opt.ExcludeTests {
+	if opt, err = ImpactOptions(map[string]any{}); err != nil || opt.Direction != graph.ImpactBoth || opt.ExcludeTests {
 		t.Fatalf("no arguments is both directions with tests: opt=%+v err=%v", opt, err)
 	}
-	if _, err = impactOptions(map[string]any{"direction": "sideways"}); err == nil {
+	if _, err = ImpactOptions(map[string]any{"direction": "sideways"}); err == nil {
 		t.Fatal("an unknown direction is refused")
 	}
 }
@@ -206,5 +207,29 @@ func TestNodeRelationsJSON_LeavesTheContentOut(t *testing.T) {
 	}
 	if lean["qn"] != full["qn"] || lean["file"] != full["file"] {
 		t.Fatalf("relations only keeps the identity: %+v", lean)
+	}
+}
+
+// A long reply that mixes callers and callees says how to ask for callers only;
+// one that was asked that way does not.
+func TestImpactResult_ALongMixedReplyPointsAtCallers(t *testing.T) {
+	nodes := []parser.NodeInfo{{Kind: "Func", Name: "hub", FilePath: "x.go"}}
+	var edges []parser.EdgeInfo
+	for i := range mixedReplyNote {
+		n := parser.NodeInfo{Kind: "Func", Name: fmt.Sprintf("c%d", i), FilePath: "x.go"}
+		nodes = append(nodes, n)
+		edges = append(edges, parser.EdgeInfo{Kind: "calls", Source: n.Qualified(), Target: "hub", File: "x.go",
+			Extra: map[string]string{"callName": "hub", "bare": "1"}})
+	}
+	g := graph.New()
+	g.Build(graph.RepoGraph{Repo: "m", Nodes: nodes, Edges: edges})
+	seeds := []string{"m//x.go::hub"}
+	note, _ := impactResult(g, seeds, 2, 200)["note"].(string)
+	if !strings.Contains(note, "direction=callers and exclude_tests=true") {
+		t.Errorf("note = %q", note)
+	}
+	note, _ = impactResult(g, seeds, 2, 200, graph.ImpactOptions{Direction: graph.ImpactCallers})["note"].(string)
+	if strings.Contains(note, "ask again") {
+		t.Errorf("a callers reply needs no such note: %q", note)
 	}
 }
