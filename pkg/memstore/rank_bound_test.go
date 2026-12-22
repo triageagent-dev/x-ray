@@ -68,7 +68,7 @@ func TestRankAndLimit_TheBoundIsWideEnough(t *testing.T) {
 			}
 			overlaps[it.ID] = float64(rng.Intn(21)) / 20
 		}
-		overlap := func(id string) (float64, bool) { return overlaps[id], false }
+		overlap := func(it *Item) (float64, bool) { return overlaps[it.ID], false }
 		weights := map[string]float64{}
 		for _, w := range words {
 			weights[w] = 0.2 + rng.Float64()
@@ -109,7 +109,7 @@ func TestRankAndLimit_AsksTheOverlapOfFewItems(t *testing.T) {
 		cands = append(cands, it)
 	}
 	asked := 0
-	got, _ := rankAndLimitPerKind("vault", []string{"vault"}, cands, nil, func(string) (float64, bool) { asked++; return 0, false }, nil, 10, 0)
+	got, _ := rankAndLimitPerKind("vault", []string{"vault"}, cands, nil, func(*Item) (float64, bool) { asked++; return 0, false }, nil, 10, 0)
 	require.Len(t, got, 10)
 	require.Equal(t, 20, asked)
 }

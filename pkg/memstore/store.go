@@ -1232,9 +1232,7 @@ func (s *Store) Restore(items []Item) {
 // post-update state. The caller holds s.mu. It is in-memory only and never
 // writes a cell.
 func (s *Store) indexLocked(item Item) {
-	// The haystack folds the item's ID into the indexed text, so an id-shaped or
-	// partial-id query trigram-matches it too.
-	s.lex.index(item, s.haystackOf(item))
+	s.lex.index(item)
 }
 
 // expireStaleItemsIfNeeded checks under RLock whether any active item has

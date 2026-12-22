@@ -19,7 +19,7 @@ func (l *lexSet) sole() *lexPart {
 	if p := l.parts[""]; p != nil {
 		return p
 	}
-	return &lexPart{kw: NewTrigramIndex(), vocab: newVocabIndex()}
+	return &lexPart{vocab: newVocabIndex()}
 }
 
 func partitioned(id, title, content, partition string, tags ...string) Item {

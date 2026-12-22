@@ -176,7 +176,7 @@ func referenceWeightedMatchFraction(nt string, ntf []string, nc string, ncf []st
 // production ones. The weights-aware scoring, the coverage fallback and the
 // coverage-cutoff exemption are real algorithm changes both paths share, not
 // part of the caching optimization under test.
-func referenceRankAndLimit(q string, toks []string, cands []Item, idx *trigramIndex, trigramCands map[string]struct{}, weights map[string]float64, limit int) ([]Item, bool) {
+func referenceRankAndLimit(q string, toks []string, cands []Item, idx refTrigrams, trigramCands map[string]struct{}, weights map[string]float64, limit int) ([]Item, bool) {
 	type scored struct {
 		it          Item
 		score       int
@@ -431,12 +431,12 @@ func TestLexicalSearch_GoldenEquivalence(t *testing.T) {
 					cands = append(cands, it.Clone())
 				}
 			}
-			idx := state.lex.sole().kw
+			idx := newRefTrigrams(cands)
 			vocab := state.lex.sole().vocab
 			state.mu.RUnlock()
 
 			var trigramCands map[string]struct{}
-			if q != "" && idx != nil {
+			if q != "" {
 				if ids := idx.Search(q); len(ids) > 0 {
 					trigramCands = make(map[string]struct{}, len(ids))
 					for _, id := range ids {
@@ -484,7 +484,7 @@ func TestLexicalSearch_GoldenEquivalence_EmptyQuery(t *testing.T) {
 				cands = append(cands, it.Clone())
 			}
 		}
-		idx := state.lex.sole().kw
+		idx := newRefTrigrams(cands)
 		state.mu.RUnlock()
 		return referenceRankAndLimit(q, toks, cands, idx, nil, nil, 10)
 	}()
@@ -705,7 +705,7 @@ func TestFuzzyWordMatchFields_CachedEqualsUncached(t *testing.T) {
 		{[]string{}, "anything"},
 	}
 	for _, c := range cases {
-		got := fuzzyWordMatchFields(newWordTokens(c.words), c.tok)
+		got := fuzzyWordMatchFields(lexWordTokens(strings.Join(c.words, " ")), c.tok)
 		want := referenceFuzzyWordMatchFields(c.words, c.tok)
 		assert.Equal(t, want, got, "words=%v tok=%q", c.words, c.tok)
 	}
@@ -858,7 +858,7 @@ func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
 					cands = append(cands, it.Clone())
 				}
 			}
-			idx := state.lex.sole().kw
+			idx := newRefTrigrams(cands)
 			vocab := state.lex.sole().vocab
 			state.mu.RUnlock()
 			var trigramCands map[string]struct{}
@@ -876,129 +876,6 @@ func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
 
 			assert.Equal(t, idsOf(unrestrictedResults), idsOf(restrictedResults),
 				"vocab-restricted candidate scan must return the same ranked IDs as an unrestricted scan for query %q", query)
-		})
-	}
-}
-
-// ── Trigram posting-list equivalence ───────────────────────────────────────
-//
-// The vocabulary section above restricts rankAndLimit's candidate set. Here the
-// trigram-overlap score of each surviving candidate comes from
-// queryOverlapScores, one posting-list merge per query that touches only the
-// (item, word) pairs sharing a gram with the query. The former way,
-// tokOverlapGramsLocked called once per candidate (via itemScoreGrams), walked
-// every word of every candidate against every query token's grams, so its cost
-// scaled with the candidate set and the vocabulary rather than with how much
-// the query matched.
-//
-// itemScoreGrams/itemScore/tokOverlapGramsLocked/tokOverlapLocked/
-// tokMatchesItem are kept verbatim as the frozen reference this section checks
-// the posting-merge path against, as referenceRankAndLimit and
-// referenceLexScore above freeze the coverage and scoring path. This
-// means TestLexicalSearch_GoldenEquivalence (which already routes real
-// results through the NEW rankAndLimit/queryOverlapScores and reference
-// results through referenceRankAndLimit/itemScoreGrams, both over the same
-// state.lex.sole().kw) already exercises this equivalence end to end for every
-// goldenQuery; the tests below make that property explicit and check it
-// exhaustively at the primitive level instead of only through final rankings.
-
-// TestTrigramIndex_QueryOverlapScores_MatchesGoldenCorpus is the exhaustive
-// cross-check backing queryOverlapScores' equivalence proof: for every
-// distinct token exercised across goldenQueries (ASCII and non-ASCII, since
-// buildGoldenCorpus sprinkles non-ASCII items throughout and several
-// goldenQueries target them directly), the batch posting-merge score for
-// EVERY golden-corpus item must equal the frozen per-item itemScore
-// reference exactly (float64 equality, not InDelta — see
-// tokenBestOverlapLocked's doc comment for why bit-identical is the correct
-// bar here).
-func TestTrigramIndex_QueryOverlapScores_MatchesGoldenCorpus(t *testing.T) {
-	state := newTestStore()
-	items := buildGoldenCorpus(t, state, 220)
-	idx := state.lex.sole().kw
-	require.NotNil(t, idx)
-
-	tokenSet := map[string]struct{}{
-		"aaaa": {}, "sym": {}, "café": {}, "服务": {},
-	}
-	for _, q := range goldenQueries {
-		for _, tok := range KwTokens(NormalizeQuery(q)) {
-			tokenSet[tok] = struct{}{}
-		}
-	}
-
-	for tok := range tokenSet {
-		t.Run(tok, func(t *testing.T) {
-			toks := []string{tok}
-			got := idx.QueryOverlapScores(TokenGrams(toks))
-			for _, it := range items {
-				want := idx.ItemScore(it.ID, toks)
-				assert.Equal(t, want, got[it.ID], "id=%s tok=%q", it.ID, tok)
-			}
-		})
-	}
-}
-
-// TestTrigramIndex_QueryOverlapScores_MultiToken is
-// TestTrigramIndex_QueryOverlapScores_MatchesGoldenCorpus for whole
-// (multi-token) queries rather than single tokens — the shape rankAndLimit
-// actually calls queryOverlapScores with, exercising the cross-token
-// summation/division ordering the single-token check above cannot.
-func TestTrigramIndex_QueryOverlapScores_MultiToken(t *testing.T) {
-	state := newTestStore()
-	items := buildGoldenCorpus(t, state, 220)
-	idx := state.lex.sole().kw
-	require.NotNil(t, idx)
-
-	for _, query := range goldenQueries {
-		t.Run(query, func(t *testing.T) {
-			toks := KwTokens(NormalizeQuery(query))
-			if len(toks) == 0 {
-				return
-			}
-			got := idx.QueryOverlapScores(TokenGrams(toks))
-			for _, it := range items {
-				want := idx.ItemScore(it.ID, toks)
-				assert.Equal(t, want, got[it.ID], "id=%s query=%q", it.ID, query)
-			}
-		})
-	}
-}
-
-// TestTrigramIndex_Search_MatchesGoldenCorpus cross-checks the round-5
-// posting-merge search() against a brute-force reference built on the
-// unchanged tokMatchesItem predicate, scanning every golden-corpus item
-// directly instead of relying on any index structure — see search()'s doc
-// comment for the equivalence argument this proves.
-func TestTrigramIndex_Search_MatchesGoldenCorpus(t *testing.T) {
-	state := newTestStore()
-	items := buildGoldenCorpus(t, state, 220)
-	idx := state.lex.sole().kw
-	require.NotNil(t, idx)
-
-	for _, query := range goldenQueries {
-		t.Run(query, func(t *testing.T) {
-			got := idx.Search(query)
-
-			toks := KwTokens(NormalizeQuery(query))
-			var want []string
-			if len(toks) > 0 {
-				for _, it := range items {
-					ok := true
-					idx.Mu.RLock()
-					for _, tok := range toks {
-						if !idx.TokMatchesItem(it.ID, tok) {
-							ok = false
-							break
-						}
-					}
-					idx.Mu.RUnlock()
-					if ok {
-						want = append(want, it.ID)
-					}
-				}
-			}
-
-			assert.ElementsMatch(t, want, got, "query %q", query)
 		})
 	}
 }

@@ -57,5 +57,5 @@ func (l *Lexicon) DocFreq(word string) int { return l.vi.wordDocFreq(word) }
 func (l *Lexicon) Len() int {
 	l.vi.Mu.RLock()
 	defer l.vi.Mu.RUnlock()
-	return len(l.vi.byItemWords)
+	return len(l.vi.byItem)
 }

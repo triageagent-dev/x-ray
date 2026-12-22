@@ -1,6 +1,7 @@
 package memstore
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 	"sort"
@@ -268,61 +269,94 @@ func editDistanceWithinRunes(a, b []rune, max int) bool {
 	return prev[lb] <= max
 }
 
-// wordTokens is a haystack's words (as lexFields would split it) paired with
-// each word's precomputed rune length. fuzzyWordMatchFields' length banding
-// (below) needs every word's rune count to compare against a query token's;
-// computing it once per item at index time (see lexicalCache/
-// buildLexicalCache) means a query never re-derives it, instead of
-// utf8.RuneCountInString running once per (haystack word, query token) pair
-// on every single search the way it used to.
+// wordTokens is a text's words, as lexFields splits it, with each word's rune
+// count, which fuzzyWordMatchFields compares with a query token's. It is worked
+// out once, when an item is stored, and kept for every search.
 //
-// The words are kept as spans into text, not as a []string plus a []int: a
-// string header is 16 bytes and an int 8, against 12 bytes per span, and
-// every word of every item is held four times over (lower-cased and
-// normalised, title and content). Word(i) is a substring of text, so reading
-// a word allocates nothing.
+// at says where the words are in text. A word one separator after the word before
+// it, of at most 255 bytes, all ASCII, is one byte, its length: nearly every word.
+// Any other is a zero, then the bytes skipped, the length and the rune count as
+// uvarints. Every word of every item is held up to four times (lower-cased and
+// normalised, title and content), so its size counts.
 type wordTokens struct {
-	text  string
-	spans []wordSpan
-}
-
-// wordSpan locates one word in wordTokens.text and records its rune count.
-type wordSpan struct {
-	off, n, runes uint32
+	text string
+	at   string
+	n    int
 }
 
 // Len is the number of words.
-func (w wordTokens) Len() int { return len(w.spans) }
-
-// Word is the i-th word.
-func (w wordTokens) Word(i int) string {
-	sp := w.spans[i]
-	return w.text[sp.off : sp.off+sp.n]
-}
-
-// RuneLen is the i-th word's rune count.
-func (w wordTokens) RuneLen(i int) int { return int(w.spans[i].runes) }
+func (w wordTokens) Len() int { return w.n }
 
 // Words is the word list as a fresh slice.
 func (w wordTokens) Words() []string {
-	out := make([]string, len(w.spans))
-	for i := range out {
-		out[i] = w.Word(i)
+	out := make([]string, 0, w.n)
+	for it := w.iter(); it.next(); {
+		out = append(out, it.word)
 	}
 	return out
 }
 
-// lexWordTokens splits s exactly as lexFields does and records each word's
-// span and rune count, without building the intermediate []string.
+func (w wordTokens) iter() wordIter { return wordIter{text: w.text, at: w.at, end: -1} }
+
+// wordIter goes through the words of a wordTokens; word and runes are the current
+// one after next has returned true.
+type wordIter struct {
+	word  string
+	runes int
+
+	text, at string
+	pos, end int // read position in at; end of the last word in text
+}
+
+func (it *wordIter) next() bool {
+	if it.pos >= len(it.at) {
+		return false
+	}
+	n, start := int(it.at[it.pos]), it.end+1
+	it.pos++
+	it.runes = n
+	if n == 0 {
+		start = it.end + it.uvarint()
+		n, it.runes = it.uvarint(), it.uvarint()
+	}
+	it.end = start + n
+	it.word = it.text[start:it.end]
+	return true
+}
+
+func (it *wordIter) uvarint() int {
+	v, shift := 0, 0
+	for {
+		b := it.at[it.pos]
+		it.pos++
+		v |= int(b&0x7f) << shift
+		if b < 0x80 {
+			return v
+		}
+		shift += 7
+	}
+}
+
+// lexWordTokens splits s exactly as lexFields does.
 func lexWordTokens(s string) wordTokens {
-	var spans []wordSpan
-	start := -1
-	runes := uint32(0)
+	var at []byte
+	n, end, start, runes := 0, -1, -1, 0
+	add := func(to int) {
+		size, skip := to-start, start-end
+		if skip == 1 && size <= 255 && runes == size {
+			at = append(at, byte(size))
+		} else {
+			at = append(at, 0)
+			at = binary.AppendUvarint(at, uint64(skip))
+			at = binary.AppendUvarint(at, uint64(size))
+			at = binary.AppendUvarint(at, uint64(runes))
+		}
+		n, end, start = n+1, to, -1
+	}
 	for i, r := range s {
 		if isLexSep(r) {
 			if start >= 0 {
-				spans = append(spans, wordSpan{uint32(start), uint32(i - start), runes})
-				start = -1
+				add(i)
 			}
 			continue
 		}
@@ -332,24 +366,9 @@ func lexWordTokens(s string) wordTokens {
 		runes++
 	}
 	if start >= 0 {
-		spans = append(spans, wordSpan{uint32(start), uint32(len(s) - start), runes})
+		add(len(s))
 	}
-	return wordTokens{text: s, spans: shrunk(spans)}
-}
-
-// newWordTokens builds a wordTokens from an already-split word list. The words
-// need not be substrings of one string, so they are joined into a new one;
-// production code splits with lexWordTokens instead, which shares the source
-// text.
-func newWordTokens(words []string) wordTokens {
-	text := strings.Join(words, " ")
-	spans := make([]wordSpan, len(words))
-	off := 0
-	for i, w := range words {
-		spans[i] = wordSpan{uint32(off), uint32(len(w)), uint32(utf8.RuneCountInString(w))}
-		off += len(w) + 1
-	}
-	return wordTokens{text: text, spans: spans}
+	return wordTokens{text: s, at: string(at), n: n}
 }
 
 // matchesKWTokenFields returns true when a single token matches the
@@ -461,7 +480,7 @@ func tokenWeight(weights map[string]float64, t string) float64 {
 	return 1.0
 }
 
-// wCoverageMassThreshold is rankAndLimit's fallback admission bar
+// wCoverageMassThreshold is rankAndLimitPerKind's fallback admission bar
 // (weightedMatchFraction) for an item that fails the strict count-based
 // coverage gate of softMatchCoverageFields. It only ever admits more candidates:
 // an item that clears the count gate is admitted exactly as before. 0.35 is low
@@ -495,7 +514,7 @@ func tokenMatchQualityFields(nt string, ntf wordTokens, nc string, ncf wordToken
 // the same number of words is the same words. A token has no separator in it, so
 // it matches the one text exactly when it matches the other.
 func (c *lexicalCache) normSplitsNoWord() bool {
-	return c.built && c.titleNormWT.Len() == c.titleLowerWT.Len() && c.haystackNormWT.Len() == c.haystackLowerWT.Len()
+	return c.built && c.titleNorm.Len() == c.titleLower.Len() && c.haystackNorm.Len() == c.haystackLower.Len()
 }
 
 // tokenMatchQualityKnown is tokenMatchQualityFields for a token of which it is
@@ -530,7 +549,7 @@ func fuzzyTolerance(n int) int {
 // words (and each word's rune length precomputed — see wordTokens). The split
 // is invariant across a query's tokens, so a caller testing many tokens
 // against the same title/content splits once instead of once per token — the
-// same hoist as TokenGrams in rankAndLimit; the rune lengths are invariant
+// same hoist as TokenGrams in rankAndLimitPerKind; the rune lengths are invariant
 // across every query against the same item, so a cached wordTokens (see
 // lexicalCache) hoists them further still, across every search, not just
 // every token of one search.
@@ -540,33 +559,30 @@ func fuzzyWordMatchFields(wt wordTokens, t string) bool {
 	if tol == 0 {
 		return false
 	}
-	n := wt.Len()
-	for i := 0; i < n; i++ {
-		word := wt.Word(i)
-		wn := wt.RuneLen(i)
-		// Levenshtein distance is at least the difference in length, so a word
-		// whose length gap already exceeds the tolerance can never match. The
-		// check is exact (no behaviour change) and skips the DP — which
-		// allocates two rune slices and two int rows per call — for the large
-		// majority of words. This is the hot path of the whole lexical scan:
-		// fuzzyWordMatch runs for every query token that is not a literal
-		// substring, against every word of every candidate item, four times
-		// over (softMatchCoverage checks title and content,
-		// tokenMatchQualityFields checks both again). Measured at 500
-		// items × 8 tokens it was 838k allocations and 86 ms per scan
-		// before this guard (BenchmarkLexicalScan_PerItem).
-		if absDiff(wn, tn) <= tol && editDistanceWithin(t, word, tol) {
+	// Levenshtein distance is at least the difference in length, so a word whose
+	// length is more than one off can never match, nor can two adjacent words
+	// joined ("Foo BAR" → "FooBAR"). That leaves out nearly every word, so the
+	// loop reads the lengths alone, and a word only when its length fits.
+	at, end := wt.at, -1
+	prevStart, prevEnd, prevRunes := 0, 0, math.MinInt32 // no word before the first
+	for i := 0; i < len(at); {
+		size := int(at[i])
+		start, runes := end+1, size
+		i++
+		if size == 0 {
+			it := wordIter{text: wt.text, at: at, pos: i - 1, end: end}
+			it.next()
+			start, size, runes, i = it.end-len(it.word), len(it.word), it.runes, it.pos
+		}
+		end = start + size
+		if uint(runes-tn+1) <= 2 && editDistanceWithin(t, wt.text[start:end], tol) {
 			return true
 		}
-		if i+1 < n {
-			// Adjacent-pair join catches "Foo BAR" → "FooBAR". Build the
-			// concatenation only when its length could possibly match.
-			jn := wn + wt.RuneLen(i+1)
-			jtol := fuzzyTolerance(jn)
-			if absDiff(jn, tn) <= jtol && jtol == 1 && joinWithinOneEdit(t, word, wt.Word(i+1)) {
-				return true
-			}
+		if uint(prevRunes+runes-tn+1) <= 2 && fuzzyTolerance(prevRunes+runes) == 1 &&
+			joinWithinOneEdit(t, wt.text[prevStart:prevEnd], wt.text[start:end]) {
+			return true
 		}
+		prevStart, prevEnd, prevRunes = start, end, runes
 	}
 	return false
 }
@@ -658,13 +674,13 @@ func lexScore(nt, q string, toks []string, weights map[string]float64, trigramFr
 	return score
 }
 
-// weightedMatchFraction is rankAndLimit's fallback coverage signal: the share of
+// weightedMatchFraction is rankAndLimitPerKind's fallback coverage signal: the share of
 // the query's weight, not its token count, that the matched tokens account for:
 // sum(weight(t) : t matched) / sum(weight(t) : t in toks). It uses the same
 // per-token predicate as softMatchCoverageFields (matchesKWTokenFields), so the
 // two always agree on which tokens matched and differ only in how a match counts.
 //
-// rankAndLimit uses it as an additive fallback: an item that clears the strict
+// rankAndLimitPerKind uses it as an additive fallback: an item that clears the strict
 // count-based bar is admitted without consulting it, and an item that fails the
 // bar gets one more chance when its matched tokens carry enough of the query's
 // weight (wCoverageMassThreshold).
@@ -700,15 +716,12 @@ func weightedMatchFraction(nt string, ntf wordTokens, nc string, ncf wordTokens,
 type lexicalCache struct {
 	built bool
 
-	titleLower      string
-	titleLowerWT    wordTokens
-	haystackLower   string
-	haystackLowerWT wordTokens
+	titleLower, haystackLower wordTokens
 
-	titleNorm      string
-	titleNormWT    wordTokens
-	haystackNorm   string
-	haystackNormWT wordTokens
+	// titleNorm and haystackNorm are the normalised text. Where that has the same
+	// words as the lower-cased haystack, haystackNorm is haystackLower: it is only
+	// ever searched for tokens, which have no separator in them.
+	titleNorm, haystackNorm wordTokens
 }
 
 // buildLexicalCache (re)computes item.lex from its current Title, Content and
@@ -718,20 +731,15 @@ func buildLexicalCache(item *Item) { buildLexicalCacheText(item, idHaystack(*ite
 
 // buildLexicalCacheText is buildLexicalCache with the haystack the host chose.
 func buildLexicalCacheText(item *Item, haystack string) {
-	tl := strings.ToLower(item.Title)
-	hl := strings.ToLower(haystack)
-	tn := NormalizeQuery(item.Title)
-	hn := NormalizeQuery(haystack)
 	item.lex = lexicalCache{
-		built:           true,
-		titleLower:      tl,
-		titleLowerWT:    lexWordTokens(tl),
-		haystackLower:   hl,
-		haystackLowerWT: lexWordTokens(hl),
-		titleNorm:       tn,
-		titleNormWT:     lexWordTokens(tn),
-		haystackNorm:    hn,
-		haystackNormWT:  lexWordTokens(hn),
+		built:         true,
+		titleLower:    lexWordTokens(strings.ToLower(item.Title)),
+		haystackLower: lexWordTokens(strings.ToLower(haystack)),
+		titleNorm:     lexWordTokens(NormalizeQuery(item.Title)),
+		haystackNorm:  lexWordTokens(NormalizeQuery(haystack)),
+	}
+	if item.lex.haystackNorm.Len() == item.lex.haystackLower.Len() {
+		item.lex.haystackNorm = item.lex.haystackLower
 	}
 }
 
@@ -744,7 +752,7 @@ func buildLexicalCacheText(item *Item, haystack string) {
 // the cache's speedup in the fallback case.
 func lowerFieldsFor(it Item) (nt string, ntf wordTokens, nc string, ncf wordTokens) {
 	if it.lex.built {
-		return it.lex.titleLower, it.lex.titleLowerWT, it.lex.haystackLower, it.lex.haystackLowerWT
+		return it.lex.titleLower.text, it.lex.titleLower, it.lex.haystackLower.text, it.lex.haystackLower
 	}
 	nt = strings.ToLower(it.Title)
 	nc = strings.ToLower(idHaystack(it))
@@ -756,26 +764,14 @@ func lowerFieldsFor(it Item) (nt string, ntf wordTokens, nc string, ncf wordToke
 // lower-cased ones — see NormalizeQuery.
 func normFieldsFor(it Item) (nt string, ntf wordTokens, nc string, ncf wordTokens) {
 	if it.lex.built {
-		return it.lex.titleNorm, it.lex.titleNormWT, it.lex.haystackNorm, it.lex.haystackNormWT
+		return it.lex.titleNorm.text, it.lex.titleNorm, it.lex.haystackNorm.text, it.lex.haystackNorm
 	}
 	nt = NormalizeQuery(it.Title)
 	nc = NormalizeQuery(idHaystack(it))
 	return nt, lexWordTokens(nt), nc, lexWordTokens(nc)
 }
 
-func rankAndLimit(q string, toks []string, cands []Item, idx *trigramIndex, trigramCands map[string]struct{}, weights map[string]float64, limit int) ([]Item, bool) {
-	grams := TokenGrams(toks)
-	overlap := func(id string) (float64, bool) {
-		_, cleared := trigramCands[id]
-		if idx == nil {
-			return 0, cleared
-		}
-		return idx.ItemScoreGrams(id, grams), cleared
-	}
-	return rankAndLimitPerKind(q, toks, cands, nil, overlap, weights, limit, 0)
-}
-
-// rankAndLimitPerKind is rankAndLimit with a per-kind quota: when perKind is
+// rankAndLimitPerKind ranks cands and returns the best. When perKind is
 // positive, at most that many results of any one kind are returned, so a
 // dominant kind cannot fill the limit and starve the smaller ones. Relevance
 // order within a kind is kept and limit still caps the total.
@@ -785,7 +781,7 @@ func rankAndLimit(q string, toks []string, cands []Item, idx *trigramIndex, trig
 // clears every token's threshold. It is a tie-breaker worth at most wTrigram, and
 // costly, so it is asked only for the items it could still bring into the result.
 // The second result says whether one of those cleared.
-func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string]uint64, overlap func(id string) (frac float64, cleared bool), weights map[string]float64, limit, perKind int) ([]Item, bool) {
+func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string]uint64, overlap func(it *Item) (frac float64, cleared bool), weights map[string]float64, limit, perKind int) ([]Item, bool) {
 	type scored struct {
 		it      *Item // in cands: an item is large to move while sorting
 		score   int
@@ -834,7 +830,7 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string
 			var ntN, ncN string
 			var ntfN, ncfN wordTokens
 			if it.lex.built { // read in place: an item is large to pass
-				ntN, ntfN, ncN, ncfN = it.lex.titleNorm, it.lex.titleNormWT, it.lex.haystackNorm, it.lex.haystackNormWT
+				ntN, ntfN, ncN, ncfN = it.lex.titleNorm.text, it.lex.titleNorm, it.lex.haystackNorm.text, it.lex.haystackNorm
 			} else {
 				ntN, ntfN, ncN, ncfN = normFieldsFor(*it)
 			}
@@ -901,7 +897,7 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string
 			if f, full := floor[group(h.it)]; full && h.score < f {
 				continue
 			}
-			frac, cleared := overlap(h.it.ID)
+			frac, cleared := overlap(h.it)
 			h.score += int(frac * wTrigram)
 			trigramContributed = trigramContributed || cleared
 			kept = append(kept, h)
