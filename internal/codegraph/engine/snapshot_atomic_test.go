@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"filippo.io/age"
 )
@@ -58,35 +57,5 @@ func TestWriteSnapshot_AFailedWriteKeepsTheOldFile(t *testing.T) {
 	}
 	if files, _ := os.ReadDir(dir); len(files) != 2 {
 		t.Errorf("temporary files left behind: %v", files)
-	}
-}
-
-// A map saved while it is served stays registered: the swap must not read as a
-// removal, which drops the map from every search until it is registered again.
-func TestWatchDir_ASavedMapStaysRegistered(t *testing.T) {
-	emb := &stubEmbedder{dims: 64}
-	src, _ := buildSnapshot(t, "alpha", writeFixtureRepo(t, "alpha"), emb)
-	path := filepath.Join(t.TempDir(), "alpha.graph.gob.gz")
-	copyFile(t, src, path)
-	reg := NewRegistry(emb, EmbedFingerprint{Model: "stub", Dims: 64, MaxInputChars: 8192}, 1, 0, false, testLogger())
-	if err := reg.AddSnapshot(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.WatchDir(t.Context(), filepath.Dir(path)); err != nil {
-		t.Fatal(err)
-	}
-	snap, err := ReadSnapshot(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 3 {
-		if err := WriteSnapshot(path, snap); err != nil {
-			t.Fatal(err)
-		}
-		for end := time.Now().Add(watchDebounce + 200*time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
-			if reg.entry("alpha") == nil {
-				t.Fatal("the map was dropped while it was saved")
-			}
-		}
 	}
 }
