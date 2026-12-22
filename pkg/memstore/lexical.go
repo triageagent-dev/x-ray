@@ -2,6 +2,7 @@ package memstore
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -763,11 +764,15 @@ func normFieldsFor(it Item) (nt string, ntf wordTokens, nc string, ncf wordToken
 }
 
 func rankAndLimit(q string, toks []string, cands []Item, idx *trigramIndex, trigramCands map[string]struct{}, weights map[string]float64, limit int) ([]Item, bool) {
-	var frac map[string]float64
-	if idx != nil && len(toks) > 0 {
-		frac = idx.QueryOverlapScores(TokenGrams(toks))
+	grams := TokenGrams(toks)
+	overlap := func(id string) (float64, bool) {
+		_, cleared := trigramCands[id]
+		if idx == nil {
+			return 0, cleared
+		}
+		return idx.ItemScoreGrams(id, grams), cleared
 	}
-	return rankAndLimitPerKind(q, toks, cands, nil, frac, trigramCands, weights, limit, 0)
+	return rankAndLimitPerKind(q, toks, cands, nil, overlap, weights, limit, 0)
 }
 
 // rankAndLimitPerKind is rankAndLimit with a per-kind quota: when perKind is
@@ -776,7 +781,11 @@ func rankAndLimit(q string, toks []string, cands []Item, idx *trigramIndex, trig
 // order within a kind is kept and limit still caps the total.
 // cover holds the tokens an item is known to match (see vocabIndex.Coverage); an
 // item it does not name is read.
-func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string]uint64, fracByID map[string]float64, trigramCands map[string]struct{}, weights map[string]float64, limit, perKind int) ([]Item, bool) {
+// overlap is an item's trigram overlap with the query, 0 to 1, and whether it
+// clears every token's threshold. It is a tie-breaker worth at most wTrigram, and
+// costly, so it is asked only for the items it could still bring into the result.
+// The second result says whether one of those cleared.
+func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string]uint64, overlap func(id string) (frac float64, cleared bool), weights map[string]float64, limit, perKind int) ([]Item, bool) {
 	type scored struct {
 		it      *Item // in cands: an item is large to move while sorting
 		score   int
@@ -793,8 +802,6 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string
 	}
 	var hits []scored
 	trigramContributed := false
-	// fracByID is each item's trigram overlap with the query, computed once for the
-	// whole candidate set; an item it does not name has none.
 	hits = make([]scored, 0, len(cands))
 	for i := range cands {
 		it := &cands[i]
@@ -824,7 +831,6 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string
 				}
 				viaFallback = true
 			}
-			frac := fracByID[it.ID]
 			var ntN, ncN string
 			var ntfN, ncfN wordTokens
 			if it.lex.built { // read in place: an item is large to pass
@@ -836,25 +842,12 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string
 			if mask, known := cover[it.ID]; known && it.lex.normSplitsNoWord() {
 				quality = func(i int) int { return tokenMatchQualityKnown(ntN, ntfN, ncN, toks[i], mask&(1<<i) != 0) }
 			}
-			sc := lexScore(ntN, q, toks, weights, frac, quality)
-			if _, ok := trigramCands[it.ID]; ok {
-				trigramContributed = true
-			}
+			sc := lexScore(ntN, q, toks, weights, 0, quality)
 			hits = append(hits, scored{it, sc, matched, viaFallback, mass})
 		} else {
 			hits = append(hits, scored{it, 0, 0, false, 0})
 		}
 	}
-
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].score != hits[j].score {
-			return hits[i].score > hits[j].score
-		}
-		if !hits[i].it.UpdatedAt.Equal(&hits[j].it.UpdatedAt) {
-			return hits[i].it.UpdatedAt.After(hits[j].it.UpdatedAt.Time)
-		}
-		return hits[i].it.ID < hits[j].it.ID
-	})
 
 	// Coverage cutoff: drop tail items that cover strictly fewer query tokens
 	// than the top hit, so a single shared token doesn't let a long tail clear
@@ -886,6 +879,45 @@ func rankAndLimitPerKind(q string, toks []string, cands []Item, cover map[string
 	if limit <= 0 {
 		limit = 10
 	}
+	if len(toks) > 0 {
+		// An item more than wTrigram behind the last place cannot take it.
+		places, group := limit, func(*Item) string { return "" }
+		if perKind > 0 {
+			places, group = perKind, func(it *Item) string { return it.Kind }
+		}
+		scores := make(map[string][]int)
+		for _, h := range hits {
+			scores[group(h.it)] = append(scores[group(h.it)], h.score)
+		}
+		floor := make(map[string]int)
+		for g, sc := range scores {
+			if len(sc) > places {
+				slices.Sort(sc)
+				floor[g] = sc[len(sc)-places] - wTrigram
+			}
+		}
+		kept := hits[:0]
+		for _, h := range hits {
+			if f, full := floor[group(h.it)]; full && h.score < f {
+				continue
+			}
+			frac, cleared := overlap(h.it.ID)
+			h.score += int(frac * wTrigram)
+			trigramContributed = trigramContributed || cleared
+			kept = append(kept, h)
+		}
+		hits = kept
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		if !hits[i].it.UpdatedAt.Equal(&hits[j].it.UpdatedAt) {
+			return hits[i].it.UpdatedAt.After(hits[j].it.UpdatedAt.Time)
+		}
+		return hits[i].it.ID < hits[j].it.ID
+	})
+
 	out := make([]Item, 0, min(limit, len(hits)))
 	var perKindCount map[string]int
 	if perKind > 0 {

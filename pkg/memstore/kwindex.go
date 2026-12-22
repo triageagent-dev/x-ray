@@ -452,6 +452,26 @@ func (idx *trigramIndex) ItemScoreGrams(id string, tokGrams [][]string) float64 
 	return sum / float64(len(tokGrams))
 }
 
+// overlap is ItemScoreGrams and whether the item clears every token's threshold;
+// ok is false when the index does not hold the item.
+func (idx *trigramIndex) overlap(id string, tokGrams [][]string) (mean float64, cleared, ok bool) {
+	idx.Mu.RLock()
+	defer idx.Mu.RUnlock()
+	if i, known := idx.itemIDs[id]; !known || len(idx.wordOffsets[i]) == 0 {
+		return 0, false, false
+	}
+	if len(tokGrams) == 0 {
+		return 0, false, true
+	}
+	cleared = true
+	for _, tg := range tokGrams {
+		f := idx.tokOverlapGramsLocked(id, tg)
+		mean += f
+		cleared = cleared && f >= tokThreshold(len(tg))
+	}
+	return mean / float64(len(tokGrams)), cleared, true
+}
+
 // bestOverlapInto is the posting-list-merge equivalent of calling
 // tokOverlapGramsLocked once per candidate item for a single query token's
 // trigrams: it merges gramPosting's entries for exactly the grams in tgrams
@@ -526,42 +546,6 @@ func (idx *trigramIndex) bestOverlapInto(tgrams []string, counts map[uint64]int3
 		id := idx.itemNames[wordRefItem(ref)]
 		if frac := float64(c) / n; frac > dst[id] {
 			dst[id] = frac
-		}
-	}
-}
-
-// overlapInto is QueryOverlapScores and Search in one pass over the postings:
-// it puts each item's mean overlap with the tokens into frac, and the ids whose
-// overlap clears every token's threshold into matched.
-func (idx *trigramIndex) overlapInto(tokGrams [][]string, frac map[string]float64, matched map[string]struct{}) {
-	if len(tokGrams) == 0 {
-		return
-	}
-	idx.Mu.RLock()
-	defer idx.Mu.RUnlock()
-	sums := make(map[string]float64)
-	cleared := make(map[string]int)
-	counts := make(map[uint64]int32)
-	best := make(map[string]float64)
-	for _, tg := range tokGrams {
-		clear(counts)
-		clear(best)
-		idx.bestOverlapInto(tg, counts, best)
-		need := tokThreshold(len(tg))
-		for id, f := range best {
-			sums[id] += f
-			if f >= need {
-				cleared[id]++
-			}
-		}
-	}
-	n := float64(len(tokGrams))
-	for id, sum := range sums {
-		frac[id] = sum / n
-	}
-	for id, c := range cleared {
-		if c == len(tokGrams) {
-			matched[id] = struct{}{}
 		}
 	}
 }

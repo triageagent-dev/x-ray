@@ -262,15 +262,16 @@ func (s *Store) keywordSearchOpt(lq lexQuery) (items []Item, trigramHit bool, to
 		cands = kept
 	}
 
-	frac := make(map[string]float64)
-	trigramCands := make(map[string]struct{})
-	if len(cands) > 0 {
-		grams := TokenGrams(toks)
+	grams := TokenGrams(toks)
+	overlap := func(id string) (float64, bool) {
 		for _, p := range parts {
-			p.kw.overlapInto(grams, frac, trigramCands)
+			if frac, cleared, ok := p.kw.overlap(id, grams); ok {
+				return frac, cleared
+			}
 		}
+		return 0, false
 	}
-	items, trigramHit = rankAndLimitPerKind(q, toks, cands, cover, frac, trigramCands, weights, lq.limit, lq.perKind)
+	items, trigramHit = rankAndLimitPerKind(q, toks, cands, cover, overlap, weights, lq.limit, lq.perKind)
 	// The candidates share their slices with the store. What is returned is the
 	// caller's to change, so it is copied, under the lock in case a host's Mutate
 	// changes a slice in place.
