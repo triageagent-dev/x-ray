@@ -12,6 +12,8 @@
 - A search during an update could read a node's vector while it was being written, or find nodes that had none yet. Unchanged nodes now keep their vectors throughout (`TestSearch_DuringAnUpdate`).
 - A query embedded at another dimension than the map was passed to the vector search. It now gets no semantic results, and the log says why (`TestSearchSemantic_AnotherDimensionFindsNothing`).
 
+- **A server killed while it saves a map no longer destroys it.** A map file was written over in place, and at shutdown the writes can outlast the time the system gives a process (about 5 s under launchd), which left half a file that no longer loads. A map is now written beside the old one and swapped in when complete (`TestWriteSnapshot_AFailedWriteKeepsTheOldFile`).
+
 ### Removed
 - The `github.com/fogfish/hnsw` dependency.
 

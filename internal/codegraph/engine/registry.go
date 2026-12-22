@@ -960,8 +960,15 @@ func (r *Registry) WatchDir(ctx context.Context, dir string) error {
 				if !isSnapshotFile(ev.Name) {
 					continue
 				}
+				// A file replaced by another is a change, not a removal, though
+				// kqueue reports the old one's end first.
+				gone := false
+				if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+					_, err := os.Stat(ev.Name)
+					gone = err != nil
+				}
 				switch {
-				case ev.Op&(fsnotify.Create|fsnotify.Write) != 0:
+				case !gone && ev.Op != fsnotify.Chmod:
 					path := ev.Name
 					if t, exists := timers[path]; exists {
 						t.Reset(watchDebounce)
@@ -975,7 +982,7 @@ func (r *Registry) WatchDir(ctx context.Context, dir string) error {
 						case <-ctx.Done():
 						}
 					})
-				case ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0:
+				case gone:
 					if t, exists := timers[ev.Name]; exists {
 						t.Stop()
 						delete(timers, ev.Name)
