@@ -161,7 +161,31 @@ func TestTrigramIndex_SyncTouchesOnlyWhatChanged(t *testing.T) {
 	}
 }
 
-// A search reads vectors while an update attaches them. Meaningful under -race.
+// A query embedded at another size than the map has no nearest nodes, rather
+// than the first ones by name.
+func TestSearchSemantic_AnotherDimensionFindsNothing(t *testing.T) {
+	_, ix := testIndex(t, []parser.NodeInfo{testNode(1, 0), testNode(2, 0)}, 8)
+	if hits := ix.searchSemantic(randEmbedder{4}.vec("q"), nil, "", Select{}, 5); len(hits) != 0 {
+		t.Fatalf("got %+v, want none", hits)
+	}
+}
+
+// One text present in many files takes one place, not all of them.
+func TestSearchSemantic_ACopiedTextTakesOnePlace(t *testing.T) {
+	var nodes []parser.NodeInfo
+	for i := range 6 {
+		nodes = append(nodes, parser.NodeInfo{Kind: "Doc", Name: "readme", FilePath: fmt.Sprintf("d%d/readme.md", 5-i), Content: "the same text"})
+	}
+	nodes = append(nodes, testNode(1, 0), testNode(2, 0))
+	_, ix := testIndex(t, nodes, 16)
+	hits := ix.searchSemantic(randEmbedder{16}.vec("the same text"), nil, "", Select{}, 3)
+	if len(hits) != 3 || hits[0].File != "d0/readme.md" || hits[1].Title == "readme" || hits[2].Title == "readme" {
+		t.Fatalf("got %+v, want the copy that sorts first and the two other nodes", hits)
+	}
+}
+
+// A search during an update still sees every unchanged node's vector, and reads
+// none while it is written (-race).
 func TestSearch_DuringAnUpdate(t *testing.T) {
 	var nodes []parser.NodeInfo
 	for i := range 300 {
@@ -179,8 +203,10 @@ func TestSearch_DuringAnUpdate(t *testing.T) {
 					return
 				default:
 				}
-				if _, err := ix.Search(ctx, "revision word3", nil, "", Select{}, 5); err != nil {
-					t.Error(err)
+				// No node holds these words, so only the vectors can answer.
+				hits, err := ix.Search(ctx, "zebra quartz", nil, "", Select{}, 5)
+				if err != nil || len(hits) != 5 {
+					t.Errorf("got %d hits, want 5 (err %v)", len(hits), err)
 					return
 				}
 			}

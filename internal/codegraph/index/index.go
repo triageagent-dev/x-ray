@@ -76,7 +76,9 @@ type Index struct {
 
 // New wires an index to a graph and embedder.
 func New(g *graph.Graph, e Embedder, logger zerolog.Logger) *Index {
-	return &Index{g: g, embedder: e, logger: logger, cache: map[string][]float32{}, lex: newTrigramIndex(), stats: NewSearchStats()}
+	ix := &Index{g: g, embedder: e, logger: logger, cache: map[string][]float32{}, lex: newTrigramIndex(), stats: NewSearchStats()}
+	g.SetPrepare(ix.attachCached)
+	return ix
 }
 
 // UseStats swaps in a shared SearchStats instance, so its counts survive
@@ -170,6 +172,16 @@ func NewEmbedder(ctx context.Context, endpoint, model string, dims, maxInputChar
 	return embedder.NewEmbedder(ctx, endpoint, model, dims, maxInputChars, logger)
 }
 
+// attachCached gives nodes no reader has seen yet the vectors cached for their
+// texts.
+func (ix *Index) attachCached(nodes []*graph.Node) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	for _, n := range nodes {
+		n.Vec = ix.cache[nodeText(n)]
+	}
+}
+
 // Build embeds every node, reusing cached vectors for unchanged text and only
 // calling the embedder for cache misses. Safe to call repeatedly after a graph
 // rebuild — it becomes an incremental embed.
@@ -187,7 +199,9 @@ func (ix *Index) Build(ctx context.Context) error {
 	hits := 0
 	for i, n := range nodes {
 		if vec, ok := ix.cache[texts[i]]; ok {
-			ix.g.SetVec(n.QN, vec)
+			if n.Vec == nil { // else attachCached was here
+				ix.g.SetVec(n.QN, vec)
+			}
 			hits++
 			continue
 		}
@@ -843,26 +857,52 @@ func wants(n *graph.Node, kinds map[string]bool, repoFilter string, sel Select) 
 
 // searchSemantic returns the k embedded nodes closest to qv by cosine, best
 // first, equal scores by QN. It compares every node that passes the filters, so
-// a filter never costs a result, and keeps only k of them.
+// a filter never costs a result, and keeps only k of them. Nodes with one text
+// (a document copied into several folders) take one place, the first by QN. A
+// query of another dimension than the map's is close to nothing.
 func (ix *Index) searchSemantic(qv []float32, kinds map[string]bool, repoFilter string, sel Select, k int) []Hit {
 	if k <= 0 {
 		return nil
 	}
 	sim := cosineTo(qv)
 	best := make(scoredHeap, 0, k)
+	// placeCopy settles a node whose text already has a place.
+	placeCopy := func(s scoredNode) bool {
+		for i, x := range best {
+			if x.score == s.score && nodeText(x.n) == nodeText(s.n) {
+				if s.above(x) {
+					best[i] = s
+					heap.Fix(&best, i)
+				}
+				return true
+			}
+		}
+		return false
+	}
+	otherDims := 0
 	for _, n := range ix.g.Nodes() {
 		if n.Vec == nil || !wants(n, kinds, repoFilter, sel) {
+			continue
+		}
+		if len(n.Vec) != len(qv) {
+			otherDims++
 			continue
 		}
 		s := scoredNode{n: n, score: sim(n.Vec)}
 		switch {
 		case s.score != s.score: // NaN: no rank, and at the root it would never leave
+		case len(best) == k && !s.above(best[0]):
+		case placeCopy(s):
 		case len(best) < k:
 			heap.Push(&best, s)
-		case s.above(best[0]):
+		default:
 			best[0] = s
 			heap.Fix(&best, 0)
 		}
+	}
+	if otherDims > 0 {
+		ix.logger.Warn().Int("query", len(qv)).Int("nodes", otherDims).
+			Msg("search: nodes embedded at another dimension than the query were left out; the embedding model changed")
 	}
 	sort.Slice(best, func(i, j int) bool { return best[i].above(best[j]) })
 	hits := make([]Hit, len(best))

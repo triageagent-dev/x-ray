@@ -4,12 +4,13 @@
 
 ### Changed
 - **An edited file or a saved note no longer rebuilds its map's indexes.** `update_code_graph`, `remember`, `forget` and the memory file sync rebuilt the map's whole vector graph and keyword index after every change, and searches of that map waited: 7.9 s on a map of 19,550 nodes. The vector graph is gone: a search compares the query with every node, which takes about 4 ms on that map and costs a change nothing. The keyword index re-reads only the nodes whose text changed. Both together now take about 22 ms on the same map (`internal/codegraph/index`, `TestTrigramIndex_SyncEqualsAFreshBuild`, `BenchmarkIndex_BuildAfterAnEdit`).
-- **A code search finds the nearest nodes, all of them.** The graph was approximate and a kind filter ran after it, so on the same map its ten best code results held 75% of the true ten nearest by meaning. The scan is exact (`TestSearchSemantic_IsExactUnderAFilter`).
+- **A code search finds the nearest nodes, all of them.** The graph was approximate and a kind filter ran after it, so on the same map its ten best code results held 75% of the true ten nearest by meaning. The scan is exact (`TestSearchSemantic_IsExactUnderAFilter`). A text copied into several files still takes one place among them.
 - A snapshot no longer carries a vector index and is smaller. Older snapshots load as before. An X-Ray older than this one also reads the new files, and builds its own index when it loads one.
 - `xray graph serve -brute-force` is accepted and has no effect: every search is an exact scan.
 
 ### Fixed
-- A search could read a node's vector while an update was writing it (`TestSearch_DuringAnUpdate`).
+- A search during an update could read a node's vector while it was being written, or find nodes that had none yet. Unchanged nodes now keep their vectors throughout (`TestSearch_DuringAnUpdate`).
+- A query embedded at another dimension than the map was passed to the vector search. It now gets no semantic results, and the log says why (`TestSearchSemantic_AnotherDimensionFindsNothing`).
 
 ### Removed
 - The `github.com/fogfish/hnsw` dependency.
