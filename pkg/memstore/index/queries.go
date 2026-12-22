@@ -9,8 +9,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/kshard/vector"
-
 	memoryv1 "github.com/triageagent-dev/x-ray/v2/api/v1"
 )
 
@@ -44,8 +42,8 @@ func (s *CellStore) SearchSince(ctx context.Context, query string, topK int, kin
 }
 
 // SearchExhaustiveTimed ranks every entry of every subject against the query by
-// exact cosine, with no graph and no fetch window, optionally restricted to a
-// kind and narrowed by keep before scoring. A graph search returns its top-K
+// exact cosine, with no fetch window, optionally restricted to a
+// kind and narrowed by keep before scoring. A plain search returns its top-K
 // window, and a caller that rejects hits afterwards (visibility, state) can see
 // the whole window rejected although other cells would have qualified; this
 // hands back the full ranked population. keep is a pre-filter for a caller that
@@ -68,7 +66,7 @@ func (s *CellStore) SearchExhaustiveTimed(ctx context.Context, query, kind strin
 		all = append(all, scanEntries(embedding, idx.entries, 0, kind, keep)...)
 		idx.mu.RUnlock()
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Score > all[j].Score })
+	sort.Slice(all, func(i, j int) bool { return ranksAbove(&all[i], &all[j]) })
 	timing.Index = time.Since(indexStart)
 	reportTiming(ctx, timing)
 	return all, timing, nil
@@ -82,33 +80,17 @@ func (s *CellStore) SearchExhaustiveTimed(ctx context.Context, query, kind strin
 // The source guard is a correctness guard: templated texts embed almost
 // identically across sources, so the nearest vector alone can belong to another
 // source whose recorded outcome does not apply. The partition rule is the one
-// GetRecentBySubject applies.
+// GetRecentBySubject applies. Of equally similar cells the newest wins.
 func (s *CellStore) SearchByEmbedding(_ context.Context, partition string, embedding []float32, since time.Time, minSimilarity float32, source string) (*CellSearchResult, error) {
 	if s.dimMismatch(embedding) {
 		return nil, nil
 	}
-	q := cellNodeEmbedding{Vec: vector.F32(embedding)}
-	// Over-fetch to survive the filters below; when a source is required the
-	// nearest vectors may all belong to other sources, so widen the pool.
-	fetch := 3
-	if source != "" {
-		fetch = 23
-	}
 	var best *CellSearchResult
 	for _, idx := range s.snapshotSubjects() {
-		idx.freshen()
 		idx.mu.RLock()
-		if len(idx.entries) == 0 {
-			idx.mu.RUnlock()
-			continue
-		}
-		for _, nb := range idx.index.Search(q, fetch, 100) {
-			entry, ok := idx.entries[nb.Key]
-			if !ok {
-				continue
-			}
+		for _, entry := range idx.entries {
 			cell := entry.Cell
-			if cell.Disposition == "" || (cell.Partition != "" && cell.Partition != partition) {
+			if len(entry.Embedding) == 0 || cell.Disposition == "" || (cell.Partition != "" && cell.Partition != partition) {
 				continue
 			}
 			if !since.IsZero() && cell.Timestamp.Before(since) {
@@ -117,13 +99,14 @@ func (s *CellStore) SearchByEmbedding(_ context.Context, partition string, embed
 			if source != "" && cell.Source != source {
 				continue
 			}
-			// The vector kernel returns dist = (1-cos)/2, so cos = 1-2*dist.
-			sim := float32(1.0) - 2*idx.index.Distance(q, nb)
-			if sim < minSimilarity {
+			// The distance is (1-cos)/2, so cos = 1-2*dist.
+			r := CellSearchResult{Document: cell, Score: float32(1.0) - 2*cellDistance.Distance(embedding, entry.Embedding)}
+			// Written so that a NaN (a zero-norm vector) is no hit.
+			if !(r.Score >= minSimilarity) {
 				continue
 			}
-			if best == nil || sim > best.Score {
-				best = &CellSearchResult{Document: cell, Score: sim}
+			if best == nil || ranksAbove(&r, best) {
+				best = &r
 			}
 		}
 		idx.mu.RUnlock()

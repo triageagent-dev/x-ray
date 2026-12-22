@@ -3,8 +3,6 @@ package index
 import (
 	"math"
 	"sort"
-
-	"github.com/kshard/vector"
 )
 
 // CellNeighborhood is the semantic neighbourhood of one cell: its nearest
@@ -47,8 +45,8 @@ func cosineSim(a, b []float32) float32 {
 }
 
 // Neighborhood returns the semantic neighbourhood of the cell with the given id,
-// searched in the index of the subject that holds it: subjects never share a
-// graph. The second result is false when the id has no embedding in any index
+// searched in the index of the subject that holds it: subjects never share an
+// index. The second result is false when the id has no embedding in any index
 // (never seeded, private, or since deleted), so a caller can tell "not indexed"
 // from "no neighbours". keep is an optional per-cell filter; nil keeps all.
 //
@@ -69,7 +67,6 @@ func (s *CellStore) Neighborhood(id string, topK, edgesPerNeighbor int, keep fun
 		edgesPerNeighbor = 3
 	}
 	for _, idx := range s.snapshotSubjects() {
-		idx.freshen()
 		idx.mu.RLock()
 		center, ok := idx.entries[id]
 		if !ok {
@@ -82,24 +79,15 @@ func (s *CellStore) Neighborhood(id string, topK, edgesPerNeighbor int, keep fun
 		}
 		// Over-fetch: the centre itself and any filtered candidates must not
 		// leave fewer than topK visible neighbours.
-		q := cellNodeEmbedding{Vec: vector.F32(center.Embedding)}
-		found := idx.index.Search(q, topK*2+1, 100)
+		found := scanEntriesByKind(center.Embedding, idx.entries, topK*2+1, "")
 		nh := &CellNeighborhood{Center: center.Cell}
 		picked := make([]cellEntry, 0, topK)
-		for _, nb := range found {
-			if nb.Key == id {
+		for _, r := range found {
+			if r.Document.ID == id || (keep != nil && !keep(r.Document)) {
 				continue
 			}
-			entry, ok := idx.entries[nb.Key]
-			if !ok {
-				continue
-			}
-			if keep != nil && !keep(entry.Cell) {
-				continue
-			}
-			dist := idx.index.Distance(q, nb)
-			nh.Neighbors = append(nh.Neighbors, CellSearchResult{Document: entry.Cell, Score: 1.0 - dist/2.0})
-			picked = append(picked, entry)
+			nh.Neighbors = append(nh.Neighbors, r)
+			picked = append(picked, idx.entries[r.Document.ID])
 			if len(picked) >= topK {
 				break
 			}
@@ -122,7 +110,7 @@ func clusterEdges(centerVec []float32, picked []cellEntry, perNode int) []Neighb
 		return nil
 	}
 	// Each neighbour's own similarity to the centre is the bar its pairs must
-	// clear, computed directly so the comparison never depends on the graph's
+	// clear, computed directly so the comparison never depends on the search's
 	// distance mapping.
 	centerCos := make([]float32, n)
 	for i := range picked {

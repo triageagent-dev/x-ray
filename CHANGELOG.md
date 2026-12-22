@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-22
+
+### Fixed
+- **A memory search answers in milliseconds on a store that changes.** After a cell was deleted, or its vector replaced, the next search rebuilt the whole vector graph of that subject before it answered: 7.4 s at 12,500 cells of 256 dimensions, and nearly every search on a busy store. The cell index has no graph any more. A search compares the query with every cell, which is exact, takes milliseconds on the same store and grows with cells times dimensions; a change costs nothing. `SearchByEmbedding` and `Neighborhood` waited the same way and are fixed too. The code-graph index keeps its graph (`pkg/memstore/index`, `TestSubjectIndex_ASearchSeesEveryChangeAtOnce`, `BenchmarkSubjectIndex_SearchAfterADelete`).
+- **Equally similar cells come back in one order.** The newest first, then by id, so `SearchByEmbedding` gives the outcome recorded last for a templated text. Cells with the very same vector are all returned; the graph kept one of them (`TestCellStore_EquallySimilarCellsAreOrdered`, `TestSubjectIndex_IdenticalVectorsAreAllReturned`).
+
 ## [2.16.0] - 2026-12-15
 
 ### Changed

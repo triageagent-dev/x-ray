@@ -48,7 +48,7 @@ xray/
 │   └── version/             # Version injection via ldflags
 ├── pkg/memory/              # Public library: the memory store, in the caller's process
 ├── pkg/memstore/            # Public: the memory engine — Item, Store, Searcher, lexical engine, dedup, Lexicon, Vocabulary (ADR-062)
-├── pkg/memstore/index/      # Public: HNSW cell index and embeddings (Vertex AI or gateway)
+├── pkg/memstore/index/      # Public: exact cell index and embeddings (Vertex AI or gateway)
 ├── pkg/memstore/hub/        # Public: memory event hub with a Transport seam (hosts add their own SSE/websocket framing)
 ├── pkg/memstore/cellsync/   # Public: MemoryCell reconcile decisions, ListByKind, private-owner migration
 ├── pkg/codegraph/           # Public library: the code graph, in the caller's process
@@ -95,7 +95,7 @@ Public endpoints (no auth required): `/v1/auth/*`, `/v1/version`, `/healthz`, `/
 **Memory & Vector Search**
 - In-memory store of memory cells (type `MemoryItem`) keyed by ID
 - **Keyword mode** (default): substring matching on title + content
-- **Semantic mode** (with `--embedding-endpoint` or `--gcp-project`): HNSW graph indexed via Vertex AI or OpenAI-compatible gateway
+- **Semantic mode** (with `--embedding-endpoint` or `--gcp-project`): exact cosine search over embeddings from Vertex AI or OpenAI-compatible gateway
 - `search_memory` voice tool and `search_memory` MCP tool scope results to subject (e.g., "xray"), and also merge global (empty-subject) results
 - Optional: seed from `MemoryCell` CRs (`mcell`) in k8s namespace via `CellSyncer`
 - A `mental_map` cell carries a code/service graph inline (`data.graph`) or points at an OCI image by digest (`data.graphRef`, ADR-056); `--mental-maps-dir` turns the map registry on, `--registry-pull-secret` names the pull credentials
@@ -244,7 +244,7 @@ make version           # Show computed version string
 **Backend:**
 - `github.com/danielgtaylor/huma/v2`: REST API framework with OpenAPI
 - `github.com/mark3labs/mcp-go`: MCP (Model Context Protocol) server
-- `github.com/fogfish/hnsw`: HNSW vector indexing (semantic memory)
+- `github.com/fogfish/hnsw`: HNSW vector indexing (code graph)
 - `github.com/rs/zerolog`: Structured logging
 - `google.golang.org/genai`: Vertex AI embeddings + Gemini Live voice
 - `github.com/gorilla/websocket`: WebSocket for voice sessions

@@ -1,6 +1,9 @@
 # ADR-023: HNSW Lock-Free Graph Rebuild via Pointer Swap
 
-**Status:** Implemented  
+**Status:** Superseded: the memory cell index has no graph since the exact scan replaced it  
+
+> A rebuild per change cost more than the graph saved. The index compares the query with every cell (`pkg/memstore/index`, `subjectIndex`). The text below is the decision as it was.
+
 ## Context
 
 X-Ray uses a per-subject HNSW graph (`subjectIndex`) for semantic memory search. The graph supports three operations with very different cost profiles, measured at 128 dims (production `gemini-embedding-001` MRL) on Apple M3:

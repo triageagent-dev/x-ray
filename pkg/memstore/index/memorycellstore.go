@@ -4,15 +4,12 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
-	"math"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"github.com/fogfish/hnsw"
 	"github.com/kshard/vector"
 	"github.com/rs/zerolog"
 )
@@ -69,175 +66,53 @@ type cellEntry struct {
 	Embedding []float32
 }
 
-// cellNodeEmbedding is the HNSW vector node for a memory cell.
-type cellNodeEmbedding struct {
-	Key string
-	Vec vector.F32
-}
+// cellDistance is the distance between two embeddings: (1-cos)/2.
+var cellDistance = vector.Cosine()
 
-var cellSurface = vector.ContraMap[vector.F32, cellNodeEmbedding]{
-	Surface:   vector.Cosine(),
-	ContraMap: func(e cellNodeEmbedding) vector.F32 { return e.Vec },
-}
-
-// subjectIndex is a per-subject HNSW index — subjects never share a graph.
+// subjectIndex holds one subject's cells and answers a search by comparing the
+// query with every one of them. That is exact, and a change costs nothing but
+// itself: milliseconds at 12,500 cells of 256 dimensions, growing with cells times
+// dimensions. An approximate graph (HNSW) stood here before. It answers a larger
+// store faster, but it cannot forget a vector, so every deleted or edited cell
+// cost a rebuild of the whole graph, seconds at 10,000 cells, on a store whose
+// cells change all the time.
 type subjectIndex struct {
 	mu      sync.RWMutex
 	entries map[string]cellEntry
-	index   *hnsw.HNSW[cellNodeEmbedding]
-	// dirty is set when the graph holds nodes that entries no longer backs: a
-	// delete (hnsw has no incremental delete) or an update that replaced an
-	// embedding. freshen rebuilds once before the next graph read, so a delete
-	// storm costs one rebuild instead of one per delete. Until then every read
-	// filters hits by presence in entries, so a deleted id is never returned.
-	dirty bool
-	// rebuilds counts the graph rebuilds freshen has run, so a test can pin that
-	// a delete storm costs one.
-	rebuilds int
 }
 
 func newSubjectIndex() *subjectIndex {
-	return &subjectIndex{entries: make(map[string]cellEntry), index: newGraph()}
-}
-
-func newGraph() *hnsw.HNSW[cellNodeEmbedding] {
-	return hnsw.New(cellSurface,
-		hnsw.WithEfConstruction(200),
-		hnsw.WithM(16),
-		hnsw.WithM0(32),
-	)
-}
-
-// freshen rebuilds the graph if it is dirty. The graph is built outside the
-// lock from a snapshot and swapped in under a brief write lock, so readers wait
-// only for the swap, not the build (~4s at 10k nodes). Entries inserted while
-// the build ran went to the old graph; they are added to the new one before it
-// is swapped in. A delete during the build leaves its node in the new graph
-// and sets dirty again, so the next read rebuilds.
-func (s *subjectIndex) freshen() {
-	s.mu.Lock()
-	if !s.dirty {
-		s.mu.Unlock()
-		return
-	}
-	s.dirty = false
-	// The snapshot keeps only what the build and the catch-up compare read, an
-	// embedding per id, not the whole entry (title, content, tags, ...).
-	snapshot := make(map[string][]float32, len(s.entries))
-	for id, e := range s.entries {
-		snapshot[id] = e.Embedding
-	}
-	s.mu.Unlock()
-
-	g := newGraph()
-	for id, emb := range snapshot {
-		if len(emb) > 0 {
-			g.Insert(cellNodeEmbedding{Key: id, Vec: vector.F32(emb)})
-		}
-	}
-
-	s.mu.Lock()
-	for id, e := range s.entries {
-		if old, ok := snapshot[id]; ok && sameVector(old, e.Embedding) {
-			continue
-		}
-		if len(e.Embedding) > 0 {
-			g.Insert(cellNodeEmbedding{Key: id, Vec: vector.F32(e.Embedding)})
-		}
-	}
-	s.index = g
-	s.rebuilds++
-	s.mu.Unlock()
+	return &subjectIndex{entries: make(map[string]cellEntry)}
 }
 
 func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) {
 	s.mu.Lock()
-	old, ok := s.entries[doc.ID]
 	s.entries[doc.ID] = cellEntry{Cell: doc, Embedding: embedding}
-	switch {
-	case ok && sameVector(old.Embedding, embedding):
-		// Re-seeding an unchanged cell (every reconcile does) refreshes the entry
-		// and leaves the graph alone. The graph has no key dedupe: it folds an
-		// equal vector into the node it finds, but a vector with no finite
-		// distance (zero norm) is never found, so each insert would add a node
-		// and nothing would mark the graph for a rebuild.
-	case ok:
-		// Replacing an embedding leaves the old node behind; the next read
-		// rebuilds it away.
-		s.dirty = true
-		s.index.Insert(cellNodeEmbedding{Key: doc.ID, Vec: vector.F32(embedding)})
-	default:
-		s.index.Insert(cellNodeEmbedding{Key: doc.ID, Vec: vector.F32(embedding)})
-	}
 	s.mu.Unlock()
 }
 
-// sameVector reports whether two vectors are the same bit for bit, so a vector
-// holding a NaN equals itself and its re-seed is not taken for a new vector.
-func sameVector(a, b []float32) bool {
-	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
-}
-
-// remove drops id from entries and reports whether it was there. The graph is
-// rebuilt lazily (see dirty).
+// remove drops id from entries and reports whether it was there.
 func (s *subjectIndex) remove(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.entries[id]; !ok {
-		return false
-	}
+	_, ok := s.entries[id]
 	delete(s.entries, id)
-	s.dirty = true
-	return true
+	return ok
 }
 
+// search is the topK cells closest to embedding, best first, of one kind when
+// kindFilter is set.
 func (s *subjectIndex) search(embedding []float32, topK int, kindFilter string) []CellSearchResult {
-	// A kind-filtered search exact-scans that kind's entries instead of asking
-	// the graph. Fetching topK*N global neighbours and dropping the other kinds
-	// starves a minority kind: its cells never reach the fetch window when a
-	// populous kind fills it, so the search returns nothing for a kind that has
-	// plenty of matching cells. Scanning one kind is at most a few hundred dot
-	// products. It reads entries alone, so it does not rebuild a dirty graph
-	// first: that is left to the next search that reads the graph.
-	if kindFilter != "" {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if len(s.entries) == 0 {
-			return nil
-		}
-		return scanEntriesByKind(embedding, s.entries, topK, kindFilter)
-	}
-
-	s.freshen()
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if len(s.entries) == 0 {
 		return nil
 	}
-
-	q := cellNodeEmbedding{Vec: vector.F32(embedding)}
-	neighbors := s.index.Search(q, topK, 50)
-	results := make([]CellSearchResult, 0, len(neighbors))
-	for _, nb := range neighbors {
-		entry, ok := s.entries[nb.Key]
-		if !ok {
-			continue
-		}
-		dist := s.index.Distance(q, nb)
-		sim := float32(1.0) - dist/2.0
-		results = append(results, CellSearchResult{Document: entry.Cell, Score: sim})
-		if len(results) >= topK {
-			break
-		}
-	}
-
-	sort.Slice(results, func(i, j int) bool { return results[i].Score > results[j].Score })
-	return results
+	return scanEntriesByKind(embedding, s.entries, topK, kindFilter)
 }
 
 // scanEntriesByKind scores every entry of kind (every entry when kind is empty)
-// against embedding with the same cosine surface the graph uses, best first,
+// against embedding by cosine, best first,
 // truncated to topK (all of them when topK <= 0). The caller holds the index's
 // read lock.
 func scanEntriesByKind(embedding []float32, entries map[string]cellEntry, topK int, kind string) []CellSearchResult {
@@ -262,37 +137,45 @@ func scanEntries(embedding []float32, entries map[string]cellEntry, topK int, ki
 		if keep != nil && !keep(entry.Cell) {
 			continue
 		}
-		dist := cellSurface.Surface.Distance(embedding, entry.Embedding)
+		dist := cellDistance.Distance(embedding, entry.Embedding)
 		r := CellSearchResult{Document: entry.Cell, Score: float32(1.0) - dist/2.0}
 		switch {
 		case topK <= 0 || len(results) < topK:
 			heap.Push(&results, r)
-		case ranksAbove(r.Score, results[0].Score):
+		case ranksAbove(&r, &results[0]):
 			results[0] = r
 			heap.Fix(&results, 0)
 		}
 	}
 	out := []CellSearchResult(results)
-	sort.Slice(out, func(i, j int) bool { return ranksAbove(out[i].Score, out[j].Score) })
+	sort.Slice(out, func(i, j int) bool { return ranksAbove(&out[i], &out[j]) })
 	return out
 }
 
-// ranksAbove orders scores best first with NaN last. A zero-norm embedding
+// ranksAbove orders results best score first with NaN last. A zero-norm embedding
 // scores NaN (0/0 in the cosine), and every comparison with NaN is false, so
 // a NaN at the heap root would never be displaced and the scan would drop every
-// later candidate.
-func ranksAbove(a, b float32) bool {
-	if a != a {
-		return false
+// later candidate. Equal scores (templated texts embed alike) go to the newer
+// cell, then to the lower id: entries is a map, so without a rule the same
+// search would answer differently from one call to the next.
+func ranksAbove(a, b *CellSearchResult) bool {
+	aNaN, bNaN := a.Score != a.Score, b.Score != b.Score
+	switch {
+	case aNaN != bNaN:
+		return bNaN
+	case !aNaN && a.Score != b.Score:
+		return a.Score > b.Score
+	case !a.Document.Timestamp.Equal(b.Document.Timestamp):
+		return a.Document.Timestamp.After(b.Document.Timestamp)
 	}
-	return b != b || a > b
+	return a.Document.ID < b.Document.ID
 }
 
 // resultHeap is a min-heap on rank: its root is the weakest result kept.
 type resultHeap []CellSearchResult
 
 func (h resultHeap) Len() int           { return len(h) }
-func (h resultHeap) Less(i, j int) bool { return ranksAbove(h[j].Score, h[i].Score) }
+func (h resultHeap) Less(i, j int) bool { return ranksAbove(&h[j], &h[i]) }
 func (h resultHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *resultHeap) Push(x any)        { *h = append(*h, x.(CellSearchResult)) }
 func (h *resultHeap) Pop() any {
@@ -303,7 +186,7 @@ func (h *resultHeap) Pop() any {
 	return x
 }
 
-// CellStore holds a per-subject HNSW index. Each subject's cells are
+// CellStore holds a per-subject index. Each subject's cells are
 // isolated so cross-subject interference is impossible.
 type CellStore struct {
 	mu       sync.RWMutex
@@ -573,7 +456,7 @@ func (s *CellStore) searchAll(embedding []float32, topK int, kindFilter string) 
 	for _, idx := range s.snapshotSubjects() {
 		all = append(all, idx.search(embedding, topK, kindFilter)...)
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Score > all[j].Score })
+	sort.Slice(all, func(i, j int) bool { return ranksAbove(&all[i], &all[j]) })
 	return all
 }
 
@@ -640,9 +523,7 @@ func truncateTitle(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// Delete removes a memory cell by ID across all subject indexes. The graph is
-// rebuilt lazily before the next search (see subjectIndex.dirty), so a sweep
-// that deletes hundreds of cells costs one rebuild.
+// Delete removes a memory cell by ID across all subject indexes.
 func (s *CellStore) Delete(_ context.Context, id string) error {
 	for _, idx := range s.snapshotSubjects() {
 		if idx.remove(id) {
@@ -703,8 +584,8 @@ func cutOnRune(s string, n int) string {
 }
 
 // SearchExhaustive ranks every entry the caller may see by exact cosine, with no
-// graph and no fetch window: the subject's own cells and the global ones, or
-// every subject's when subject is empty. It exists for one caller. A graph
+// fetch window: the subject's own cells and the global ones, or
+// every subject's when subject is empty. It exists for one caller. A plain
 // search returns its top-K window, and a caller that drops hits afterwards (a
 // cell deleted or retired on another replica is still indexed here) can see the
 // whole window rejected although other cells would have qualified. This hands
@@ -736,30 +617,6 @@ func (s *CellStore) SearchExhaustive(ctx context.Context, query, subject string,
 		all = append(all, scanEntriesByKind(embedding, idx.entries, 0, kindFilter)...)
 		idx.mu.RUnlock()
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Score > all[j].Score })
+	sort.Slice(all, func(i, j int) bool { return ranksAbove(&all[i], &all[j]) })
 	return all, nil
-}
-
-// rebuildCount is the number of graph rebuilds across every subject index.
-func (s *CellStore) rebuildCount() int {
-	n := 0
-	for _, idx := range s.snapshotSubjects() {
-		idx.mu.RLock()
-		n += idx.rebuilds
-		idx.mu.RUnlock()
-	}
-	return n
-}
-
-// anyDirty reports whether a delete or replaced embedding left a graph stale.
-func (s *CellStore) anyDirty() bool {
-	for _, idx := range s.snapshotSubjects() {
-		idx.mu.RLock()
-		d := idx.dirty
-		idx.mu.RUnlock()
-		if d {
-			return true
-		}
-	}
-	return false
 }
