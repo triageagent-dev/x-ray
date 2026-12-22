@@ -5,56 +5,78 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// A delete storm costs one rebuild, and a deleted id is never returned before
-// or after it.
-func TestSubjectIndex_DeleteIsLazyAndNeverReturned(t *testing.T) {
+// A deleted or replaced vector is gone from the next search, and every cell left
+// is found.
+func TestSubjectIndex_ASearchSeesEveryChangeAtOnce(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	idx := newSubjectIndex()
-	vecs := map[string][]float32{}
 	for i := range 40 {
-		id := fmt.Sprintf("id-%d", i)
-		vecs[id] = randVec(rng, 8)
-		idx.insert(IndexEntry{ID: id, Kind: "stable_fact"}, vecs[id])
+		idx.insert(IndexEntry{ID: fmt.Sprintf("id-%d", i), Kind: "stable_fact"}, randVec(rng, 8))
 	}
-	before := idx.index
 	for i := range 30 {
 		require.True(t, idx.remove(fmt.Sprintf("id-%d", i)))
 	}
-	assert.True(t, idx.dirty)
-	assert.Same(t, before, idx.index, "a delete does not touch the graph")
+	require.False(t, idx.remove("id-0"), "removed twice")
+	moved := randVec(rng, 8)
+	idx.insert(IndexEntry{ID: "id-35", Kind: "stable_fact"}, moved)
 
-	hits := idx.search(vecs["id-35"], 40, "")
-	assert.NotSame(t, before, idx.index, "the first read rebuilt the graph")
-	assert.False(t, idx.dirty)
-	require.NotEmpty(t, hits)
-	assert.Equal(t, "id-35", hits[0].Document.ID)
+	hits := idx.search(moved, 40, "")
+	require.Len(t, hits, 10)
+	assert.Equal(t, "id-35", hits[0].Document.ID, "the new vector is what is searched")
+	seen := map[string]bool{}
 	for _, h := range hits {
 		var n int
 		_, _ = fmt.Sscanf(h.Document.ID, "id-%d", &n)
 		assert.GreaterOrEqual(t, n, 30, "a deleted id came back: %s", h.Document.ID)
+		assert.False(t, seen[h.Document.ID], "returned twice: %s", h.Document.ID)
+		seen[h.Document.ID] = true
 	}
-
-	rebuilt := idx.index
-	idx.search(vecs["id-35"], 5, "")
-	assert.Same(t, rebuilt, idx.index, "no further rebuild without another delete")
 }
 
-func TestSubjectIndex_ReseedingAnUnchangedCellDoesNotDirtyTheGraph(t *testing.T) {
-	idx := newSubjectIndex()
-	v := vec(1, 0, 0, 0)
-	doc := IndexEntry{ID: "a", Kind: "stable_fact"}
-	idx.insert(doc, v)
-	idx.insert(doc, v)
-	assert.False(t, idx.dirty)
+// Templated texts embed alike. The newest of the equally similar cells wins, then
+// the lower id, the same one on every call.
+func TestCellStore_EquallySimilarCellsAreOrdered(t *testing.T) {
+	s := NewCellStore(nil, zerolog.Nop())
+	at := time.Now()
+	for i := range 30 {
+		require.True(t, s.SeedFromEmbedding(IndexEntry{ID: fmt.Sprintf("old-%02d", i), Kind: "event", Disposition: "noise", Timestamp: at.Add(-time.Hour)}, vec(1, 0, 0)))
+	}
+	require.True(t, s.SeedFromEmbedding(IndexEntry{ID: "new", Kind: "event", Disposition: "new_issue", Timestamp: at}, vec(1, 0, 0)))
+	for range 20 {
+		best, err := s.SearchByEmbedding(context.Background(), "", vec(1, 0, 0), time.Time{}, 0.9, "")
+		require.NoError(t, err)
+		require.NotNil(t, best)
+		require.Equal(t, "new_issue", best.Document.Disposition)
+		hits := s.searchAll(vec(1, 0, 0), 3, "")
+		require.Len(t, hits, 3)
+		require.Equal(t, []string{"new", "old-00", "old-01"}, []string{hits[0].Document.ID, hits[1].Document.ID, hits[2].Document.ID})
+	}
+}
 
-	idx.insert(doc, vec(0, 1, 0, 0))
-	assert.True(t, idx.dirty, "a replaced embedding leaves a stale node behind")
+// A zero-norm vector has no similarity: it is no hit, and it hides none.
+func TestCellStore_SearchByEmbeddingSkipsAZeroVector(t *testing.T) {
+	s := NewCellStore(nil, zerolog.Nop())
+	for i := range 10 {
+		require.True(t, s.SeedFromEmbedding(IndexEntry{ID: fmt.Sprintf("zero-%d", i), Kind: "event", Disposition: "noise"}, vec(0, 0, 0)))
+	}
+	best, err := s.SearchByEmbedding(context.Background(), "", vec(1, 0, 0), time.Time{}, 0.92, "")
+	require.NoError(t, err)
+	assert.Nil(t, best)
+
+	require.True(t, s.SeedFromEmbedding(IndexEntry{ID: "real", Kind: "event", Disposition: "noise"}, vec(1, 0.01, 0)))
+	for range 20 {
+		best, err = s.SearchByEmbedding(context.Background(), "", vec(1, 0, 0), time.Time{}, 0.92, "")
+		require.NoError(t, err)
+		require.NotNil(t, best)
+		require.Equal(t, "real", best.Document.ID)
+	}
 }
 
 // A minority kind is found even when a populous kind fills every nearby slot.

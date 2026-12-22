@@ -2,7 +2,6 @@ package index
 
 import (
 	"context"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -177,16 +176,6 @@ func TestSeedOrEmbed_AFailedEmbedSeedsAStaleStoredVectorAndReportsTheError(t *te
 	assert.Zero(t, unknownDim.CollectionSize(), "a stale vector never sets the store's dimension")
 }
 
-func TestSubjectIndex_ANaNVectorReSeededAddsNoNodeAndNeedsNoRebuild(t *testing.T) {
-	idx := newSubjectIndex()
-	nan := vec(float32(math.NaN()), 1, 0)
-	for range 3 {
-		idx.insert(IndexEntry{ID: "n", Kind: "note"}, nan)
-	}
-	assert.Equal(t, 1, idx.index.Size())
-	assert.False(t, idx.dirty, "the same bits are the same vector")
-}
-
 func TestCellStore_ACellWhoseSubjectChangedLeavesItsOldSubject(t *testing.T) {
 	s := NewCellStore(nil, zerolog.Nop())
 	doc := IndexEntry{ID: "a", Subject: "old", Kind: "note"}
@@ -199,12 +188,8 @@ func TestCellStore_ACellWhoseSubjectChangedLeavesItsOldSubject(t *testing.T) {
 	assert.Equal(t, "new", got[0].Document.Subject)
 }
 
-// Every reconcile seeds its cell again, and the graph has no key dedupe: it
-// folds an equal vector into the node it finds, but a zero-norm vector has no
-// finite distance and is never found, so each Insert of it adds a node. A
-// re-seed of an unchanged vector must add none, or the graph grows by one node
-// per such cell per reconcile and search returns the cell once per node.
-func TestSubjectIndex_ReSeedingAnUnchangedCellAddsNoGraphNode(t *testing.T) {
+// Every reconcile seeds its cell again: it stays one entry.
+func TestSubjectIndex_ReSeedingACellKeepsOneEntry(t *testing.T) {
 	s := NewCellStore(nil, zerolog.Nop())
 	doc := IndexEntry{ID: "a", Subject: "s", Kind: "note", Title: "t"}
 	zero := IndexEntry{ID: "zero", Subject: "s", Kind: "note", Title: "z"}
@@ -212,26 +197,13 @@ func TestSubjectIndex_ReSeedingAnUnchangedCellAddsNoGraphNode(t *testing.T) {
 		require.True(t, s.SeedFromEmbedding(doc, vec(1, 0, 0)))
 		require.True(t, s.SeedFromEmbedding(zero, vec(0, 0, 0)))
 	}
-	idx := s.getOrCreate("s")
-	assert.Equal(t, 2, idx.index.Size(), "one node per cell however often it is seeded")
-	assert.False(t, idx.dirty, "nothing to rebuild")
-	assert.Len(t, idx.search(vec(1, 0, 0), 10, ""), 2, "each cell is returned once")
-	assert.Zero(t, idx.rebuilds)
-
-	// A changed vector still adds a node and marks the graph dirty; the next
-	// read rebuilds it down to one node per cell.
-	require.True(t, s.SeedFromEmbedding(doc, vec(0, 1, 0)))
-	assert.True(t, idx.dirty)
-	idx.search(vec(0, 1, 0), 10, "")
-	assert.Equal(t, 2, idx.index.Size())
+	assert.Len(t, s.getOrCreate("s").search(vec(1, 0, 0), 10, ""), 2, "each cell is returned once")
 }
 
-func TestSubjectIndex_ReSeedWithChangedFieldsAndTheSameVectorRefreshesTheEntryOnly(t *testing.T) {
+func TestSubjectIndex_ReSeedWithChangedFieldsRefreshesTheEntry(t *testing.T) {
 	idx := newSubjectIndex()
 	idx.insert(IndexEntry{ID: "a", Kind: "note", Title: "old title"}, vec(1, 0, 0))
 	idx.insert(IndexEntry{ID: "a", Kind: "note", Title: "new title", Tags: []string{"x"}}, vec(1, 0, 0))
-	assert.Equal(t, 1, idx.index.Size(), "no new node for the same vector")
-	assert.False(t, idx.dirty)
 	got := idx.search(vec(1, 0, 0), 10, "")
 	require.Len(t, got, 1)
 	assert.Equal(t, "new title", got[0].Document.Title, "the entry carries the new fields")

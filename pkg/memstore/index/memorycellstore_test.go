@@ -10,8 +10,6 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/fogfish/hnsw"
-	"github.com/kshard/vector"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -285,15 +283,6 @@ func BenchmarkSubjectIndex_Insert(b *testing.B) {
 	}
 }
 
-// rebuildHoldingLock rebuilds idx's graph in place; the caller holds idx.mu.
-func rebuildHoldingLock(idx *subjectIndex) {
-	g := newGraph()
-	for id, e := range idx.entries {
-		g.Insert(cellNodeEmbedding{Key: id, Vec: vector.F32(e.Embedding)})
-	}
-	idx.index = g
-}
-
 func BenchmarkSubjectIndex_Search(b *testing.B) {
 	for _, n := range nodeCounts {
 		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
@@ -308,106 +297,18 @@ func BenchmarkSubjectIndex_Search(b *testing.B) {
 	}
 }
 
-func BenchmarkSubjectIndex_Delete(b *testing.B) {
-	for _, n := range nodeCounts {
-		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
-			b.ResetTimer()
-			for range b.N {
-				b.StopTimer()
-				idx := buildIndex(n)
-				b.StartTimer()
-				// A delete marks the graph dirty; the rebuild runs on the next
-				// read — measure that cost.
-				idx.remove("id-0")
-				idx.freshen()
-			}
-		})
-	}
-}
-
-// BenchmarkSubjectIndex_ReaderBlockedUnderLock measures how long a concurrent
-// reader is blocked while a rebuild holds the write lock.
-func BenchmarkSubjectIndex_ReaderBlockedUnderLock(b *testing.B) {
+// BenchmarkSubjectIndex_SearchAfterADelete is a search on a store that changes
+// all the time: it must cost what a search costs, not a rebuild.
+func BenchmarkSubjectIndex_SearchAfterADelete(b *testing.B) {
 	for _, n := range nodeCounts {
 		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
 			idx := buildIndex(n)
-			rng := rand.New(rand.NewSource(7))
-			query := randVec(rng, benchDims)
+			query := randVec(rand.New(rand.NewSource(7)), benchDims)
 			b.ResetTimer()
 			for range b.N {
-				started := make(chan struct{})
-				done := make(chan struct{})
-				go func() {
-					idx.mu.Lock()
-					close(started)
-					rebuildHoldingLock(idx) // holds write lock for full rebuild
-					idx.mu.Unlock()
-					close(done)
-				}()
-
-				<-started
-				b.StartTimer()
-				idx.mu.RLock() // blocked until rebuild releases write lock
-				_ = idx.index.Search(cellNodeEmbedding{Vec: vector.F32(query)}, 10, 50)
-				idx.mu.RUnlock()
-				b.StopTimer()
-
-				<-done
-			}
-		})
-	}
-}
-
-// BenchmarkSubjectIndex_ReaderBlockedSwap measures how long a concurrent
-// reader is blocked when rebuild happens outside the lock and only the
-// pointer swap holds the write lock.
-func BenchmarkSubjectIndex_ReaderBlockedSwap(b *testing.B) {
-	for _, n := range nodeCounts {
-		b.Run(fmt.Sprintf("nodes=%d", n), func(b *testing.B) {
-			idx := buildIndex(n)
-			rng := rand.New(rand.NewSource(7))
-			query := randVec(rng, benchDims)
-			b.ResetTimer()
-			for range b.N {
-				// snapshot entries under brief read lock
-				idx.mu.RLock()
-				snapshot := make(map[string]cellEntry, len(idx.entries))
-				for id, e := range idx.entries {
-					snapshot[id] = e
-				}
-				idx.mu.RUnlock()
-
-				// build new graph outside any lock
-				newGraph := hnsw.New(cellSurface,
-					hnsw.WithEfConstruction(200),
-					hnsw.WithM(16),
-					hnsw.WithM0(32),
-				)
-				for id, e := range snapshot {
-					if len(e.Embedding) > 0 {
-						newGraph.Insert(cellNodeEmbedding{Key: id, Vec: vector.F32(e.Embedding)})
-					}
-				}
-
-				// swap: write lock held only for pointer assignment
-				started := make(chan struct{})
-				done := make(chan struct{})
-				go func() {
-					idx.mu.Lock()
-					close(started)
-					idx.index = newGraph
-					idx.mu.Unlock()
-					close(done)
-				}()
-
-				<-started
-				b.StartTimer()
-				idx.mu.RLock()
-				_ = idx.index.Search(cellNodeEmbedding{Vec: vector.F32(query)}, 10, 50)
-				idx.mu.RUnlock()
-				b.StopTimer()
-
-				<-done
+				idx.insert(IndexEntry{ID: "changing", Kind: "note"}, query)
+				idx.remove("changing")
+				idx.search(query, 10, "")
 			}
 		})
 	}
@@ -430,18 +331,12 @@ func TestMemoryCellStore_ConcurrentSeed(t *testing.T) {
 	assert.Equal(t, int64(50), s.CollectionSize())
 }
 
-// TestHNSW_IdenticalVectorsCollapseToOneNode records a behaviour of the graph
-// library, not of the store: nodes whose vectors are exactly equal are not kept
-// apart, so a graph search returns one of them. Real embeddings are never
-// bit-identical, so production is not affected, but a test that seeds several
-// cells with the same vector and expects them all back from a graph search will
-// see one. Seed distinct vectors, or use an exact scan (a kind filter or
-// SearchExhaustiveTimed), which does return every entry.
-func TestHNSW_IdenticalVectorsCollapseToOneNode(t *testing.T) {
+// Cells with the same vector are all found, with a kind filter or without.
+func TestSubjectIndex_IdenticalVectorsAreAllReturned(t *testing.T) {
 	idx := newSubjectIndex()
 	for _, id := range []string{"a", "b", "c", "d"} {
 		idx.insert(IndexEntry{ID: id, Kind: "note"}, vec(1, 0, 0))
 	}
-	assert.Len(t, idx.search(vec(1, 0, 0), 10, ""), 1, "the graph returns one of four identical vectors")
-	assert.Len(t, idx.search(vec(1, 0, 0), 10, "note"), 4, "an exact scan returns all of them")
+	assert.Len(t, idx.search(vec(1, 0, 0), 10, ""), 4)
+	assert.Len(t, idx.search(vec(1, 0, 0), 10, "note"), 4)
 }
