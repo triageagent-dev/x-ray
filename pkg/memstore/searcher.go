@@ -24,6 +24,17 @@ type SearchConfig struct {
 	// is. A nil predicate means everything is visible.
 	Visible    func(item Item, partition string) bool
 	DocVisible func(doc xindex.IndexEntry, partition string) bool
+	// SamePartition reports whether a cell of partition cell can be visible to
+	// partition when it is not shared. A search reads the indexes of those
+	// partitions only, and those of the cells of no partition and the shared
+	// ones; Visible still decides on every cell. It must accept every partition
+	// Visible could let through. Nil reads every index, as a search for
+	// PartitionAll does.
+	//
+	// SamePartition and DocVisible are asked while the vector index is locked for
+	// reading: they must not call it, nor wait for a lock that is held while a
+	// cell is written to it.
+	SamePartition func(cell, partition string) bool
 	// Hydrate reads a cell the store does not hold (kinds the host keeps out of
 	// the working set) from where it lives.
 	Hydrate func(ctx context.Context, id string) (Item, bool)
@@ -113,11 +124,20 @@ func (s *Searcher) visible(item Item, partition string) bool {
 	return s.cfg.Visible(item, partition)
 }
 
-func (s *Searcher) docVisible(doc xindex.IndexEntry, partition string) bool {
-	if partition == PartitionAll || s.cfg.DocVisible == nil {
-		return true
+// scope is the partitions a search for partition reads, nil for all.
+func (s *Searcher) scope(partition string) func(string) bool {
+	if partition == PartitionAll || s.cfg.SamePartition == nil {
+		return nil
 	}
-	return s.cfg.DocVisible(doc, partition)
+	return func(cell string) bool { return s.cfg.SamePartition(cell, partition) }
+}
+
+// docKeep is docVisible for partition, nil when everything is visible.
+func (s *Searcher) docKeep(partition string) func(xindex.IndexEntry) bool {
+	if partition == PartitionAll || s.cfg.DocVisible == nil {
+		return nil
+	}
+	return func(doc xindex.IndexEntry) bool { return s.cfg.DocVisible(doc, partition) }
 }
 
 func (s *Searcher) hydrate(ctx context.Context, id string) (Item, bool) {
@@ -349,15 +369,12 @@ func (s *Searcher) hybridSearch(ctx context.Context, query, kind, subject, parti
 	}
 
 	lexStart := time.Now()
-	lexItems, lexConfident, trigramHit := s.store.KeywordSearchScoredWithTrigramHit(query, kind, subject, fetchLimit)
+	// What the caller may see is settled before the ranking: a hit it cannot see
+	// would take a place of one it can, and pass for the confident answer.
+	scope := s.scope(partition)
+	lexFiltered, lexConfident, trigramHit := s.store.KeywordSearchScoredKeep(query, kind, subject, fetchLimit, scope, keep)
 	if s.stats != nil {
 		s.stats.recordLexicalPhase(time.Since(lexStart))
-	}
-	lexFiltered := make([]Item, 0, len(lexItems))
-	for _, it := range lexItems {
-		if keep(it) {
-			lexFiltered = append(lexFiltered, it)
-		}
 	}
 	// Not truncated to limit here; Rerank truncates after collapse.
 
@@ -391,9 +408,9 @@ func (s *Searcher) hybridSearch(ctx context.Context, query, kind, subject, parti
 	var err error
 	if s.cfg.SubjectRouting && subject != "" {
 		tctx := xindex.WithTimingSink(ctx, func(t xindex.SearchTiming) { timing = t })
-		semResults, err = cellStore.SearchSubject(tctx, query, subject, fetchLimit, kind)
+		semResults, err = cellStore.SearchSubjectScoped(tctx, query, subject, fetchLimit, kind, scope, s.docKeep(partition))
 	} else {
-		semResults, timing, err = cellStore.SearchTimed(ctx, query, fetchLimit, kind)
+		semResults, timing, err = cellStore.SearchScoped(ctx, query, fetchLimit, kind, scope, s.docKeep(partition))
 	}
 	if s.stats != nil {
 		s.stats.recordEmbedPhase(timing.Embed)
@@ -455,7 +472,7 @@ func (s *Searcher) hybridSearch(ctx context.Context, query, kind, subject, parti
 				if s.stats != nil {
 					s.stats.recordExhaustiveFallback()
 				}
-				return finish(fuseRRF(lexFiltered, fallback, s.exactMatches(query, kind, subject, keep), fetchLimit, lexConfident))
+				return finish(fuseRRF(lexFiltered, fallback, s.exactMatches(query, kind, subject, scope, keep), fetchLimit, lexConfident))
 			}
 		}
 		return finish(lexFiltered)
@@ -463,7 +480,7 @@ func (s *Searcher) hybridSearch(ctx context.Context, query, kind, subject, parti
 
 	// Fuse at fetchLimit so Rerank keeps surplus candidates; it truncates to limit
 	// after collapse.
-	fused := fuseRRF(lexFiltered, semItems, s.exactMatches(query, kind, subject, keep), fetchLimit, lexConfident)
+	fused := fuseRRF(lexFiltered, semItems, s.exactMatches(query, kind, subject, scope, keep), fetchLimit, lexConfident)
 	return finish(fused)
 }
 
@@ -556,9 +573,9 @@ func (s *Searcher) collapseToSources(ctx context.Context, items []Item, keep fun
 
 // exactMatches is the third fusion channel: the items whose title or service
 // name is the whole query, limited to what the caller may see.
-func (s *Searcher) exactMatches(query, kind, subject string, keep func(Item) bool) []Item {
+func (s *Searcher) exactMatches(query, kind, subject string, scope func(string) bool, keep func(Item) bool) []Item {
 	var out []Item
-	for _, it := range s.store.ExactMatches(query, kind, subject) {
+	for _, it := range s.store.exactMatches(query, kind, subject, scope) {
 		if keep(it) {
 			out = append(out, it)
 		}
@@ -583,11 +600,7 @@ func (s *Searcher) exhaustiveSemanticFallback(ctx context.Context, query, kind, 
 		return nil
 	}
 
-	// Document-level pre-filter: skips wrong-partition candidates before hydration. A
-	// cost optimization only; keep re-checks every survivor.
-	docKeep := func(doc xindex.IndexEntry) bool { return s.docVisible(doc, partition) }
-
-	results, timing, err := cellStore.SearchExhaustiveTimed(ctx, query, kind, docKeep)
+	results, timing, err := cellStore.SearchScoped(ctx, query, 0, kind, s.scope(partition), s.docKeep(partition))
 	if s.stats != nil {
 		// timing.Embed is a cache hit here (shared with the SearchTimed call for the
 		// same query); it is recorded anyway so the phase stats count every embed and

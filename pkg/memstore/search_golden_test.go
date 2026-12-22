@@ -431,8 +431,8 @@ func TestLexicalSearch_GoldenEquivalence(t *testing.T) {
 					cands = append(cands, it.Clone())
 				}
 			}
-			idx := state.kw
-			vocab := state.vocab
+			idx := state.lex.sole().kw
+			vocab := state.lex.sole().vocab
 			state.mu.RUnlock()
 
 			var trigramCands map[string]struct{}
@@ -484,7 +484,7 @@ func TestLexicalSearch_GoldenEquivalence_EmptyQuery(t *testing.T) {
 				cands = append(cands, it.Clone())
 			}
 		}
-		idx := state.kw
+		idx := state.lex.sole().kw
 		state.mu.RUnlock()
 		return referenceRankAndLimit(q, toks, cands, idx, nil, nil, 10)
 	}()
@@ -790,10 +790,10 @@ func TestVocabIndex_IncrementalMaintenance(t *testing.T) {
 	state := newTestStore()
 
 	item := upsertTestMemoryItem(t, state, "stable_fact", "Vault secret rotation", "the vault secret was rotated successfully")
-	require.NotNil(t, state.vocab)
+	require.NotNil(t, state.lex.sole().vocab)
 
 	// Present after insert.
-	ids := state.vocab.CandidateIDsForToken("vault")
+	ids := state.lex.sole().vocab.CandidateIDsForToken("vault")
 	_, ok := ids[item.ID]
 	assert.True(t, ok, "item must be a vocab candidate for a word it contains")
 
@@ -805,17 +805,17 @@ func TestVocabIndex_IncrementalMaintenance(t *testing.T) {
 	_, errMsg := state.Upsert(updated)
 	require.Empty(t, errMsg)
 
-	idsOld := state.vocab.CandidateIDsForToken("vault")
+	idsOld := state.lex.sole().vocab.CandidateIDsForToken("vault")
 	_, stillThere := idsOld[item.ID]
 	assert.False(t, stillThere, "stale vocab entry must be gone after the item's content changed")
 
-	idsNew := state.vocab.CandidateIDsForToken("checkout")
+	idsNew := state.lex.sole().vocab.CandidateIDsForToken("checkout")
 	_, foundNew := idsNew[item.ID]
 	assert.True(t, foundNew, "vocab must reflect the item's new content")
 
 	// Delete must remove it entirely.
 	require.True(t, state.Delete(item.ID))
-	idsAfterDelete := state.vocab.CandidateIDsForToken("checkout")
+	idsAfterDelete := state.lex.sole().vocab.CandidateIDsForToken("checkout")
 	_, foundAfterDelete := idsAfterDelete[item.ID]
 	assert.False(t, foundAfterDelete, "deleted item must not remain a vocab candidate")
 }
@@ -832,7 +832,7 @@ func TestVocabIndex_IncrementalMaintenance(t *testing.T) {
 func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
 	state := newTestStore()
 	buildGoldenCorpus(t, state, 220)
-	require.NotNil(t, state.vocab)
+	require.NotNil(t, state.lex.sole().vocab)
 
 	for _, query := range goldenQueries {
 		t.Run(query, func(t *testing.T) {
@@ -858,8 +858,8 @@ func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
 					cands = append(cands, it.Clone())
 				}
 			}
-			idx := state.kw
-			vocab := state.vocab
+			idx := state.lex.sole().kw
+			vocab := state.lex.sole().vocab
 			state.mu.RUnlock()
 			var trigramCands map[string]struct{}
 			if ids := idx.Search(q); len(ids) > 0 {
@@ -898,7 +898,7 @@ func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
 // means TestLexicalSearch_GoldenEquivalence (which already routes real
 // results through the NEW rankAndLimit/queryOverlapScores and reference
 // results through referenceRankAndLimit/itemScoreGrams, both over the same
-// state.kw) already exercises this equivalence end to end for every
+// state.lex.sole().kw) already exercises this equivalence end to end for every
 // goldenQuery; the tests below make that property explicit and check it
 // exhaustively at the primitive level instead of only through final rankings.
 
@@ -914,7 +914,7 @@ func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
 func TestTrigramIndex_QueryOverlapScores_MatchesGoldenCorpus(t *testing.T) {
 	state := newTestStore()
 	items := buildGoldenCorpus(t, state, 220)
-	idx := state.kw
+	idx := state.lex.sole().kw
 	require.NotNil(t, idx)
 
 	tokenSet := map[string]struct{}{
@@ -946,7 +946,7 @@ func TestTrigramIndex_QueryOverlapScores_MatchesGoldenCorpus(t *testing.T) {
 func TestTrigramIndex_QueryOverlapScores_MultiToken(t *testing.T) {
 	state := newTestStore()
 	items := buildGoldenCorpus(t, state, 220)
-	idx := state.kw
+	idx := state.lex.sole().kw
 	require.NotNil(t, idx)
 
 	for _, query := range goldenQueries {
@@ -972,7 +972,7 @@ func TestTrigramIndex_QueryOverlapScores_MultiToken(t *testing.T) {
 func TestTrigramIndex_Search_MatchesGoldenCorpus(t *testing.T) {
 	state := newTestStore()
 	items := buildGoldenCorpus(t, state, 220)
-	idx := state.kw
+	idx := state.lex.sole().kw
 	require.NotNil(t, idx)
 
 	for _, query := range goldenQueries {

@@ -1,6 +1,10 @@
 package memstore
 
-import "strings"
+import (
+	"strings"
+
+	xindex "github.com/triageagent-dev/x-ray/v2/pkg/memstore/index"
+)
 
 // ServiceTagPrefix tags an item with the service or entity it concerns, e.g.
 // "service/auth". It is the tag-side home of that association, so Subject can
@@ -109,7 +113,7 @@ func PartitionFromTags(tags []string) string {
 // means "belongs to this partition and is also shared with the others". Only a
 // trusted writer should be able to set it; a write path strips it from other
 // callers' tags first, as it does author/ and partition tags.
-const SharedTag = "shared"
+const SharedTag = xindex.SharedTag
 
 // HasSharedTag reports whether tags carries SharedTag.
 func HasSharedTag(tags []string) bool {

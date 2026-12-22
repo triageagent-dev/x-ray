@@ -2,6 +2,7 @@ package index
 
 import (
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -38,7 +39,7 @@ func cosineSim(a, b []float32) float32 {
 		na += float64(a[i]) * float64(a[i])
 		nb += float64(b[i]) * float64(b[i])
 	}
-	if na == 0 || nb == 0 {
+	if !(na > 0) || !(nb > 0) { // no direction; a stored one is NaN, see normalize
 		return 0
 	}
 	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))
@@ -68,36 +69,35 @@ func (s *CellStore) Neighborhood(id string, topK, edgesPerNeighbor int, keep fun
 	}
 	for _, idx := range s.snapshotSubjects() {
 		idx.mu.RLock()
-		center, ok := idx.entries[id]
+		key, ok := idx.home[id]
 		if !ok {
 			idx.mu.RUnlock()
 			continue
 		}
-		if len(center.Embedding) == 0 {
-			idx.mu.RUnlock()
-			return nil, false
-		}
-		// Over-fetch: the centre itself and any filtered candidates must not
-		// leave fewer than topK visible neighbours.
-		found := scanEntriesByKind(center.Embedding, idx.entries, topK*2+1, "")
-		nh := &CellNeighborhood{Center: center.Cell}
-		picked := make([]cellEntry, 0, topK)
-		for _, r := range found {
-			if r.Document.ID == id || (keep != nil && !keep(r.Document)) {
-				continue
-			}
-			nh.Neighbors = append(nh.Neighbors, r)
-			picked = append(picked, idx.entries[r.Document.ID])
-			if len(picked) >= topK {
-				break
-			}
+		home := idx.blocks[key]
+		row := home.rows[id]
+		centerVec := slices.Clone(home.vec(row))
+		nh := &CellNeighborhood{Center: home.docs[row]}
+		hits := scanBlocks(centerVec, idx.allowed(nil), scan{topK: topK, keep: func(e *IndexEntry) bool {
+			return e.ID != id && (keep == nil || keep(*e))
+		}})
+		nh.Neighbors = results(hits)
+		picked := make([]cellEntry, len(hits))
+		for i, h := range hits {
+			picked[i] = cellEntry{Cell: *h.doc, Embedding: slices.Clone(h.vec)}
 		}
 		idx.mu.RUnlock()
 		sort.Slice(nh.Neighbors, func(i, j int) bool { return nh.Neighbors[i].Score > nh.Neighbors[j].Score })
-		nh.Edges = clusterEdges(center.Embedding, picked, edgesPerNeighbor)
+		nh.Edges = clusterEdges(centerVec, picked, edgesPerNeighbor)
 		return nh, true
 	}
 	return nil, false
+}
+
+// cellEntry is a cell with its vector.
+type cellEntry struct {
+	Cell      IndexEntry
+	Embedding []float32
 }
 
 // clusterEdges keeps a neighbour pair only when the two are tighter to each

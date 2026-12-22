@@ -19,7 +19,7 @@ func TestStore_LazilyExpiredItemLeavesTheIndexes(t *testing.T) {
 	it.StaleAfter = &soon
 	s.Put(it)
 	require.True(t, s.Indexed("old"))
-	require.Equal(t, 1, s.vocab.wordDocFreq("batch"))
+	require.Equal(t, 1, s.lex.sole().vocab.wordDocFreq("batch"))
 	// The deadline passes while the item sits in the store.
 	past := metav1.NewTime(time.Now().Add(-time.Minute))
 	held := s.cells["old"]
@@ -29,7 +29,7 @@ func TestStore_LazilyExpiredItemLeavesTheIndexes(t *testing.T) {
 	_ = s.Items() // a read that notices the deadline
 
 	assert.False(t, s.Indexed("old"), "the trigram index still holds a stale item")
-	assert.Equal(t, 0, s.vocab.wordDocFreq("batch"), "the vocabulary still counts a stale item")
+	assert.Equal(t, 0, s.lex.sole().vocab.wordDocFreq("batch"), "the vocabulary still counts a stale item")
 	assert.Empty(t, s.KeywordSearch("nightly batch", "", "", 5))
 }
 

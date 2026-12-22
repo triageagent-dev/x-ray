@@ -56,9 +56,14 @@ func BenchmarkScanEntries_KindFilter(b *testing.B) {
 	entries := topKEntries(2000, 768)
 	q := make([]float32, 768)
 	q[3] = 1
+	idx := newSubjectIndex()
+	for _, e := range entries {
+		idx.insert(e.Cell, e.Embedding)
+	}
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = scanEntriesByKind(q, entries, 10, "k1")
+		_ = idx.search(q, 10, "k1")
 	}
 }
 
@@ -92,4 +97,13 @@ func TestScanEntries_ZeroNormEmbeddingsDoNotTruncate(t *testing.T) {
 	out := scanEntries(q, few, 5, "", nil)
 	assert.Len(t, out, 2)
 	assert.Equal(t, "c0001", out[0].Document.ID)
+}
+
+// scanEntries is a search over entries put in a fresh index.
+func scanEntries(q []float32, entries map[string]cellEntry, topK int, kind string, _ func(IndexEntry) bool) []CellSearchResult {
+	idx := newSubjectIndex()
+	for _, e := range entries {
+		idx.insert(e.Cell, e.Embedding)
+	}
+	return idx.search(q, topK, kind)
 }

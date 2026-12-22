@@ -354,58 +354,84 @@ func removeDedup(postings map[string]*posting, byLen map[int]map[string]*posting
 // safety, so a regression here is caught even though it could never produce
 // a wrong final answer.
 func (vi *vocabIndex) CandidateIDsForToken(t string) map[string]struct{} {
-	tn := utf8.RuneCountInString(t)
-	tol := fuzzyTolerance(tn)
-	out := make(map[string]struct{})
-
 	vi.Mu.RLock()
 	defer vi.Mu.RUnlock()
-
-	add := func(p *posting) {
+	out := make(map[string]struct{})
+	vi.postingsForTokenLocked(t, func(p *posting) {
 		for _, n := range p.ids {
 			out[vi.names[n]] = struct{}{}
 		}
-	}
+	})
+	return out
+}
+
+// postingsForTokenLocked calls add with the posting list of every vocabulary
+// entry that matches t. The caller holds Mu.
+func (vi *vocabIndex) postingsForTokenLocked(t string, add func(*posting)) {
+	tn := utf8.RuneCountInString(t)
+	tol := fuzzyTolerance(tn)
 
 	for word, p := range vi.wordPostings {
-		if len(word) < len(t) { // strings.Contains(word, t)'s own byte-length precondition — see doc comment
+		if len(word) < len(t) { // strings.Contains(word, t)'s own byte-length precondition: see CandidateIDsForToken
 			continue
 		}
-		if !strings.Contains(word, t) {
-			continue
+		if strings.Contains(word, t) {
+			add(p)
 		}
-		add(p)
 	}
-
-	if tol > 0 { // fuzzyWordMatchFields' outer short-circuit — see (a) above
-		for wn := tn - tol; wn <= tn+tol; wn++ {
-			bucket, ok := vi.wordsByLen[wn]
-			if !ok {
-				continue
-			}
-			for word, p := range bucket {
-				if !editDistanceWithin(t, word, tol) {
-					continue
-				}
-				add(p)
-			}
-		}
-
-		for jn, bucket := range vi.joinsByLen {
-			jtol := fuzzyTolerance(jn)
-			if absDiff(jn, tn) > jtol {
-				continue
-			}
-			for join, p := range bucket {
-				if !editDistanceWithin(t, join, jtol) {
-					continue
-				}
+	if tol == 0 { // fuzzyWordMatchFields' outer short-circuit: see (a) above
+		return
+	}
+	for wn := tn - tol; wn <= tn+tol; wn++ {
+		for word, p := range vi.wordsByLen[wn] {
+			if editDistanceWithin(t, word, tol) {
 				add(p)
 			}
 		}
 	}
+	for jn, bucket := range vi.joinsByLen {
+		jtol := fuzzyTolerance(jn)
+		if absDiff(jn, tn) > jtol {
+			continue
+		}
+		for join, p := range bucket {
+			if editDistanceWithin(t, join, jtol) {
+				add(p)
+			}
+		}
+	}
+}
 
-	return out
+// maxCoverTokens is how many query tokens a coverage mask holds.
+const maxCoverTokens = 64
+
+// Coverage says which of toks each item matches: bit i of an item's mask is set
+// when toks[i] does. It is what softMatchCoverageFields and
+// weightedMatchFraction find by reading an item's text (CandidateIDsForToken is
+// exact), worked out once for the whole corpus. visit gets every item that
+// matches at least one token. It reports false, visiting nothing, for a query
+// with no tokens or more than a mask holds.
+func (vi *vocabIndex) Coverage(toks []string, visit func(id string, mask uint64)) bool {
+	if len(toks) == 0 || len(toks) > maxCoverTokens {
+		return false
+	}
+	vi.Mu.RLock()
+	defer vi.Mu.RUnlock()
+	masks := make([]uint64, len(vi.names))
+	for i, t := range toks {
+		bit := uint64(1) << i
+		vi.postingsForTokenLocked(t, func(p *posting) {
+			for _, n := range p.ids {
+				masks[n] |= bit
+			}
+		})
+	}
+	for n, m := range masks {
+		if m != 0 {
+			visit(vi.names[n], m)
+		}
+	}
+	return true
 }
 
 // wordDocFreq returns the number of active items whose vocabulary contribution
