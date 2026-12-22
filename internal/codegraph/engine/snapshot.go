@@ -89,7 +89,7 @@ type SnapshotHeader struct {
 	// unreadable — StaleFacts reports it, and nothing rejects the snapshot.
 	Facts int
 	// NoEmbed records that this snapshot was built with `snapshot -no-embed`:
-	// Body.Cache and Body.HNSW are empty on purpose (the embed pass was
+	// Body.Cache is empty on purpose (the embed pass was
 	// skipped), and SummaryVec is empty too. Additive like SummarySource/Facts
 	// — an older snapshot decodes it as false, correctly, since none of them
 	// were ever built this way. NewIndexerFromSnapshot reads it back to mark
@@ -106,11 +106,9 @@ func (h SnapshotHeader) StaleFacts() bool { return h.Facts < parser.FactsVersion
 type SnapshotBody struct {
 	Files map[string]parser.Result // relpath -> parsed Nodes+Edges
 	Cache map[string][]float32     // nodeText -> vector (the index cache, verbatim)
-	// HNSW is the serialized ANN index over Cache's vectors. Optional and
-	// additive (older snapshots leave it nil): when present, load deserializes it
-	// and SKIPS the rebuild (the dominant cold-load cost); when absent, load
-	// rebuilds the ANN from the vectors. No version bump — gob reads a missing
-	// field as nil and the load path falls back to rebuild.
+	// HNSW is the approximate vector index older versions wrote. Nothing writes
+	// or searches it since a search scans the vectors; it is declared so that
+	// `graph dump` can say how much of an older file it takes.
 	HNSW map[string][]byte
 	// Meta is an opaque, schema-free attribute bag per node: QN → arbitrary
 	// string key/values. The snapshot format assigns it NO meaning — recall never
@@ -118,7 +116,7 @@ type SnapshotBody struct {
 	// schema: a code graph might write {"visibility":"public"}, a service graph
 	// {"tier":"1","domain":"Platform","symptoms":"..."}. Keys live as constants in
 	// the writer's/reader's code, so adding an attribute is a change
-	// there with no format bump here. Optional and additive like HNSW — old
+	// there with no format bump here. Optional and additive — old
 	// snapshots decode it as nil, old readers ignore it, new readers tolerate it. All
 	// values are strings by design (a consumer does its own strconv), matching how
 	// mmap-cell data already stores typed values as text.
@@ -157,27 +155,56 @@ func WriteSnapshotFor(path string, s *Snapshot, keys SnapshotKeys, loadedEncrypt
 	return writeSnapshotTo(path, s, keys.WriteRecipient(loadedEncrypted))
 }
 
-// writeSnapshotTo writes the snapshot, wrapped in age when rcpt is non-nil.
+// writeSnapshotTo writes the snapshot, wrapped in age when rcpt is non-nil. The
+// file at path is replaced in one step once the new one is complete: a server
+// killed in the middle of a flush leaves the old map, not half of the new one.
 func writeSnapshotTo(path string, s *Snapshot, rcpt age.Recipient) error {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real // replace the file a link points at, not the link
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	// The name does not end in .graph.gob.gz, so the directory watcher and a
+	// server starting beside a leftover do not take it for a map.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(f.Name()) // fails once renamed
 	defer f.Close()
+	if err := encodeSnapshot(f, s, rcpt); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func encodeSnapshot(f io.Writer, s *Snapshot, rcpt age.Recipient) error {
 
 	// Layering, outermost first: file ← age (optional) ← gzip ← gob. age must
 	// be closed AFTER gzip so the final gzip trailer is inside the last
 	// authenticated chunk.
-	var sink io.WriteCloser = f
+	sink := f
+	var aged io.WriteCloser
 	if rcpt != nil {
 		aw, err := age.Encrypt(f, rcpt)
 		if err != nil {
 			return fmt.Errorf("age encrypt: %w", err)
 		}
-		sink = aw
+		sink, aged = aw, aw
 	}
 	gz := gzip.NewWriter(sink)
 	enc := gob.NewEncoder(gz)
@@ -190,12 +217,12 @@ func writeSnapshotTo(path string, s *Snapshot, rcpt age.Recipient) error {
 	if err := gz.Close(); err != nil {
 		return fmt.Errorf("gzip close: %w", err)
 	}
-	if sink != f {
-		if err := sink.Close(); err != nil {
+	if aged != nil {
+		if err := aged.Close(); err != nil {
 			return fmt.Errorf("age close: %w", err)
 		}
 	}
-	return f.Close()
+	return nil
 }
 
 // ReadSnapshotHeader decodes only the header — cheap enough to run over every

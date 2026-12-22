@@ -314,8 +314,12 @@ func TestFlushStats_OnlyTheLeaderWritesAndItSavesTheSenderTotals(t *testing.T) {
 	assert.Nil(t, read().Status.Stats, "a follower does not write the stats")
 
 	lead.Store(true)
-	require.Eventually(t, func() bool { return read().Status.Stats != nil }, 2*time.Second, 10*time.Millisecond, "the leader writes them")
-	got := read()
+	// The status and the totals are two writes, the totals second.
+	var got *mcell.MemoryCell
+	require.Eventually(t, func() bool {
+		got = read()
+		return got.Status.Stats != nil && got.Spec.Data[meshTotalsKey].Bytes != ""
+	}, 2*time.Second, 10*time.Millisecond, "the leader writes them")
 	require.Len(t, got.Status.Stats.UserDaily, 1)
 	assert.EqualValues(t, 70, got.Status.Stats.UserDaily[0].Tokens, "the person's spend across replicas")
 	assert.Contains(t, got.Spec.Data[meshTotalsKey].Bytes, `"o":"a"`, "and what was applied from the peer, so a restart does not count it again")

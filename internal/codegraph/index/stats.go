@@ -63,7 +63,7 @@ func NewSearchStats() *SearchStats { return &SearchStats{} }
 // (routing/per-map) view.
 func (s *SearchStats) recordSearch() { s.searches.Add(1) }
 
-// recordSemanticCall marks one execution of the semantic (HNSW/brute-force)
+// recordSemanticCall marks one execution of the semantic
 // channel. In the current implementation this always fires exactly once per
 // Search call (the query is always embedded and scanned), so it tracks
 // searches 1:1 today; it is recorded independently, at the point the

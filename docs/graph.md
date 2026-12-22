@@ -40,7 +40,7 @@ bin/xray-parser graph serve -repo myapp=/path/to/myapp
 
 ## Snapshots
 
-Build the graph once, offline, into a portable `<label>.graph.gob.gz` (embeddings and the HNSW index included), then serve it from anywhere. No parser, no re-embedding, fast cold start.
+Build the graph once, offline, into a portable `<label>.graph.gob.gz` (embeddings included), then serve it from anywhere. No parser, no re-embedding, fast cold start.
 
 ```bash
 bin/xray-parser graph snapshot -repo myapp=/path/to/myapp -snapshot-dir ~/.xray-maps

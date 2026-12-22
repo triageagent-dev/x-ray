@@ -557,7 +557,7 @@ let zoomB = null
 let lastBuildW = 0
 let lastBuildH = 0
 
-// Server search state (real hybrid retrieval — index.Index.Search: HNSW
+// Server search state (real hybrid retrieval — index.Index.Search: vector
 // semantic channel + trigram lexical channel, fused by RRF — reached via
 // searchGraph() below). serverHits is the last successful ranked reply
 // (empty when no query, or when a request is in flight/failed and the last
@@ -657,7 +657,7 @@ function build() {
 
   // Step 3 — search match union. Two sources, both unioned into the drawn set
   // even when capped out of the preview above:
-  //   (a) serverHits — the REAL hybrid search (searchGraph(): HNSW semantic +
+  //   (a) serverHits — the REAL hybrid search (searchGraph(): semantic +
   //       trigram lexical, fused by RRF), which answers over the FULL store,
   //       not just what happens to be loaded client-side. This is what lets a
   //       hit outside the preview — or a query phrased nothing like the
@@ -1478,7 +1478,7 @@ function restorePanels() {
 // ── Search ────────────────────────────────────────────────────────────────────
 // Server-first search, mirroring ui/components/memory-graph.tsx (see the
 // comment at its lines 112-115): every non-empty query hits the REAL hybrid
-// search (HNSW semantic + trigram lexical, fused by RRF —
+// search (semantic + trigram lexical, fused by RRF —
 // internal/memmaps/index.Search) via searchGraph() below, not a client-side
 // substring test over whatever happens to be loaded — a client-side filter
 // alone silently scopes search to the preview and can never find a query

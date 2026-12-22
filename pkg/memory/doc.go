@@ -1,7 +1,7 @@
 // Package memory is X-Ray's memory store, run inside your own process.
 //
 // It is the same store the X-Ray server uses: typed items with a scope and a
-// subject, a keyword index, an HNSW index over embeddings when you give it an
+// subject, a keyword index, a vector index over embeddings when you give it an
 // embedding endpoint, near-duplicate merging on write, recall shaping, and
 // provenance, where an item a person wrote is never replaced by one a model
 // wrote. There is no server, no Kubernetes and no network except the embedding

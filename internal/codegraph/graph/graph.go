@@ -45,6 +45,8 @@ type Graph struct {
 
 	out map[string][]Edge // source qn -> outgoing edges
 	in  map[string][]Edge // target qn -> incoming edges
+
+	prepare func([]*Node) // see SetPrepare
 }
 
 // New returns an empty graph.
@@ -183,10 +185,26 @@ func (g *Graph) Build(repos ...RepoGraph) LinkStats {
 		ls.ResolvedRatio = float64(ls.ResolvedCalls) / float64(ls.CallEdges)
 	}
 
+	g.mu.RLock()
+	prepare := g.prepare
+	g.mu.RUnlock()
+	if prepare != nil {
+		prepare(ng.Nodes())
+	}
+
 	g.mu.Lock()
 	g.nodes, g.order, g.out, g.in = ng.nodes, ng.order, ng.out, ng.in
 	g.mu.Unlock()
 	return ls
+}
+
+// SetPrepare registers fn to complete the nodes of every later Build before
+// readers see them. The index attaches the vectors it already has, so a rebuild
+// never shows a search a graph without them.
+func (g *Graph) SetPrepare(fn func([]*Node)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.prepare = fn
 }
 
 // Get returns a node by qualified name.
@@ -208,12 +226,15 @@ func (g *Graph) Nodes() []*Node {
 	return out
 }
 
-// SetVec attaches an embedding to a node by qn.
+// SetVec attaches an embedding to a node by qn. The node is replaced, not
+// changed: a search reads nodes it got from Nodes or Get without the lock.
 func (g *Graph) SetVec(qn string, vec []float32) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if n, ok := g.nodes[qn]; ok {
-		n.Vec = vec
+		c := *n
+		c.Vec = vec
+		g.nodes[qn] = &c
 	}
 }
 

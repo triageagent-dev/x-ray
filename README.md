@@ -35,7 +35,7 @@ An agent that uses an X-Ray already running needs only an MCP client, or `pkg/xr
 ## What it does
 
 - **Typed memory.** Every item has a `kind` (`stable_fact`, `event`, `note`, `system_identity`, `operational_pattern`, `active_concern`, `watch_item`, `hypothesis`, `recent_change`, `unknown`), a `scope` (`public` or `private`), a subject, tags, a confidence, typed links and an optional expiry.
-- **Recall.** Search fuses keyword and semantic ranking, collapses near-duplicate facts and weighs query words by how distinctive they are. With an embedding endpoint it builds an HNSW index; without one it falls back to keyword search.
+- **Recall.** Search fuses keyword and semantic ranking, collapses near-duplicate facts and weighs query words by how distinctive they are. With an embedding endpoint it also ranks by meaning; without one it falls back to keyword search.
 - **Provenance.** Every item records who wrote it. A write that names a person is `human`, anything else `derived`, and a model's write never replaces a person's. A wrong item is refuted, and the items drawn from it are retired with it.
 - **Code graph.** Go and ten other languages, Markdown and YAML become one graph per repository, with resolved call and import edges. It serves `search_graph`, `get_graph_node`, `get_graph_impact` and `get_graph_risk`, and snapshots can be age-encrypted. See [docs/graph.md](docs/graph.md).
 - **Tenants.** The tenant memory server keeps one memory per tenant, private to the agents granted that tenant, and can write a tenant's memory as Claude Code's own memory files and read them back. Tenants and agents are records changed while the server runs; only a token's hash is stored.
@@ -62,7 +62,7 @@ This sits on top of the category-coloured flash the graph already draws, and a r
 
 | Component | Does what here |
 |---|---|
-| **HNSW** | Approximate nearest-neighbour search over embeddings. Memory builds one index per subject over its cells, so a restart rebuilds from the cells without re-embedding. Each code-graph map carries its own index inside the snapshot, so loading a map is not an embed pass. |
+| **Semantic search** | Exact cosine search over embeddings: a query is compared with every candidate, so a change costs no index rebuild. Memory reads the vectors from its cells and a code-graph map carries them in its snapshot, so neither a restart nor loading a map is an embed pass. |
 | **Tree-sitter** | The parser behind the code graph. Go gets resolved call, import and inherit edges; TypeScript, JavaScript, Python, Java, Rust, Ruby, C, C++, PHP, C# and Kotlin go through a generic extractor. The grammars are C and link into the CGO build, which is why only that build parses. |
 | **Kubernetes** | `MemoryCell` custom resources are the store; etcd persists, replicates and audits them. |
 | **MCP** | The agent interface to both kinds of memory, over streamable HTTP, with OAuth 2.1 or a shared secret. |
@@ -243,7 +243,7 @@ X-Ray is also a Go library. The same memory store and code-graph engine the serv
 |---|---|
 | `pkg/memory` | The memory store in your process, below |
 | `pkg/codegraph` | The code graph in your process, below |
-| `pkg/memstore` and its subpackages | The memory engine for your own service: store, search, HNSW index, cell sync, live event hub ([Go reference](https://pkg.go.dev/github.com/triageagent-dev/x-ray/v2/pkg/memstore)) |
+| `pkg/memstore` and its subpackages | The memory engine for your own service: store, search, vector index, cell sync, live event hub ([Go reference](https://pkg.go.dev/github.com/triageagent-dev/x-ray/v2/pkg/memstore)) |
 | `pkg/xray` | The typed MCP client, and the `Memory` and `CodeGraph` interfaces the store, the graph and the client all implement |
 
 ```bash
@@ -275,7 +275,7 @@ items, _ := store.Search(ctx, "how do payments retry?", xray.WithLimit(5))
 store.Refute(ctx, items[0].ID, "the spikes predate the cache", nil)
 ```
 
-This is the store the server uses: typed items, a keyword index, an HNSW index when you give it embeddings, merging of restated facts, recall shaping and provenance. `WithOrigin(xray.OriginHuman)` marks a store that holds what a person told the agent, so a model's write never replaces it. Without `WithEmbeddings`, search is by keyword only. `WithFile` loads the file when the store opens and rewrites it after every change.
+This is the store the server uses: typed items, a keyword index, a vector index when you give it embeddings, merging of restated facts, recall shaping and provenance. `WithOrigin(xray.OriginHuman)` marks a store that holds what a person told the agent, so a model's write never replaces it. Without `WithEmbeddings`, search is by keyword only. `WithFile` loads the file when the store opens and rewrites it after every change.
 
 ### Code graph
 
