@@ -155,7 +155,11 @@ This closes the open question of a model or dimension change (#184).
   failed write-back is repeated by the next pass without embedding again; a stale vector is written back
   with its own fingerprint, never the server's. One pass runs per map at a time.
 - **Writes.** `remember` embeds only its own note. `forget` and the expiry sweep never call the embedder:
-  a removal needs no vector. So neither fails because other notes are still pending. A map's writes to the
+  a removal needs no vector. So neither fails because other notes are still pending. With `-store cells` a
+  write stores the notes changed here first and the vectors of other notes after them; a cell that refuses
+  its vector holds up neither (`ErrVectorsLeft`), and the next pass tries it again. After three refusals in a
+  row the rest waits for that pass. A cell that refuses a note's own change still fails the writes of its map
+  until it is stored. A map's writes to the
   store are serialized from reading its state to the end of the write (one flush at a time, #193), so a
   background write-back never writes back a note that a `forget` or the sweep removed meanwhile.
 - **Replicas sharing the cells.** That lock covers one process, and each replica holds its own copy of the

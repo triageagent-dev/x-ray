@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -40,6 +41,10 @@ type NotesData struct {
 	Fingerprints map[string]string
 }
 
+// ErrVectorsLeft is a Sync that stored every note changed here, but not every
+// vector a pass embedded for the others. The next pass writes those.
+var ErrVectorsLeft = errors.New("vectors of other notes not written")
+
 // NotesStore persists notes maps by label. Sync makes the stored map that of d as
 // far as this process knows it: it removes only what it has read or written
 // before, since another replica may have stored more.
@@ -54,7 +59,8 @@ type NotesStore interface {
 	// vector gets just the vector, and only while the store still holds that
 	// note, so a write-back never undoes another replica's change
 	// (cellstore.Notes.Sync). SQLite keeps vectors in rows of their own,
-	// keyed by text, so a new vector never touches a note there.
+	// keyed by text, so a new vector never touches a note there. An error that
+	// is ErrVectorsLeft means that every note changed here is stored.
 	Sync(ctx context.Context, label string, d NotesData) error
 	// Delete removes every row of the map.
 	Delete(ctx context.Context, label string) error
