@@ -294,7 +294,7 @@ func (s *Store) filteredForUser(userHash, status, kind, scope, subject, confiden
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	filtered := make([]Item, 0, len(s.cells))
+	filtered := []Item{} // no room for every item: a filter keeps a few of thousands
 	for _, item := range s.cells {
 		if status != "" && item.Status != status {
 			continue
