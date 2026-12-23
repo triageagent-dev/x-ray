@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.22.1] - 2026-12-23
+
 ### Added
 - `memstore.Store.FilteredKeep`: a list by status and kind that copies only the items a function admits. (`TestFilteredKeep_IsFilteredOfWhatIsKept`)
 
