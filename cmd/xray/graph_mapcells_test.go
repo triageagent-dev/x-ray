@@ -132,3 +132,35 @@ func TestMapCells_ReservedLabelIsRefusedOnce(t *testing.T) {
 		t.Fatal("a refused cell is not remembered, so it is pulled again every pass")
 	}
 }
+
+// After an update the registry refuses, going back to the old graph loads it again.
+func TestMapCells_GoingBackAfterARefusedUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	_ = mcell.AddToScheme(s)
+	good := inlineMapCell(t, "map-trial", "trial", "frontend calls cart")
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(good).Build()
+	reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, false, zerolog.Nop())
+	mc := newMapCells(cl, "xray", reg, "", zerolog.Nop())
+	syncWith := func(graph string) {
+		t.Helper()
+		var cell mcell.MemoryCell
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: "xray", Name: "map-trial"}, &cell); err != nil {
+			t.Fatal(err)
+		}
+		cell.Spec.Data["graph"] = mcell.DataEntry{Bytes: graph}
+		if err := cl.Update(ctx, &cell); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mc.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v1 := good.Spec.Data["graph"].Bytes
+	syncWith(v1)
+	syncWith(base64.StdEncoding.EncodeToString([]byte("not a snapshot")))
+	syncWith(v1)
+	if got := reg.Labels(); len(got) != 1 || got[0] != "trial" {
+		t.Fatalf("the old map did not come back: %v", got)
+	}
+}
