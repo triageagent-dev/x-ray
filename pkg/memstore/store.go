@@ -275,7 +275,15 @@ func (s *Store) AllItems() []Item {
 // equal to subject, so get_memory_items(subject="auth") finds items that carry
 // the service in a tag .
 func (s *Store) Filtered(status, kind, scope, subject, confidence string, limit int) []Item {
-	return s.filteredForUser("", status, kind, scope, subject, confidence, limit)
+	return s.filteredForUser("", status, kind, scope, subject, confidence, limit, nil)
+}
+
+// FilteredKeep is Filtered by status and kind that copies only the items keep
+// admits, for a caller that wants a few of many. keep looks at the stored item
+// under the store's lock: it must not change the item, hold on to its slices and
+// maps, or call the store.
+func (s *Store) FilteredKeep(status, kind string, keep func(Item) bool) []Item {
+	return s.filteredForUser("", status, kind, "", "", "", 0, keep)
 }
 
 // ForUser is Filtered plus userHash's own private items: a private item is
@@ -283,13 +291,13 @@ func (s *Store) Filtered(status, kind, scope, subject, confidence string, limit 
 // reader that returns a private item, and only to its owner (no admin bypass);
 // an empty userHash behaves like Filtered.
 func (s *Store) ForUser(userHash, status, kind, scope, subject, confidence string, limit int) []Item {
-	return s.filteredForUser(userHash, status, kind, scope, subject, confidence, limit)
+	return s.filteredForUser(userHash, status, kind, scope, subject, confidence, limit, nil)
 }
 
-// filteredForUser implements Filtered and ForUser. The visibility gate runs
-// in the same pass as the filters, before the limit, so limit counts items the
-// caller can see.
-func (s *Store) filteredForUser(userHash, status, kind, scope, subject, confidence string, limit int) []Item {
+// filteredForUser implements Filtered, FilteredKeep and ForUser. The visibility
+// gate and keep run in the same pass as the filters, before the limit, so limit
+// counts items the caller can see.
+func (s *Store) filteredForUser(userHash, status, kind, scope, subject, confidence string, limit int, keep func(Item) bool) []Item {
 	s.expireStaleItemsIfNeeded()
 
 	s.mu.RLock()
@@ -311,7 +319,7 @@ func (s *Store) filteredForUser(userHash, status, kind, scope, subject, confiden
 		if confidence != "" && item.Confidence != confidence {
 			continue
 		}
-		if !VisibleToUser(item, userHash) {
+		if !VisibleToUser(item, userHash) || keep != nil && !keep(item) {
 			continue
 		}
 		filtered = append(filtered, item.Clone())
