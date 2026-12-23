@@ -61,6 +61,14 @@ type CellSyncer struct {
 	mapMu     sync.Mutex
 	mapHashes map[string]string
 
+	// mapOwner keeps the label of each cell that carries a map, by resource name,
+	// for the delete path, which has only the name; guarded by mapMu.
+	mapOwner map[string]string
+
+	// mapSync lets one map load at a time: the startup pass and the watch both see
+	// each cell, and the second must find the first one's hash.
+	mapSync sync.Mutex
+
 	// ids maps a cell's resource name to its id, so a delete (which carries only
 	// the name) can be applied to the indexes; guarded by idsMu.
 	idsMu sync.Mutex
@@ -188,13 +196,10 @@ func (s *CellSyncer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			// De-register any in-memory map this cell carried. The cell's
 			// spec is gone, so recover the label from its resource name — the same
-			// name syncMapCell's label derives from (mental-map-<subject> / the id).
+			// name syncMapCell's label derives from (mental-map-<subject> / the id) —
+			// unless syncMapCell has seen the cell and kept the label itself.
 			if s.mapReg != nil {
-				label := mapLabelFromResourceName(req.Name)
-				s.mapReg.RemoveSnapshotByLabel(label)
-				s.mapMu.Lock()
-				delete(s.mapHashes, label)
-				s.mapMu.Unlock()
+				s.dropMap(req.Name, mapLabelFromResourceName(req.Name))
 			}
 			return ctrl.Result{}, nil
 		}
@@ -396,6 +401,8 @@ func (s *CellSyncer) syncMapCell(ctx context.Context, cell *mcell.MemoryCell) er
 		return nil
 	}
 	label := mapLabelForCell(cell)
+	s.mapSync.Lock()
+	defer s.mapSync.Unlock()
 
 	// The graph is inline (Data["graph"], base64) or a digest-pinned OCI reference
 	// (Data["graphRef"], plain text); inline wins when both are present.
@@ -429,7 +436,9 @@ func (s *CellSyncer) syncMapCell(ctx context.Context, cell *mcell.MemoryCell) er
 	s.mapMu.Lock()
 	if s.mapHashes == nil {
 		s.mapHashes = map[string]string{}
+		s.mapOwner = map[string]string{}
 	}
+	s.mapOwner[cell.Name] = label
 	unchanged := s.mapHashes[label] == h
 	s.mapMu.Unlock()
 	if unchanged {
@@ -441,8 +450,12 @@ func (s *CellSyncer) syncMapCell(ctx context.Context, cell *mcell.MemoryCell) er
 		return err
 	}
 	// Drop any prior registration under this label before re-adding so an update
-	// replaces the graph instead of leaving the stale copy resident.
+	// replaces the graph instead of leaving the stale copy resident. Its hash goes
+	// with it: if the new graph is refused, going back to the old one must load it.
 	s.mapReg.RemoveSnapshotByLabel(label)
+	s.mapMu.Lock()
+	delete(s.mapHashes, label)
+	s.mapMu.Unlock()
 	if err := s.mapReg.AddSnapshotBytes(ctx, raw); err != nil {
 		return fmt.Errorf("register map snapshot: %w", err)
 	}
@@ -497,13 +510,32 @@ func (s *CellSyncer) removeMapCell(cell *mcell.MemoryCell) {
 	if s.mapReg == nil {
 		return
 	}
-	label := mapLabelForCell(cell)
-	s.mapReg.RemoveSnapshotByLabel(label)
+	s.dropMap(cell.Name, mapLabelForCell(cell))
+}
+
+// dropMap de-registers the map the named cell carried, unless another cell
+// carries the same label. label is used for a cell syncMapCell has not seen.
+func (s *CellSyncer) dropMap(resource, label string) {
+	s.mapMu.Lock()
+	seen, ok := s.mapOwner[resource]
+	s.mapMu.Unlock()
+	if ok {
+		label = seen
+		s.mapSync.Lock() // a load in progress ends first, then its map goes
+		defer s.mapSync.Unlock()
+	}
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	delete(s.mapOwner, resource)
+	for _, l := range s.mapOwner {
+		if l == label {
+			return
+		}
+	}
 	// Forget the hash so a later recreate re-registers rather than being skipped
 	// as "unchanged".
-	s.mapMu.Lock()
 	delete(s.mapHashes, label)
-	s.mapMu.Unlock()
+	s.mapReg.RemoveSnapshotByLabel(label)
 }
 
 func (s *CellSyncer) markIndexed(ctx context.Context, cell *mcell.MemoryCell) error {

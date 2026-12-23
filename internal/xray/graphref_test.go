@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -23,6 +25,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 )
@@ -170,4 +176,118 @@ func TestSyncMapCell_GraphRefMustBePinned(t *testing.T) {
 	}
 	err := s.syncMapCell(context.Background(), graphRefCell("ghcr.io/acme/maps:latest"))
 	assert.ErrorContains(t, err, "not digest-pinned")
+}
+
+// heldMaps is a registrar that holds maps by label, as the registry does: a
+// label it already has is replaced, and a snapshot it cannot read is refused.
+type heldMaps struct {
+	label string
+	held  map[string]string
+}
+
+func (m *heldMaps) AddSnapshotBytes(_ context.Context, b []byte) error {
+	if string(b) == "unreadable" {
+		return errors.New("unreadable snapshot")
+	}
+	m.held[m.label] = string(b)
+	return nil
+}
+func (m *heldMaps) RemoveSnapshotByLabel(l string) { delete(m.held, l) }
+
+// The startup pass and the watch meet the same cell at the same time: the map is
+// pulled and registered once.
+func TestSyncMapCell_TwoPassesAtOncePullOnce(t *testing.T) {
+	reg := &fakeRegistrar{}
+	s := NewCellSyncer(nil, NewMemoryStore(), zerolog.Nop())
+	s.SetMapRegistrar(reg)
+	var pulls atomic.Int32
+	s.graphFetch = func(context.Context, name.Digest, authn.Keychain) ([]byte, error) {
+		pulls.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		return []byte("graph-bytes"), nil
+	}
+	cell := graphRefCell("ghcr.io/acme/maps@sha256:" + strings.Repeat("b", 64))
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { assert.NoError(t, s.syncMapCell(context.Background(), cell)) })
+	}
+	wg.Wait()
+	assert.EqualValues(t, 1, pulls.Load())
+	assert.Len(t, reg.added, 1)
+}
+
+// After an update the registry refuses, going back to the old graph loads it again.
+func TestSyncMapCell_GoingBackAfterARefusedUpdate(t *testing.T) {
+	reg := &heldMaps{label: "design", held: map[string]string{}}
+	s := NewCellSyncer(nil, NewMemoryStore(), zerolog.Nop())
+	s.SetMapRegistrar(reg)
+	good := graphCell("design", "mental-map-design", []byte("v1"))
+	require.NoError(t, s.syncMapCell(context.Background(), good))
+
+	require.Error(t, s.syncMapCell(context.Background(), graphCell("design", "mental-map-design", []byte("unreadable"))))
+	require.NoError(t, s.syncMapCell(context.Background(), good))
+	assert.Equal(t, map[string]string{"design": "v1"}, reg.held)
+}
+
+// A deleted cell takes its map along, whatever the cell is named.
+func TestReconcile_ADeletedCellTakesItsMapAlong(t *testing.T) {
+	for _, resource := range []string{"mental-map-design", "map-design", "design-map"} {
+		scheme := runtime.NewScheme()
+		require.NoError(t, mcell.AddToScheme(scheme))
+		cell := graphCell("design", resource, []byte("v1"))
+		cell.Namespace = "xray"
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cell).WithObjects(cell).Build()
+		reg := &heldMaps{label: "design", held: map[string]string{}}
+		s := NewCellSyncer(c, NewMemoryStore(), zerolog.Nop())
+		s.SetMapRegistrar(reg)
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "xray", Name: resource}}
+
+		_, err := s.Reconcile(context.Background(), req)
+		require.NoError(t, err)
+		require.Len(t, reg.held, 1, resource)
+		require.NoError(t, c.Delete(context.Background(), cell))
+		_, err = s.Reconcile(context.Background(), req)
+		require.NoError(t, err)
+		assert.Empty(t, reg.held, resource)
+	}
+}
+
+// A map moved to a new cell stays when the old cell is deleted.
+func TestDropMap_ALabelAnotherCellCarriesStays(t *testing.T) {
+	reg := &heldMaps{label: "design", held: map[string]string{}}
+	s := NewCellSyncer(nil, NewMemoryStore(), zerolog.Nop())
+	s.SetMapRegistrar(reg)
+	require.NoError(t, s.syncMapCell(context.Background(), graphCell("design", "design-v1", []byte("v1"))))
+	require.NoError(t, s.syncMapCell(context.Background(), graphCell("design", "design-v2", []byte("v2"))))
+
+	s.dropMap("design-v1", mapLabelFromResourceName("design-v1"))
+	assert.Equal(t, map[string]string{"design": "v2"}, reg.held)
+	s.dropMap("design-v2", mapLabelFromResourceName("design-v2"))
+	assert.Empty(t, reg.held)
+}
+
+// The deletion of a cell without a map does not wait for a map being pulled.
+func TestDropMap_ACellWithoutAMapDoesNotWait(t *testing.T) {
+	s := NewCellSyncer(nil, NewMemoryStore(), zerolog.Nop())
+	s.SetMapRegistrar(&fakeRegistrar{})
+	pulling, done := make(chan struct{}), make(chan struct{})
+	s.graphFetch = func(context.Context, name.Digest, authn.Keychain) ([]byte, error) {
+		close(pulling)
+		<-done
+		return []byte("graph-bytes"), nil
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		assert.NoError(t, s.syncMapCell(context.Background(), graphRefCell("ghcr.io/acme/maps@sha256:"+strings.Repeat("b", 64))))
+	})
+	<-pulling
+	dropped := make(chan struct{})
+	go func() { s.dropMap("a-note", "a-note"); close(dropped) }()
+	select {
+	case <-dropped:
+	case <-time.After(5 * time.Second):
+		t.Error("the deletion waits for the pull")
+	}
+	close(done)
+	wg.Wait()
 }

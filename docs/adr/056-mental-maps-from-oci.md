@@ -33,6 +33,9 @@ tools over MCP and by voice.
 - **Pulled once per reference.** The reference's hash is the change check, so a
   replay of the cell does not pull again, and a new digest replaces the map. A
   failed pull is retried every 30 seconds and logged once per reference.
+  A graph the registry refuses is not remembered as loaded, so going back to the
+  previous one loads it again. The map leaves with its cell, unless another cell
+  carries the same label.
 - **Credentials.** `--registry-pull-secret` names a `dockerconfigjson` Secret in
   the cell's namespace; the process's docker config is the fallback.
 - **Encryption** is unchanged: an age-encrypted snapshot opens with

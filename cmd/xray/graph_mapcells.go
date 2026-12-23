@@ -93,7 +93,12 @@ func (m *mapCells) sync(ctx context.Context) (registered int, err error) {
 			m.logger.Warn().Err(err).Str("cell", cell.Name).Str("map", label).Msg("map cell: could not load the graph; will retry")
 			continue
 		}
+		// Its hash goes with it: if the new graph is refused, going back to the
+		// old one must load it.
 		m.reg.RemoveSnapshotByLabel(label)
+		m.mu.Lock()
+		delete(m.hashes, label)
+		m.mu.Unlock()
 		if err := m.reg.AddSnapshotBytes(ctx, raw); err != nil {
 			if errors.Is(err, engine.ErrReservedLabel) {
 				// Refused for its name: remember this payload, so an unchanged

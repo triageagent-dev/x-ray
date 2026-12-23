@@ -5,6 +5,12 @@
 ### Added
 - `memstore.Store.FilteredKeep`: a list by status and kind that copies only the items a function admits. (`TestFilteredKeep_IsFilteredOfWhatIsKept`)
 
+### Fixed
+- **A map carried by a MemoryCell is loaded once, comes back after a bad update, and leaves with its cell** (`internal/xray`, ADR-056).
+  - The startup pass and the watch could load the same map at the same time, so an artifact was pulled and registered twice (`TestSyncMapCell_TwoPassesAtOncePullOnce`).
+  - After an update the registry refused, going back to the old graph was skipped as unchanged, so the map was gone until a restart. `xray graph serve-snapshots` had the same (`TestSyncMapCell_GoingBackAfterARefusedUpdate`, `TestMapCells_GoingBackAfterARefusedUpdate`).
+  - A deleted cell whose name is not `mental-map-<subject>` left its map searchable; a map another cell carries under the same label stays (`TestReconcile_ADeletedCellTakesItsMapAlong`, `TestDropMap_ALabelAnotherCellCarriesStays`).
+
 ## [2.22.0] - 2026-12-23
 
 ### Changed
