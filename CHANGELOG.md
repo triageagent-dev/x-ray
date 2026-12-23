@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.22.2] - 2026-12-23
+
 ### Fixed
 - **Two replicas that write the same note cells at once no longer fail or skip a write (`-store cells`).** It happens while a pod is replaced (ADR-071).
   - `remember` failed when another replica wrote the note's vector, or created the same note, at the same moment. It reads the cell again and writes (`TestRegistryOnCells_ARememberThatMeetsAVectorWriteIsStored`, `TestRegistryOnCells_ANoteTwoReplicasCreateAtOnceIsStored`).
