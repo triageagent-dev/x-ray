@@ -166,24 +166,17 @@ func (r *Registry) ImportNotesFile(ctx context.Context, label string) (bool, err
 	return true, nil
 }
 
-// flushToStore writes the entry's current notes to the store. Caller holds no
-// entry lock.
-func (r *Registry) flushToStore(ctx context.Context, e *projectEntry) error {
+// flushToStore writes the notes of ixr to the store under label. flush calls it.
+func (r *Registry) flushToStore(ctx context.Context, label string, ixr *Indexer) error {
 	r.mu.RLock()
 	st := r.notesStore
 	r.mu.RUnlock()
-	e.mu.Lock()
-	ixr, label := e.ixr, e.label
-	e.mu.Unlock()
-	if st == nil || ixr == nil {
+	if st == nil {
 		return nil
 	}
 	if err := st.Sync(ctx, label, ixr.NotesState()); err != nil {
 		return fmt.Errorf("notes store: sync %s: %w", label, err)
 	}
-	e.mu.Lock()
-	e.dirty = false
-	e.mu.Unlock()
 	return nil
 }
 
@@ -262,6 +255,13 @@ func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, erro
 		delete(r.entries, label)
 	}
 	r.mu.Unlock()
+	if e != nil {
+		// A write under way ends before the rows go; a later one finds the map
+		// removed and does not bring it back.
+		e.writeMu.Lock()
+		defer e.writeMu.Unlock()
+		e.removed = true
+	}
 	if err := st.Delete(ctx, label); err != nil {
 		return e != nil, err
 	}
@@ -269,9 +269,16 @@ func (r *Registry) RemoveNotesMap(ctx context.Context, label string) (bool, erro
 }
 
 // ForgetMap drops a map from the registry without touching the store or any
-// file: the next start loads it again if the store still holds it.
+// file: the next start loads it again if the store still holds it. A write that
+// begins after it fails; one under way is not undone.
 func (r *Registry) ForgetMap(label string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	e := r.entries[label]
 	delete(r.entries, label)
+	r.mu.Unlock()
+	if e != nil {
+		e.writeMu.Lock()
+		e.removed = true
+		e.writeMu.Unlock()
+	}
 }

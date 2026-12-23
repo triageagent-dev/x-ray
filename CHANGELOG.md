@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Notes saved at the same moment through `xray graph serve-snapshots` are all kept.** Two writes of one notes map could run at once, and the older state, written last, removed the note saved in between; or a note saved during a write was taken for written. The call reported success, and the note was gone after a restart. One write of a map runs at a time now, and a change made meanwhile goes out with the next. It could happen in all three places a map is kept: a file (`-writable`), SQLite (`-store-path`) and cells (`-store cells`) (`TestRemember_TwoAtOnceAreBothStored`, `TestRemember_ManyAtOnceAreAllInTheFile`).
+- **A replica's first note in a map no longer removes the notes another replica saved there (`-store cells`).** A replica that started before the map existed took the other notes for its own removed ones. A write removes only what this process has read or written now. A replica still serves the notes of another only after a restart (#128) (`TestRegistryOnCells_AReplicasFirstNoteKeepsTheNotesOfAnother`, `TestNotes_SyncOfAMapNeverReadRemovesNothing`, #156).
+- A write under way when a tenant's notes are removed does not bring them back, and `tenant_create` first removes what a deleted tenant of the same key left in the store. A note whose write landed with an error can be forgotten (`TestRemoveNotesMap_AWriteUnderWayDoesNotBringItBack`, `TestTenantCreate_StartsWithoutTheNotesOfADeletedOne`, `TestRegistryOnCells_ANoteWhoseWriteReportedAnErrorCanBeForgotten`).
+
+### Changed
+- The TLA+ model of the notes store covers a replica that starts before the map exists and several writes at once, which it took for granted before (`docs/tla`).
+
 ## [2.20.2] - 2026-12-23
 
 ### Changed

@@ -227,6 +227,54 @@ func TestAdminCreatesTenantsAndAgentsWhileRunning(t *testing.T) {
 	}
 }
 
+// A tenant was deleted and its memory was not (the removal failed, or a late write
+// put some of it back). The next tenant of that key does not get to read it.
+func TestTenantCreate_StartsWithoutTheNotesOfADeletedOne(t *testing.T) {
+	srv, svc := tenancyServer(t)
+	ctx := context.Background()
+	rootTok, err := svc.CreateAgent(ctx, "root", []string{"*"}, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := &mcpClient{t: t, url: srv.URL + "/mcp/admin", token: rootTok}
+	root.init()
+	recall := func(save string) string {
+		if out, isErr := root.call("tenant_create", map[string]any{"tenant": "acme"}); isErr {
+			t.Fatalf("tenant_create: %s", out)
+		}
+		c := &mcpClient{t: t, url: srv.URL + "/mcp/t/acme", token: rootTok}
+		if code := c.init(); code != 200 {
+			t.Fatalf("acme is not served: %d", code)
+		}
+		if out, isErr := c.call("remember", map[string]any{"text": save}); isErr {
+			t.Fatalf("remember: %s", out)
+		}
+		out, isErr := c.call("recall", nil)
+		if isErr {
+			t.Fatalf("recall: %s", out)
+		}
+		return out
+	}
+	if out := recall("a secret of the first acme"); !strings.Contains(out, "secret of the first") {
+		t.Fatalf("recall: %s", out)
+	}
+	if err := svc.DeleteTenant(ctx, "acme"); err != nil { // and nothing removes its memory
+		t.Fatal(err)
+	}
+	if out := recall("a note of the second acme"); strings.Contains(out, "secret of the first") || !strings.Contains(out, "note of the second") {
+		t.Fatalf("the new tenant reads: %s", out)
+	}
+	// Creating a tenant that exists is refused and leaves its memory alone.
+	if _, isErr := root.call("tenant_create", map[string]any{"tenant": "acme"}); !isErr {
+		t.Fatal("a tenant was created twice")
+	}
+	c := &mcpClient{t: t, url: srv.URL + "/mcp/t/acme", token: rootTok}
+	c.init()
+	if out, _ := c.call("recall", nil); !strings.Contains(out, "note of the second") {
+		t.Fatalf("a refused tenant_create removed the memory: %s", out)
+	}
+}
+
 func TestManyTenantsAreCreatedAndServedWithoutARestart(t *testing.T) {
 	srv, svc := tenancyServer(t)
 	ctx := context.Background()
