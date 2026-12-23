@@ -155,7 +155,7 @@ When an item has an image, the response includes `"imageURL": "/v1/memory/{id}/i
 Serve the image attached to a memory item as its native MIME type (usually `image/jpeg`).
 
 **Response `200`** — binary image body with `Content-Type` and `Cache-Control: public, max-age=86400`  
-**Response `404`** — item not found or has no image
+**Response `404`** — item not found or has no image, or a private note of someone else (its owner gets `Cache-Control: no-store`)
 
 ---
 

@@ -3,6 +3,7 @@ package xray
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -854,4 +855,34 @@ func TestServer_MapsViewer_PrefixFollowsBasePath(t *testing.T) {
 	s := NewServer(zerolog.Nop(), NewMemoryStore(), nil, GitHubOAuthConfig{}, AzureOAuthConfig{}, "", 0, nil, WithBasePath("/xray"))
 	assert.Equal(t, "/xray/v1/maps/", s.MapsPrefix())
 	assert.Equal(t, "/v1/maps/", NewServer(zerolog.Nop(), NewMemoryStore(), nil, GitHubOAuthConfig{}, AzureOAuthConfig{}, "", 0, nil).MapsPrefix())
+}
+
+// The image of a private note follows the note: its owner sees it, anyone else
+// gets the 404 the note itself gives them.
+func TestServer_ImageOfAPrivateNote_IsForItsOwnerOnly(t *testing.T) {
+	mem := NewMemoryStore()
+	img := map[string]mcell.DataEntry{"image": {Bytes: base64.StdEncoding.EncodeToString([]byte("png-bytes")), Mime: "image/png"}}
+	mem.Upsert(context.Background(), "alice-note", "note", "private", "t", "c", stableUserID("github:alice"), "", "", img, nil)
+	mem.Upsert(context.Background(), "shared", "stable_fact", "public", "t", "c", "", "", "", img, nil)
+	h := NewServer(zerolog.Nop(), mem, nil, GitHubOAuthConfig{ClientID: "gh-client"}, AzureOAuthConfig{}, "", 0, nil).Handler()
+	get := func(user, id string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/v1/memory/"+id+"/image", nil)
+		r.AddCookie(&http.Cookie{Name: "xray_session", Value: sessions.create(user, "github:"+user)})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	other := get("bob", "alice-note")
+	assert.Equal(t, http.StatusNotFound, other.Code)
+	assert.NotContains(t, other.Body.String(), "png-bytes")
+
+	own := get("alice", "alice-note")
+	assert.Equal(t, http.StatusOK, own.Code)
+	assert.Equal(t, "png-bytes", own.Body.String())
+	assert.Equal(t, "no-store", own.Header().Get("Cache-Control"))
+
+	shared := get("bob", "shared")
+	assert.Equal(t, http.StatusOK, shared.Code)
+	assert.Equal(t, "public, max-age=86400", shared.Header().Get("Cache-Control"))
 }

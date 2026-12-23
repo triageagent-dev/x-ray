@@ -6,6 +6,7 @@
 - `memstore.Store.FilteredKeep`: a list by status and kind that copies only the items a function admits. (`TestFilteredKeep_IsFilteredOfWhatIsKept`)
 
 ### Fixed
+- **The image of a private note is served to its owner only.** `GET /v1/memory/{id}/image` did not check the scope, so any signed-in user who knew the id got another user's image, with a header that let shared caches keep it. Everyone else now gets the 404 the note itself gives, and a private image is sent with `no-store` (`internal/xray`, `TestServer_ImageOfAPrivateNote_IsForItsOwnerOnly`, ADR-028).
 - **A map carried by a MemoryCell is loaded once, comes back after a bad update, and leaves with its cell** (`internal/xray`, ADR-056).
   - The startup pass and the watch could load the same map at the same time, so an artifact was pulled and registered twice (`TestSyncMapCell_TwoPassesAtOncePullOnce`).
   - After an update the registry refused, going back to the old graph was skipped as unchanged, so the map was gone until a restart. `xray graph serve-snapshots` had the same (`TestSyncMapCell_GoingBackAfterARefusedUpdate`, `TestMapCells_GoingBackAfterARefusedUpdate`).

@@ -639,6 +639,16 @@ func (s *Server) registerMemoryRoutes() {
 			http.NotFound(w, r)
 			return
 		}
+		// A private item exists for its owner only, as in GET /v1/user/notes/{id},
+		// and its image stays out of every cache.
+		cache := "public, max-age=86400"
+		if isPrivateItem(it.Kind, it.Scope) {
+			if owner, ok := s.noteOwner(r); !ok || it.Subject != owner {
+				http.NotFound(w, r)
+				return
+			}
+			cache = "no-store"
+		}
 		img, ok := it.Data["image"]
 		if !ok || img.Bytes == "" {
 			http.NotFound(w, r)
@@ -660,7 +670,7 @@ func (s *Server) registerMemoryRoutes() {
 		w.Header().Set("Content-Type", mime)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Disposition", "inline")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Cache-Control", cache)
 		w.WriteHeader(http.StatusOK)
 		w.Write(raw) //nolint:errcheck
 	})
