@@ -224,6 +224,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		n.mu.Unlock()
 	}()
 	next := make(map[string]struct{}, len(d.Files))
+	var vectors []func() error // written last: a cell that refuses one must not hold up the notes changed here
 	for rel, res := range d.Files {
 		blob, err := json.Marshal(res)
 		if err != nil {
@@ -246,12 +247,15 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 			continue
 		}
 		if had && seen.note == note { // only the vector changed
-			// On an error the cell keeps what it held here, so a later call
-			// writes the vector again, by the same rule.
-			if err := n.setVector(ctx, name, note, h, vec, fp); err != nil {
-				return err
-			}
-			held[name] = seenCell{hash: h, note: note}
+			vectors = append(vectors, func() error {
+				// On an error the cell keeps what it held here, so a later call
+				// writes the vector again, by the same rule.
+				if err := n.setVector(ctx, name, note, h, vec, fp); err != nil {
+					return fmt.Errorf("note %s/%s: %w", label, rel, err)
+				}
+				held[name] = seenCell{hash: h, note: note}
+				return nil
+			})
 			continue
 		}
 		ann := map[string]string{annHash: h, annMap: label, annRel: rel}
@@ -287,6 +291,18 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 			}
 			delete(held, name)
 		}
+	}
+	var left error
+	failed := 0 // in a row: a store that takes none is not asked for all of them
+	for _, write := range vectors {
+		if err := write(); err == nil {
+			failed = 0
+		} else if left, failed = err, failed+1; failed == 3 {
+			break
+		}
+	}
+	if left != nil {
+		return fmt.Errorf("%w: %w", engine.ErrVectorsLeft, left)
 	}
 	return nil
 }

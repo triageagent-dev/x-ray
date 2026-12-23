@@ -5,6 +5,9 @@
 ### Added
 - `memstore.Store.FilteredKeep`: a list by status and kind that copies only the items a function admits. (`TestFilteredKeep_IsFilteredOfWhatIsKept`)
 
+### Fixed
+- **A note cell that refuses its new vector no longer holds up the other notes (`-store cells`).** After a change of the embedding model, one cell that could not take its vector (an admission policy, for one) ended every write of its map: `forget` failed and the note stayed, `remember` failed and the note was often not stored, and the vectors of other notes were not written. What a call changes itself is written first now, then every vector that can be; the background pass writes the rest later (`TestRegistryOnCells_ACellThatRefusesItsVectorHoldsUpNoOtherNote`).
+
 ## [2.22.0] - 2026-12-23
 
 ### Changed

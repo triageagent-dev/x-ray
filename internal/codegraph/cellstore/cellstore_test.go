@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -470,6 +471,178 @@ func TestRegistryOnCells_AWriteAfterAnUnwrittenReEmbedKeepsAnotherReplicasEdit(t
 	if got := storedByKey(t, c, "mem.den"); got["p/a"] != "alpha new" || got["p/b"] != "beta new" {
 		t.Fatalf("replica 1's flush wrote its old copy of p/b over replica 2's edit: %v", got)
 	}
+}
+
+// One cell may refuse its new vector for good, by an admission policy for one.
+// ADR-071: remember and forget do not fail because other notes are pending.
+func TestRegistryOnCells_ACellThatRefusesItsVectorHoldsUpNoOtherNote(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	var refuse atomic.Bool
+	refused := noteCellName("mem.den", "memory/p/refused.md")
+	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if refuse.Load() && o.GetName() == refused {
+				return errors.New("denied by an admission policy")
+			}
+			return cl.Update(ctx, o, opts...)
+		},
+	})
+	notes := map[string]string{"p/refused": "refused text", "p/gone": "gone text", "p/edit": "old text"}
+	for i := range 8 { // enough for the order of a map walk not to matter
+		notes[fmt.Sprint("p/n", i)] = fmt.Sprint("note text ", i)
+	}
+	r, _ := twoReplicasOnModelB(t, c, c1, c, notes)
+	refuse.Store(true)
+	r.EmbedStoredNotes(ctx)
+	if left := staleVectors(t, c, "mem.den"); left != 1 {
+		t.Errorf("%d cells keep the old model's vector, want only the one that refuses", left)
+	}
+	if _, err := r.ForgetKey(ctx, "mem.den", "p/gone"); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	if _, err := r.Remember(ctx, "mem.den", engine.Note{Text: "new text", Key: "p/edit"}); err != nil {
+		t.Fatalf("remember: %v", err)
+	}
+	if _, err := r.Remember(ctx, "mem.den", engine.Note{Text: "short", Key: "p/short", TTL: time.Hour}); err != nil {
+		t.Fatalf("remember: %v", err)
+	}
+	if n, err := r.SweepMemory(ctx, "mem.den", time.Now().Add(2*time.Hour)); n != 1 || err != nil {
+		t.Fatalf("sweep: %d %v", n, err)
+	}
+	got := storedByKey(t, c, "mem.den")
+	if _, back := got["p/short"]; back {
+		t.Fatalf("the expired note is still stored: %v", got)
+	}
+	if _, back := got["p/gone"]; back || got["p/edit"] != "new text" || got["p/refused"] != "refused text" {
+		t.Fatalf("stored: %v", got)
+	}
+
+	refuse.Store(false)
+	r.EmbedStoredNotes(ctx) // the next pass writes what was left
+	if left := staleVectors(t, c, "mem.den"); left != 0 {
+		t.Fatalf("%d cells still keep the old model's vector", left)
+	}
+}
+
+// A pass that runs while a remember is being written must not take the map for
+// done: that write can still leave vectors for the next pass.
+func TestRegistryOnCells_APassDuringARememberStillWritesWhatItLeft(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	var refuse, gate atomic.Bool
+	refused, edited := noteCellName("mem.den", "memory/p/refused.md"), noteCellName("mem.den", "memory/p/edit.md")
+	held, release := make(chan struct{}), make(chan struct{})
+	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if refuse.Load() && o.GetName() == refused {
+				return errors.New("denied by an admission policy")
+			}
+			if o.GetName() == edited && gate.CompareAndSwap(true, false) {
+				close(held)
+				<-release
+			}
+			return cl.Update(ctx, o, opts...)
+		},
+	})
+	r, _ := twoReplicasOnModelB(t, c, c1, c, map[string]string{"p/refused": "refused text", "p/edit": "old text"})
+	refuse.Store(true)
+	r.EmbedStoredNotes(ctx)
+	gate.Store(true)
+	saved := make(chan error, 1)
+	go func() {
+		_, err := r.Remember(ctx, "mem.den", engine.Note{Text: "new text", Key: "p/edit"})
+		saved <- err
+	}()
+	<-held
+	pass := make(chan struct{})
+	go func() { r.EmbedStoredNotes(ctx); close(pass) }()
+	select { // the pass may wait for the write; give it the chance not to
+	case <-pass:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	<-pass
+	refuse.Store(false)
+	r.EmbedStoredNotes(ctx)
+	if left := staleVectors(t, c, "mem.den"); left != 0 {
+		t.Fatalf("%d cells keep the old model's vector after a pass that could write them", left)
+	}
+}
+
+// A store that takes no vector is not asked for every one of them by a call.
+func TestRegistryOnCells_AForgetDoesNotTryEveryVectorOfAStoreThatRefuses(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	var refuse atomic.Bool
+	var tried atomic.Int32
+	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if refuse.Load() {
+				tried.Add(1)
+				return errors.New("denied by an admission policy")
+			}
+			return cl.Update(ctx, o, opts...)
+		},
+	})
+	notes := map[string]string{"p/gone": "gone text"}
+	for i := range 20 {
+		notes[fmt.Sprint("p/n", i)] = fmt.Sprint("note text ", i)
+	}
+	r, _ := twoReplicasOnModelB(t, c, c1, c, notes)
+	refuse.Store(true)
+	r.EmbedStoredNotes(ctx)
+	tried.Store(0)
+	if _, err := r.ForgetKey(ctx, "mem.den", "p/gone"); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	if _, back := storedByKey(t, c, "mem.den")["p/gone"]; back || tried.Load() != 3 {
+		t.Fatalf("note still stored: %v, vectors tried: %d", back, tried.Load())
+	}
+}
+
+// A note changed here that is not stored is still an error of the call.
+func TestRegistryOnCells_ANoteThatIsNotStoredIsStillAnError(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	var down atomic.Bool
+	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			if down.Load() {
+				return errors.New("api server unreachable")
+			}
+			return cl.Update(ctx, o, opts...)
+		},
+	})
+	r, _ := twoReplicasOnModelB(t, c, c1, c, map[string]string{"p/a": "alpha old", "p/b": "beta old"})
+	down.Store(true)
+	r.EmbedStoredNotes(ctx)
+	if _, err := r.Remember(ctx, "mem.den", engine.Note{Text: "alpha new", Key: "p/a"}); err == nil {
+		t.Fatal("remember reported a note as stored that is not")
+	}
+	if got := storedByKey(t, c, "mem.den"); got["p/a"] != "alpha old" {
+		t.Fatalf("setup: %v", got)
+	}
+}
+
+// staleVectors counts the notes stored without a vector of model b.
+func staleVectors(t *testing.T, c client.Client, label string) int {
+	t.Helper()
+	d, err := NewNotes(c, "xray").Load(context.Background(), label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := engine.EmbedFingerprint{Model: "b", Dims: 4, MaxInputChars: 8192}.Digest()
+	n := 0
+	for _, res := range d.Files {
+		if d.Fingerprints[noteText(res)] != want {
+			n++
+		}
+	}
+	return n
 }
 
 func TestRegistryOnCells_AFirstNoteThatFailsOnceKeepsTheNotesOfAnother(t *testing.T) {
