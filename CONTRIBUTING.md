@@ -77,6 +77,7 @@ make test    # go test ./...
 - One logical change per PR
 - `go test ./...` must pass
 - `make lint` must pass clean
+- Do not force-push a branch once its PR is open, also in a fork: it can remove commits others pushed there. To update it, merge `main` into it; PRs are squashed on merge. This repository's own branches refuse a force push
 
 ## Project structure
 
