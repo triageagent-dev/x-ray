@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [2.20.1] - 2026-12-23
+
+### Added
+- **A TLA+ model of replicas that share the note cells (`docs/tla`).** It checks that no forgotten note comes back and no edit is undone while a replica embeds its notes again for another model. Documentation only: the program is the same as in 2.20.0.
+
 ## [2.20.0] - 2026-12-22
 
 ### Changed
