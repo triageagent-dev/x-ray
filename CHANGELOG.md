@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.20.2] - 2026-12-23
+
 ### Changed
 - A filtered list of the memory (`pkg/memstore`, `Filtered`) takes room for the items it returns, not for every item of the store.
 
