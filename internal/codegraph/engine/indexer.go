@@ -57,6 +57,12 @@ type Indexer struct {
 	// Set via SetExplicitSummary before calling SnapshotFor, same idiom as meta.
 	explicitSummary string
 
+	// stale maps the text of a stored note whose cached vector another
+	// embedder made (of the same dimensions) to that vector's fingerprint. The
+	// vector serves searches until embedPendingNotes replaces it; until then a
+	// flush writes it back with its own fingerprint, not the server's.
+	stale map[string]string
+
 	lastBuilt time.Time
 }
 
@@ -92,6 +98,15 @@ func (ixr *Indexer) Labels() []string {
 // resulting indexer is treated as read-only (Update/Reindex are never called).
 // It performs NO parsing, so it compiles and runs without CGO.
 func NewIndexerFromSnapshot(ctx context.Context, snap *Snapshot, embedder index.Embedder, logger zerolog.Logger) (*Indexer, error) {
+	return newIndexerFromSnapshot(ctx, snap, embedder, logger, true)
+}
+
+// newIndexerFromSnapshot is NewIndexerFromSnapshot. With embedMissing false, a
+// node whose text has no cached vector is left without one, found by its words
+// only, instead of being embedded during the load; the index embeds as usual
+// afterwards. A stored notes map loads this way, so a request that loads it
+// never waits on the embedder (Registry.EmbedStoredNotes embeds the rest).
+func newIndexerFromSnapshot(ctx context.Context, snap *Snapshot, embedder index.Embedder, logger zerolog.Logger, embedMissing bool) (*Indexer, error) {
 	ixr := &Indexer{logger: logger, meta: snap.Body.Meta}
 	rs := &repoState{
 		label: snap.Header.Label,
@@ -107,12 +122,15 @@ func NewIndexerFromSnapshot(ctx context.Context, snap *Snapshot, embedder index.
 	ixr.buildGraphLocked()
 
 	ixr.ix = index.New(ixr.g, embedder, logger)
-	if snap.Header.NoEmbed {
+	if snap.Header.NoEmbed || !embedMissing {
 		ixr.ix.SetNoEmbed(true)
 	}
 	ixr.ix.LoadCache(snap.Body.Cache) // every node text is now a cache hit (empty for a no-embed snapshot)
 	if err := ixr.ix.Build(ctx); err != nil {
 		return nil, fmt.Errorf("build index from snapshot: %w", err)
+	}
+	if !snap.Header.NoEmbed && !embedMissing {
+		ixr.ix.SetNoEmbed(false)
 	}
 	ixr.lastBuilt = time.Now()
 	return ixr, nil

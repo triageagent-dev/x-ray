@@ -11,7 +11,9 @@ package engine
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -58,6 +60,18 @@ type EmbedFingerprint struct {
 	// cut). Additive: a snapshot written before it decodes 0, so it compares
 	// unequal to a server that cuts, and is rebuilt.
 	MaxInputTokens int
+}
+
+// Digest is the fingerprint as one string, for a store to keep beside each
+// vector it holds (NotesData.Fingerprints): the lowercase hex SHA-256 of the
+// length-prefixed model, the dimensions and the two input caps. Two
+// fingerprints have the same digest only when every field is equal, the model
+// name included. A field added here changes every digest, so every stored note
+// is embedded again once.
+func (f EmbedFingerprint) Digest() string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%s\x00%d\x00%d\x00%d", len(f.Model), f.Model, f.Dims, f.MaxInputChars, f.MaxInputTokens)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // SnapshotHeader is the small, cheap-to-read prefix of a snapshot: enough to

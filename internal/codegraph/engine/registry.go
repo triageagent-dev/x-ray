@@ -51,9 +51,12 @@ type projectEntry struct {
 	mu          sync.RWMutex
 	ixr         *Indexer // nil when evicted; holds THIS project's own graph+index
 	loaded      bool
-	dirty       bool // in-memory graph has edits not yet flushed to the snapshot
-	notesOnly   bool // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
-	storeBacked bool // the map lives in the registry's NotesStore, not in a snapshot file: flush writes rows
+	dirty       bool              // in-memory graph has edits not yet flushed to the snapshot
+	notesOnly   bool              // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
+	storeBacked bool              // the map lives in the registry's NotesStore, not in a snapshot file: flush writes rows
+	unembedded  bool              // store-backed, with notes that have no vector of this server's embedder: EmbedStoredNotes embeds them
+	embedding   bool              // embedStoredNotes is running for this entry
+	stale       map[string]string // registerStoredNotes → loadEntry: Indexer.stale of the map
 	lastAccess  time.Time
 
 	writeMu sync.Mutex // held for a whole flush, taken before mu: two at once would undo each other
@@ -865,10 +868,13 @@ func (r *Registry) loadEntry(ctx context.Context, e *projectEntry) (mcpserver.Re
 			return mcpserver.Resolved{}, fmt.Errorf("read snapshot %s: %w", e.snapshotPath, err)
 		}
 	}
-	ixr, err := NewIndexerFromSnapshot(ctx, snap, r.embedder, r.logger)
+	// A stored notes map is built from the vectors it holds, with no embedder
+	// call: EmbedStoredNotes embeds the rest in the background.
+	ixr, err := newIndexerFromSnapshot(ctx, snap, r.embedder, r.logger, !e.storeBacked)
 	if err != nil {
 		return mcpserver.Resolved{}, err
 	}
+	ixr.stale, e.stale = e.stale, nil
 	// An explicit router summary must survive the reload, or the first flush
 	// after it re-derives one from stats and overwrites the header: the
 	// session map went from "explicit: notes an agent chose to remember" to

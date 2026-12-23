@@ -28,10 +28,16 @@ import (
 
 // NotesData is what a store holds for one notes map: the per-"file" parse
 // results (one note each) and the text→vector cache, the same two pieces a
-// snapshot body carries.
+// snapshot body carries, and which embedder made each vector.
 type NotesData struct {
 	Files map[string]parser.Result
 	Cache map[string][]float32
+	// Fingerprints holds, per text of Cache, the EmbedFingerprint.Digest of the
+	// embedder that made its vector. A store writes it with the vector and
+	// returns it on Load; "" (or no entry) is a vector stored before
+	// fingerprints were kept. The registry decides which vectors it uses
+	// (registerStoredNotes); a store only keeps the value.
+	Fingerprints map[string]string
 }
 
 // NotesStore persists notes maps by label. Sync makes the stored map that of d as
@@ -42,8 +48,13 @@ type NotesStore interface {
 	Labels(ctx context.Context) ([]string, error)
 	// Load returns one map's rows, or nil when the store has none for label.
 	Load(ctx context.Context, label string) (*NotesData, error)
-	// Sync makes the store's rows for label equal d, writing only the rows
-	// that differ, in one transaction.
+	// Sync writes the rows of label that differ from d. A store several
+	// replicas share writes as is only what this replica changed itself (a
+	// note added, edited or removed here); a note whose only change is its
+	// vector gets just the vector, and only while the store still holds that
+	// note, so a write-back never undoes another replica's change
+	// (cellstore.Notes.Sync). SQLite keeps vectors in rows of their own,
+	// keyed by text, so a new vector never touches a note there.
 	Sync(ctx context.Context, label string, d NotesData) error
 	// Delete removes every row of the map.
 	Delete(ctx context.Context, label string) error
@@ -59,8 +70,8 @@ type SQLiteNotes struct {
 }
 
 type notesKnown struct {
-	rels map[string]string   // rel → hash of its stored result
-	vecs map[string]struct{} // key of each stored vector
+	rels map[string]string // rel → hash of its stored result
+	vecs map[string]string // key of each stored vector → its fingerprint
 }
 
 const notesSchema = `
@@ -77,6 +88,7 @@ CREATE TABLE IF NOT EXISTS vecs (
 	key   TEXT NOT NULL,
 	text  TEXT NOT NULL,
 	vec   BLOB NOT NULL,
+	fp    TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (label, key)
 );`
 
@@ -96,7 +108,26 @@ func OpenSQLiteNotes(path string) (*SQLiteNotes, error) {
 		db.Close()
 		return nil, fmt.Errorf("sqlite notes schema: %w", err)
 	}
+	if err := addVecFingerprints(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlite notes schema: %w", err)
+	}
 	return &SQLiteNotes{db: db, known: map[string]*notesKnown{}}, nil
+}
+
+// addVecFingerprints gives a database written before vectors carried their
+// fingerprint the vecs.fp column. Its vectors read back with none, so the
+// registry embeds their notes again once and writes the fingerprint then.
+func addVecFingerprints(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('vecs') WHERE name = 'fp'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE vecs ADD COLUMN fp TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 func (s *SQLiteNotes) Close() error { return s.db.Close() }
@@ -141,8 +172,8 @@ func (s *SQLiteNotes) Labels(ctx context.Context) ([]string, error) {
 }
 
 func (s *SQLiteNotes) Load(ctx context.Context, label string) (*NotesData, error) {
-	d := &NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}}
-	k := &notesKnown{rels: map[string]string{}, vecs: map[string]struct{}{}}
+	d := &NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
+	k := &notesKnown{rels: map[string]string{}, vecs: map[string]string{}}
 
 	rows, err := s.db.QueryContext(ctx, `SELECT rel, hash, result FROM notes WHERE label = ?`, label)
 	if err != nil {
@@ -169,19 +200,20 @@ func (s *SQLiteNotes) Load(ctx context.Context, label string) (*NotesData, error
 	}
 	rows.Close()
 
-	vrows, err := s.db.QueryContext(ctx, `SELECT key, text, vec FROM vecs WHERE label = ?`, label)
+	vrows, err := s.db.QueryContext(ctx, `SELECT key, text, vec, fp FROM vecs WHERE label = ?`, label)
 	if err != nil {
 		return nil, err
 	}
 	defer vrows.Close()
 	for vrows.Next() {
-		var key, text string
+		var key, text, fp string
 		var blob []byte
-		if err := vrows.Scan(&key, &text, &blob); err != nil {
+		if err := vrows.Scan(&key, &text, &blob, &fp); err != nil {
 			return nil, err
 		}
 		d.Cache[text] = decodeVec(blob)
-		k.vecs[key] = struct{}{}
+		d.Fingerprints[text] = fp
+		k.vecs[key] = fp
 	}
 	if err := vrows.Err(); err != nil {
 		return nil, err
@@ -237,16 +269,16 @@ func (s *SQLiteNotes) Sync(ctx context.Context, label string, d NotesData) error
 		}
 	}
 
-	nextVecs := make(map[string]struct{}, len(d.Cache))
+	nextVecs := make(map[string]string, len(d.Cache))
 	for text, vec := range d.Cache {
-		key := sum([]byte(text))
-		nextVecs[key] = struct{}{}
-		if _, ok := k.vecs[key]; ok {
+		key, fp := sum([]byte(text)), d.Fingerprints[text]
+		nextVecs[key] = fp
+		if held, ok := k.vecs[key]; ok && held == fp {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT OR REPLACE INTO vecs (label, key, text, vec) VALUES (?, ?, ?, ?)`,
-			label, key, text, encodeVec(vec)); err != nil {
+			`INSERT OR REPLACE INTO vecs (label, key, text, vec, fp) VALUES (?, ?, ?, ?, ?)`,
+			label, key, text, encodeVec(vec), fp); err != nil {
 			return err
 		}
 	}

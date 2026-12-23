@@ -40,8 +40,9 @@ func (ixr *Indexer) Put(ctx context.Context, rel string, res parser.Result) erro
 
 	ixr.buildGraphLocked()
 	// Unchanged nodes keep their cached embedding across the rebuild; only the
-	// new text reaches the embedder.
-	if err := ixr.ix.EmbedMissing(ctx); err != nil {
+	// new text reaches the embedder. Another note still without a vector (one
+	// waiting for embedStoredNotes) does not make this write fail.
+	if err := ixr.ix.EmbedMissingIn(ctx, rel); err != nil {
 		// Put the graph back as it was: a write that failed must not leave its
 		// node behind without a vector, for the next write to persist.
 		if had {
@@ -50,7 +51,7 @@ func (ixr *Indexer) Put(ctx context.Context, rel string, res parser.Result) erro
 			delete(rs.files, rel)
 		}
 		ixr.buildGraphLocked()
-		_ = ixr.ix.EmbedMissing(ctx) // every remaining text has a cached vector
+		ixr.ix.Reindex()
 		return fmt.Errorf("re-embed: %w", err)
 	}
 	ixr.lastBuilt = time.Now()
@@ -80,9 +81,7 @@ func (ixr *Indexer) Remove(ctx context.Context, rels []string) (int, error) {
 		return 0, nil
 	}
 	ixr.buildGraphLocked()
-	if err := ixr.ix.EmbedMissing(ctx); err != nil { // no-op in practice; keeps the index consistent with the graph
-		return removed, fmt.Errorf("re-embed: %w", err)
-	}
+	ixr.ix.Reindex() // a removal needs no new vector, so it never waits on the embedder
 	ixr.lastBuilt = time.Now()
 	paths := make([]string, len(rels))
 	for i, rel := range rels {

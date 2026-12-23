@@ -106,8 +106,6 @@ are the cluster backend. The same X-Ray binary runs both and picks one at start.
 
 ## Open questions
 
-- A model or dimension change: a cell's fingerprint covers its text, so a changed embedder needs a re-embed
-  pass over every record (a store-level fingerprint of model and dimensions, checked at load).
 - Whether a local directory of manifest files should be a third backend beside SQLite (readable and
   git-able, but one file per write); the export covers backup and exchange without it.
 - The default database path is `~/.xray/xray.db`; the maps directory `~/.xray-maps` keeps only built maps.
@@ -131,6 +129,60 @@ are the cluster backend. The same X-Ray binary runs both and picks one at start.
   indexer's lock, as before).
 
 ## Amendments
+
+### 2026-12-22 — A stored vector carries the fingerprint of the embedder that made it
+
+This closes the open question of a model or dimension change (#184).
+
+- **What is stored.** Beside each note's vector, both backends keep the `EmbedFingerprint.Digest` of the
+  embedder settings that made it: the hex SHA-256 of `-embedding-model`, `-embedding-dims` and the two input
+  caps. SQLite keeps it in `vecs.fp`, a column added to an existing database at open. A note cell keeps it in
+  the annotation `xray.triageagent.dev/vec-fingerprint`, written in the same update as `data.vec`. That is not
+  the memory server's `embedding-fingerprint`, whose value also covers the text and the vector. Per vector
+  rather than one value per map, so a map embedded only in part is told apart.
+- **One rule, in the registry.** The stores only keep the value. When a map is registered, a vector whose
+  fingerprint is not the server's own is stale. If it has the server's dimensions it keeps serving searches
+  until it is replaced, as a cell's stale vector does in the memory server (ADR-005, `SeedOrEmbed`); a vector
+  of other dimensions is dropped, and its note is out of the semantic search until it has a new one. Dropping
+  every stale vector instead would leave a map without semantic recall for as long as the embedder cannot
+  re-embed it.
+- **Re-embedding.** `Registry.StartNotesEmbedder` runs `EmbedStoredNotes` at start and then every minute, on
+  the server's context. A map is loaded without an embedder call, so no request waits for it. The pending
+  texts are read and the new vectors applied under the indexer's lock; the embedder runs without it. A text
+  that changed or went meanwhile is skipped. A failed batch is retried one note at a time, so a note the
+  model refuses keeps what it had and does not hold up the others; after three failures in a row the
+  embedder is taken for down until the next pass. A map is written back once it has new vectors, and a
+  failed write-back is repeated by the next pass without embedding again; a stale vector is written back
+  with its own fingerprint, never the server's. One pass runs per map at a time.
+- **Writes.** `remember` embeds only its own note. `forget` and the expiry sweep never call the embedder:
+  a removal needs no vector. So neither fails because other notes are still pending. A map's writes to the
+  store are serialized from reading its state to the end of the write (one flush at a time, #193), so a
+  background write-back never writes back a note that a `forget` or the sweep removed meanwhile.
+- **Replicas sharing the cells.** That lock covers one process, and each replica holds its own copy of the
+  notes. One replica is supported (the amendment below), but two overlap for the moment of an update or a
+  rollback, so with `-store cells` every write follows one rule (`docs/tla/NotesStore.tla`, variant
+  `guard-every-flush`). A note this replica changed itself, added or removed is written as is; it tells
+  that change by the note, without its vector, differing from what it last read or wrote. A note whose only
+  change is its vector gets just the vector, its fingerprint and the cell's hash, by an update with the
+  resource version it read, and only while the cell still holds the same note: a cell another replica
+  deleted or edited keeps what it holds, and no cell is created this way. A map this replica never loaded
+  deletes none of the cells it finds there. The rule holds in every write, `remember`, `forget` and the
+  sweep included, since any of them carries the vectors a pass embedded and did not write yet. SQLite keeps
+  vectors in rows of their own, keyed by text, so a new vector never touches a note there. Each cell is
+  recorded as it is written (#193), so a write that fails on the way is retried by the same rule and does
+  not write again what already landed.
+- **The model name decides.** For a stored vector the name decides, unlike a snapshot header where it is
+  advisory (`checkFingerprint`): a stored vector carries no other sign of its model, so a renamed model label
+  embeds the notes once more.
+- **Limits.** The fingerprint comes from the flags only: another model file served under the same
+  `-embedding-model` (a GGUF swap in the sidecar) is not detected. Notes maps kept in snapshot files
+  (`-writable` without a store) are not covered.
+- **Cost of the upgrade.** Vectors stored before this carry no fingerprint, so every replica embeds every
+  stored note once. A cell without a fingerprint keeps the hash older versions gave it, so a write that
+  leaves it unchanged does not rewrite it. During a rolling upgrade or a rollback, a write from an older replica rewrites that map's
+  cells without the annotation and with its own hash, and the newer replicas embed those notes once more.
+  Two replicas can write back the vector of the same cell at once; the second update conflicts and is
+  skipped, and both would write the same model's vector.
 
 ### 2026-12-23 — One replica of a `serve-snapshots` that takes notes
 
