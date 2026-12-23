@@ -186,6 +186,19 @@ func (ix *Index) attachCached(nodes []*graph.Node) {
 // calling the embedder for cache misses. Safe to call repeatedly after a graph
 // rebuild — it becomes an incremental embed.
 func (ix *Index) Build(ctx context.Context) error {
+	return ix.build(ctx, nil)
+}
+
+// EmbedMissingIn is Build for the nodes of one file: only their texts with no
+// cached vector reach the embedder. A node of another file without a vector
+// is left without one, out of the semantic channel; the keyword channel has
+// every node.
+func (ix *Index) EmbedMissingIn(ctx context.Context, file string) error {
+	return ix.build(ctx, func(n *graph.Node) bool { return n.FilePath == file })
+}
+
+// build is Build, embedding only the misses that embed accepts (nil: all).
+func (ix *Index) build(ctx context.Context, embed func(*graph.Node) bool) error {
 	nodes := ix.g.Nodes()
 	texts := make([]string, len(nodes))
 	for i, n := range nodes {
@@ -203,6 +216,9 @@ func (ix *Index) Build(ctx context.Context) error {
 				ix.g.SetVec(n.QN, vec)
 			}
 			hits++
+			continue
+		}
+		if embed != nil && !embed(n) {
 			continue
 		}
 		missNodes = append(missNodes, n)
@@ -242,6 +258,66 @@ func (ix *Index) Build(ctx context.Context) error {
 	ix.lex.sync(nodes, texts)
 	ix.logger.Info().Int("cache_hits", hits).Int("embedded", len(vecs)).Msg("recall index embedded")
 	return nil
+}
+
+// Reindex gives every node the cached vector of its text and brings the
+// keyword index up to date, without calling the embedder. It returns how many
+// nodes have no cached vector.
+func (ix *Index) Reindex() int {
+	nodes := ix.g.Nodes()
+	texts := make([]string, len(nodes))
+	missing := 0
+	ix.mu.Lock()
+	for i, n := range nodes {
+		texts[i] = nodeText(n)
+		if vec, ok := ix.cache[texts[i]]; ok {
+			if n.Vec == nil {
+				ix.g.SetVec(n.QN, vec)
+			}
+			continue
+		}
+		missing++
+	}
+	ix.mu.Unlock()
+	ix.lex.sync(nodes, texts)
+	return missing
+}
+
+// Unembedded returns the texts of the nodes that have no cached vector, each
+// once.
+func (ix *Index) Unembedded() []string {
+	nodes := ix.g.Nodes()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range nodes {
+		t := nodeText(n)
+		if _, ok := ix.cache[t]; !ok && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// SetVectors caches vecs, over any vector held for the same text, and gives
+// them to every node with that text. A text no node has any more is skipped.
+// It returns how many texts it set.
+func (ix *Index) SetVectors(vecs map[string][]float32) int {
+	nodes := ix.g.Nodes()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	set := map[string]bool{}
+	for _, n := range nodes {
+		t := nodeText(n)
+		if vec, ok := vecs[t]; ok {
+			ix.cache[t] = vec
+			ix.g.SetVec(n.QN, vec)
+			set[t] = true
+		}
+	}
+	return len(set)
 }
 
 // EmbedMissing fills in vectors for any node currently lacking one, reusing the

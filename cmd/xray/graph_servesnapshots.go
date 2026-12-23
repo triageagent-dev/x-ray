@@ -395,6 +395,12 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	// Expired notes are also swept on every load of a notes map (so no reader
 	// sees one); the timer is for a map nobody reads, so its file still shrinks.
 	reg.StartMemorySweeper(ctx, time.Hour)
+	if store != nil {
+		// Stored notes without a vector of this embedder (another model, or
+		// stored before vectors carried a fingerprint) are embedded in the
+		// background; a failed attempt is tried again a minute later.
+		reg.StartNotesEmbedder(ctx, time.Minute)
+	}
 
 	// Watch the snapshot dir so snapshots added/refreshed/removed at runtime (e.g.
 	// a remounted OCI image-volume) are picked up without a restart.

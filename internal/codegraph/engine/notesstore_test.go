@@ -2,16 +2,20 @@ package engine
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
 
 func storeRegistry(t *testing.T, dbPath string) (*Registry, *SQLiteNotes, *stubEmbedder) {
@@ -446,5 +450,443 @@ func TestRemoveNotesMap_RemovesRowsOfAMapThisProcessNeverLoaded(t *testing.T) {
 	}
 	if r3.entry("mem.acme") != nil {
 		t.Fatal("the deleted tenant's notes came back after a restart")
+	}
+}
+
+// otherModel stands for another embedding model of the same dimensions: its
+// vectors are not stubEmbedder's.
+type otherModel struct{ *stubEmbedder }
+
+func (o otherModel) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	out, err := o.stubEmbedder.EmbedBatch(ctx, texts)
+	for _, v := range out {
+		negate(v)
+	}
+	return out, err
+}
+
+func (o otherModel) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
+	v, err := o.stubEmbedder.EmbedQuery(ctx, text)
+	negate(v)
+	return v, err
+}
+
+func negate(v []float32) {
+	for i := range v {
+		v[i] = -v[i]
+	}
+}
+
+// modelRegistry is storeRegistry with the embedder emb serving the model named
+// model, of dims dimensions, with the store's maps registered.
+func modelRegistry(t *testing.T, dbPath string, emb index.Embedder, model string, dims int) (*Registry, *SQLiteNotes, EmbedFingerprint) {
+	t.Helper()
+	fp := EmbedFingerprint{Model: model, Dims: dims, MaxInputChars: 8192}
+	r := NewRegistry(emb, fp, 1, 0, true, testLogger())
+	st, err := OpenSQLiteNotes(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	r.SetNotesStore(st)
+	if err := r.LoadStoredNotes(context.Background()); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	return r, st, fp
+}
+
+func TestNotesStore_AVectorKeepsTheFingerprintItWasWrittenWith(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLiteNotes(filepath.Join(t.TempDir(), "n.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rel, res, _ := noteResult(Note{Text: "alpha one"}, time.Now(), time.Time{})
+	text := res.Nodes[0].Content
+	d := NotesData{
+		Files:        map[string]parser.Result{rel: res},
+		Cache:        map[string][]float32{text: {0.5, -1.25, 3}},
+		Fingerprints: map[string]string{text: "model-a"},
+	}
+	if err := st.Sync(ctx, "m", d); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.Load(ctx, "m"); got == nil || got.Fingerprints[text] != "model-a" {
+		t.Fatalf("fingerprint after a load: %+v", got)
+	}
+	// The same vector under another fingerprint is written again.
+	d.Fingerprints[text] = "model-b"
+	if err := st.Sync(ctx, "m", d); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.Load(ctx, "m"); got == nil || got.Fingerprints[text] != "model-b" {
+		t.Fatalf("a changed fingerprint was not written: %+v", got)
+	}
+}
+
+// remembered writes notes into the map session of a fresh store at db, with
+// the stub model of 32 dimensions, and returns their receipts.
+func remembered(t *testing.T, db string, notes ...Note) []Remembered {
+	t.Helper()
+	r, st, _ := storeRegistry(t, db)
+	var out []Remembered
+	for _, n := range notes {
+		got, err := r.Remember(context.Background(), "session", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, got)
+		time.Sleep(2 * time.Millisecond) // a note's name is its millisecond
+	}
+	st.Close()
+	return out
+}
+
+func storedFingerprint(t *testing.T, st *SQLiteNotes, text string) string {
+	t.Helper()
+	d, err := st.Load(context.Background(), "session")
+	if err != nil || d == nil {
+		t.Fatalf("load: %v", err)
+	}
+	return d.Fingerprints[text]
+}
+
+func TestEmbedStoredNotes_AVectorOfAnotherModelServesUntilItIsReplacedAndWrittenBack(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	got := remembered(t, db, Note{Text: "alpha decided to keep notes in sqlite"})[0]
+
+	// The server restarts with another model of the same dimensions.
+	b := otherModel{&stubEmbedder{dims: 32}}
+	r2, st2, fp2 := modelRegistry(t, db, b, "other", 32)
+	if hits := memoryHits(t, r2, "session", "keep notes in sqlite", index.Order{}); len(hits) != 1 {
+		t.Fatalf("the old vector must serve until it is replaced: %+v", hits)
+	}
+	if b.batchCalled {
+		t.Fatal("a request waited for the notes to be embedded")
+	}
+	r2.EmbedStoredNotes(ctx)
+	n, _ := mustResolved(t, r2, "session").Graph.Get(got.QN)
+	want, _ := b.EmbedBatch(ctx, []string{n.Content})
+	if !slices.Equal(n.Vec, want[0]) {
+		t.Fatal("the note kept the vector of the previous model")
+	}
+	if storedFingerprint(t, st2, n.Content) != fp2.Digest() {
+		t.Fatal("the new vector was not written back with its fingerprint")
+	}
+	b.batchCalled = false
+	r2.EmbedStoredNotes(ctx)
+	if b.batchCalled {
+		t.Fatal("a map with every vector of this model was embedded again")
+	}
+	st2.Close()
+
+	// Written back once: the next start embeds nothing.
+	r3, _, _ := modelRegistry(t, db, otherModel{&stubEmbedder{dims: 32, panicBatch: true}}, "other", 32)
+	r3.EmbedStoredNotes(ctx)
+	if hits := memoryHits(t, r3, "session", "keep notes in sqlite", index.Order{}); len(hits) != 1 {
+		t.Fatalf("search after the second restart: %+v", hits)
+	}
+}
+
+func TestEmbedStoredNotes_AVectorStoredBeforeFingerprintsIsReplacedOnce(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	// A database as an X-Ray without vector fingerprints left it.
+	raw, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, res, name := noteResult(Note{Text: "alpha stored before fingerprints"}, time.Now(), time.Time{})
+	blob, _ := json.Marshal(res)
+	text := res.Nodes[0].Content
+	for _, q := range []string{
+		`CREATE TABLE notes (label TEXT NOT NULL, rel TEXT NOT NULL, hash TEXT NOT NULL, result BLOB NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (label, rel))`,
+		`CREATE TABLE vecs (label TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY (label, key))`,
+	} {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`INSERT INTO notes VALUES ('session', ?, ?, ?, 0)`, rel, sum(blob), blob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO vecs VALUES ('session', ?, ?, ?)`, sum([]byte(text)), text, encodeVec(vecFor(text, 32))); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	emb := &stubEmbedder{dims: 32}
+	r1, st, fp := modelRegistry(t, db, emb, "stub", 32)
+	r1.EmbedStoredNotes(ctx)
+	if !emb.batchCalled {
+		t.Fatal("a vector stored without a fingerprint was taken as current")
+	}
+	if storedFingerprint(t, st, text) != fp.Digest() {
+		t.Fatal("the fingerprint was not written back")
+	}
+	st.Close()
+
+	r2, _, _ := modelRegistry(t, db, &stubEmbedder{dims: 32, panicBatch: true}, "stub", 32)
+	r2.EmbedStoredNotes(ctx)
+	if _, ok := mustResolved(t, r2, "session").Graph.Get(repoRelPath("session", rel+"::"+name)); !ok {
+		t.Fatal("the note is missing after the second start")
+	}
+}
+
+func TestEmbedStoredNotes_AFailingEmbedderKeepsTheOldVectorUntilItSucceeds(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	got := remembered(t, db, Note{Text: "alpha decided to keep notes in sqlite"})[0]
+
+	down := true
+	emb := failingEmbedder{stubEmbedder: &stubEmbedder{dims: 32}, refuse: func(string) bool { return down }}
+	r2, st2, fp2 := modelRegistry(t, db, emb, "other", 32)
+	r2.EmbedStoredNotes(ctx)
+	n, _ := mustResolved(t, r2, "session").Graph.Get(got.QN)
+	if n == nil || !slices.Equal(n.Vec, vecFor(n.Content, 32)) {
+		t.Fatalf("a failed embed must leave the old vector: %+v", n)
+	}
+	if fp := storedFingerprint(t, st2, n.Content); fp == fp2.Digest() || fp == "" {
+		t.Fatalf("the old vector must stay stored as the old model's: %q", fp)
+	}
+	if hits := memoryHits(t, r2, "session", "keep notes in sqlite", index.Order{}); len(hits) != 1 {
+		t.Fatalf("the note must stay searchable: %+v", hits)
+	}
+
+	down = false
+	r2.EmbedStoredNotes(ctx)
+	if storedFingerprint(t, st2, n.Content) != fp2.Digest() {
+		t.Fatal("the next attempt did not replace the vector")
+	}
+}
+
+func TestEmbedStoredNotes_ANoteTheModelRefusesDoesNotHoldUpTheOthers(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	remembered(t, db, Note{Text: "alpha fine"}, Note{Text: "POISON text"})
+
+	// Another model of other dimensions: no stored vector serves, and it
+	// refuses one note.
+	emb := failingEmbedder{stubEmbedder: &stubEmbedder{dims: 16}, refuse: func(s string) bool { return strings.Contains(s, "POISON") }}
+	r2, st2, fp2 := modelRegistry(t, db, emb, "other", 16)
+	r2.EmbedStoredNotes(ctx)
+	if storedFingerprint(t, st2, "alpha fine") != fp2.Digest() {
+		t.Fatal("a refused note held up the others")
+	}
+	if _, err := r2.Remember(ctx, "session", Note{Text: "gamma written after"}); err != nil {
+		t.Fatalf("remember must not fail for another note's missing vector: %v", err)
+	}
+	if storedFingerprint(t, st2, "gamma written after") != fp2.Digest() {
+		t.Fatal("the new note was not stored with its vector")
+	}
+}
+
+func TestForget_WorksWhileStoredNotesWaitForTheirVectors(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	got := remembered(t, db, Note{Text: "alpha to forget"}, Note{Text: "beta to keep"})
+
+	down := func(string) bool { return true }
+	r2, st2, _ := modelRegistry(t, db, failingEmbedder{stubEmbedder: &stubEmbedder{dims: 16}, refuse: down}, "other", 16)
+	if _, err := r2.Forget(ctx, "session", got[0].QN); err != nil {
+		t.Fatalf("forget with the embedder down: %v", err)
+	}
+	st2.Close()
+	r3, _, _ := modelRegistry(t, db, failingEmbedder{stubEmbedder: &stubEmbedder{dims: 16}, refuse: down}, "other", 16)
+	g := mustResolved(t, r3, "session").Graph
+	if _, ok := g.Get(got[0].QN); ok {
+		t.Fatal("the forgotten note came back after a restart")
+	}
+	if _, ok := g.Get(got[1].QN); !ok {
+		t.Fatal("the other note is gone")
+	}
+}
+
+func TestSweepMemory_WorksWhileStoredNotesWaitForTheirVectors(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	got := remembered(t, db, Note{Text: "alpha expires"}, Note{Text: "beta never expires", TTL: mcpserver.TTLNever})
+
+	down := func(string) bool { return true }
+	r2, st2, _ := modelRegistry(t, db, failingEmbedder{stubEmbedder: &stubEmbedder{dims: 16}, refuse: down}, "other", 16)
+	if n, err := r2.SweepMemory(ctx, "session", time.Now().Add(30*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("sweep with the embedder down: %d %v", n, err)
+	}
+	st2.Close()
+	r3, _, _ := modelRegistry(t, db, failingEmbedder{stubEmbedder: &stubEmbedder{dims: 16}, refuse: down}, "other", 16)
+	g := mustResolved(t, r3, "session").Graph
+	if _, ok := g.Get(got[0].QN); ok {
+		t.Fatal("the swept note came back after a restart")
+	}
+	if _, ok := g.Get(got[1].QN); !ok {
+		t.Fatal("the note that never expires is gone")
+	}
+}
+
+// slowModel is another model whose embed of the texts it holds back waits
+// until release is closed.
+type slowModel struct {
+	otherModel
+	holds   string
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m slowModel) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if slices.Contains(texts, m.holds) {
+		close(m.started)
+		<-m.release
+	}
+	return m.otherModel.EmbedBatch(ctx, texts)
+}
+
+func TestRemember_DuringAReEmbedLosesNothing(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	remembered(t, db, Note{Text: "alpha stored before"})
+
+	emb := slowModel{otherModel: otherModel{&stubEmbedder{dims: 32}}, holds: "alpha stored before", started: make(chan struct{}), release: make(chan struct{})}
+	r2, st2, fp2 := modelRegistry(t, db, emb, "other", 32)
+	done := make(chan struct{})
+	go func() { r2.EmbedStoredNotes(ctx); close(done) }()
+	select {
+	case <-emb.started:
+	case <-done:
+		t.Fatal("the stored note was not embedded again")
+	}
+
+	wrote := make(chan error, 1)
+	go func() { _, err := r2.Remember(ctx, "session", Note{Text: "beta written meanwhile"}); wrote <- err }()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("remember waited for the re-embed of other notes")
+	}
+	close(emb.release)
+	<-done
+	for _, text := range []string{"alpha stored before", "beta written meanwhile"} {
+		if storedFingerprint(t, st2, text) != fp2.Digest() {
+			t.Fatalf("%q is not stored with this model's vector", text)
+		}
+	}
+}
+
+func TestStartNotesEmbedder_ACancelledRequestDoesNotStopTheReEmbed(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	remembered(t, db, Note{Text: "alpha stored before"})
+
+	r2, st2, fp2 := modelRegistry(t, db, otherModel{&stubEmbedder{dims: 32}}, "other", 32)
+	req, cancel := context.WithCancel(ctx)
+	cancel() // the request that loads the map gives up
+	_, _ = r2.Resolve(req, "session", "")
+
+	server, stop := context.WithCancel(ctx)
+	wait := r2.StartNotesEmbedder(server, 10*time.Millisecond)
+	defer func() { stop(); wait() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for storedFingerprint(t, st2, "alpha stored before") != fp2.Digest() {
+		if time.Now().After(deadline) {
+			t.Fatal("the background re-embed did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestImportNotesFile_VectorsOfAnotherModelNameAreReplaced(t *testing.T) {
+	ctx := context.Background()
+	r0, dir, _ := memoryRegistry(t, true)
+	if _, err := r0.Remember(ctx, "session", Note{Text: "alpha written by another model"}); err != nil {
+		t.Fatal(err)
+	}
+	emb := &stubEmbedder{dims: 32}
+	r, st, fp := modelRegistry(t, filepath.Join(t.TempDir(), "x.db"), emb, "renamed", 32)
+	if err := r.AddSnapshot(filepath.Join(dir, "session.graph.gob.gz")); err != nil { // the model name is advisory for a file
+		t.Fatal(err)
+	}
+	if ok, err := r.ImportNotesFile(ctx, "session"); err != nil || !ok {
+		t.Fatalf("import: %v %v", ok, err)
+	}
+	if fp := storedFingerprint(t, st, "alpha written by another model"); fp != (EmbedFingerprint{Model: "stub", Dims: 32, MaxInputChars: 8192}).Digest() {
+		t.Fatalf("the imported vector must be stored as the file's model's: %q", fp)
+	}
+	r.EmbedStoredNotes(ctx)
+	if !emb.batchCalled || storedFingerprint(t, st, "alpha written by another model") != fp.Digest() {
+		t.Fatal("the imported vector was not replaced by this model's")
+	}
+}
+
+// flakyStore is a NotesStore whose next failSyncs writes fail.
+type flakyStore struct {
+	NotesStore
+	failSyncs int
+}
+
+func (f *flakyStore) Sync(ctx context.Context, label string, d NotesData) error {
+	if f.failSyncs > 0 {
+		f.failSyncs--
+		return errors.New("the store is unreachable")
+	}
+	return f.NotesStore.Sync(ctx, label, d)
+}
+
+func TestEmbedStoredNotes_AFailedWriteBackIsRetriedWithoutEmbeddingAgain(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	remembered(t, db, Note{Text: "alpha stored before"})
+
+	b := otherModel{&stubEmbedder{dims: 32}}
+	fp := EmbedFingerprint{Model: "other", Dims: 32, MaxInputChars: 8192}
+	r := NewRegistry(b, fp, 1, 0, true, testLogger())
+	st, err := OpenSQLiteNotes(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	flaky := &flakyStore{NotesStore: st}
+	r.SetNotesStore(flaky)
+	if err := r.LoadStoredNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	flaky.failSyncs = 1
+	r.EmbedStoredNotes(ctx)
+	if storedFingerprint(t, st, "alpha stored before") == fp.Digest() {
+		t.Fatal("the write was meant to fail")
+	}
+	b.batchCalled = false
+	r.EmbedStoredNotes(ctx)
+	if b.batchCalled {
+		t.Fatal("the next pass embedded the note again")
+	}
+	if storedFingerprint(t, st, "alpha stored before") != fp.Digest() {
+		t.Fatal("the failed write-back was not retried")
+	}
+}
+
+// downEmbedder fails every call and counts them.
+type downEmbedder struct {
+	*stubEmbedder
+	calls *int
+}
+
+func (d downEmbedder) EmbedBatch(context.Context, []string) ([][]float32, error) {
+	*d.calls++
+	return nil, errors.New("connection refused")
+}
+
+func TestEmbedEach_StopsWhenTheEmbedderFailsThreeTimesInARow(t *testing.T) {
+	calls := 0
+	texts := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	got, err := embedEach(context.Background(), downEmbedder{&stubEmbedder{dims: 4}, &calls}, texts)
+	if err == nil || len(got) != 0 {
+		t.Fatalf("a down embedder: %v %v", got, err)
+	}
+	if calls != 1+embedEachFailures {
+		t.Fatalf("%d calls for %d texts: one batch, then %d one by one", calls, len(texts), embedEachFailures)
 	}
 }
