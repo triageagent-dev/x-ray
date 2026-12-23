@@ -41,6 +41,9 @@ args:
   - -route-fanout=3
   - -log-level=info
 
+# One replica: the notes and the sign-ins live in one process (ADR-071). Whoever
+# can read or write MemoryCells in this namespace is in effect a tenant admin.
+replicaCount: 1
 strategy:
   type: Recreate
 

@@ -129,3 +129,14 @@ are the cluster backend. The same X-Ray binary runs both and picks one at start.
 - **Not built:** the memory server (cells, voice notes) on the same interface,
   export and import, and the build-and-swap of point 7 (the registry still edits a map's graph under its
   indexer's lock, as before).
+
+## Amendments
+
+### 2026-12-23 — One replica of a `serve-snapshots` that takes notes
+
+The server answers from the notes it read at start and keeps the UI's sessions in memory. A second replica serves
+old notes, does not know a session of the first, and can go on showing the notes of a deleted tenant to a new one of
+the same key (#125, #128, #156). It is therefore supported with one replica only: the chart refuses more, and the
+update strategy is `Recreate`. The memory server is the one that scales (ADR-068). What a write does to the notes of
+another process stays guarded (`docs/tla`), for the moment an update overlaps. `serve-snapshots` without a store
+or `-writable` takes no notes and may run in several; only the sign-ins at `/login` stay on the pod that made them.

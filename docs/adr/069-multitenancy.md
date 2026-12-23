@@ -184,6 +184,9 @@ must see exactly what the rule allows. A surface added later joins the table or 
   while an admin works, so a token rotated or expired through the tools stays that way.
 - **Notes in a cluster are private cells.** Each note of `mem.<tenant>` is a `MemoryCell` with `scope:
   private`. Whoever can read MemoryCells in the namespace can still read them; that is the cluster's RBAC.
+  Whoever can write them can change an agent's record, so can grant itself any tenant or the admin role. The
+  tenant checks of the server do not cover the namespace: give it one of its own, and treat the right to read or
+  write MemoryCells there as that of a tenant admin.
 - **Not built:** the main memory server (it does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant
   rename, a `-tenant` on the build commands, and the `/v1/maps/` page of the main server, which serves every
   map it has.

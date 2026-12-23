@@ -9,6 +9,13 @@ voice.contextTargetTokens), each appending one flag.
 {{- if and (gt (int (.Values.replicaCount | default 1)) 1) (not (has "graph" .Values.args)) }}true{{- end -}}
 {{- end -}}
 
+{{/* `xray graph serve-snapshots` that takes notes (a store, or -writable) keeps them in one process: a second one would answer from an old copy (ADR-071). */}}
+{{- define "xray.oneReplicaOnly" -}}
+{{- if and (gt (int (.Values.replicaCount | default 1)) 1) (has "graph" .Values.args) (regexMatch "(^| )--?(store(-path)?[= ]|writable( |$|=true))" (join " " .Values.args)) -}}
+{{- fail "replicaCount must be 1: `xray graph serve-snapshots` with -store, -store-path or -writable keeps the notes in the memory of one process. A second replica answers from an old copy. Set strategy.type to Recreate too, so that an update runs no two at once." -}}
+{{- end -}}
+{{- end -}}
+
 {{/* The replica mesh (ADR-068): on by itself above one replica, or with mesh.enabled. dig-safe: an upgrade with --reuse-values may carry values that predate the key. */}}
 {{- define "xray.mesh" -}}
 {{- $mesh := .Values.mesh | default dict -}}

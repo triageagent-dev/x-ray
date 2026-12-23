@@ -105,6 +105,13 @@ type Deps struct {
 	// means. Zero reads as DefaultMemoryTTL, negative as never.
 	MemoryTTL time.Duration
 
+	// SharedNotes is set where MemoryMap belongs to no tenant on a server that can
+	// have them: every agent of the server reads it, and the tools say so. It
+	// reports whether there are tenants now (they come and go while the server
+	// runs); remember then refuses a project or a name, which only a tenant's
+	// memory has.
+	SharedNotes func() bool
+
 	// MemoryFiles, when set, puts remember and forget in the mode for Claude
 	// Code's memory files (ADR-070): a memory has a project and a name, saving
 	// the same pair again replaces it, none expires, and the Sink (when there
