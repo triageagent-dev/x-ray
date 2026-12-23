@@ -310,13 +310,12 @@ func (r *Registry) embedStoredNotes(ctx context.Context, e *projectEntry) {
 	if set > 0 {
 		e.dirty = true
 	}
-	dirty := e.dirty
 	e.mu.Unlock()
-	if dirty { // new vectors, or a write-back of an earlier pass that failed
-		if ferr := r.flush(ctx, e); ferr != nil {
-			r.logger.Warn().Err(ferr).Str("map", e.label).Msg("memory: notes embedded again, but not written to the store; the next pass writes them")
-			return
-		}
+	// New vectors, or a write-back of an earlier pass that failed. flush waits for
+	// a write under way, which may leave vectors too, and does nothing on a clean map.
+	if ferr := r.flush(ctx, e); ferr != nil {
+		r.logger.Warn().Err(ferr).Str("map", e.label).Msg("memory: notes embedded again, but not written to the store; the next pass writes them")
+		return
 	}
 	switch {
 	case errors.Is(err, context.Canceled):

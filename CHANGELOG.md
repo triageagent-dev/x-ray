@@ -10,6 +10,7 @@
   - The startup pass and the watch could load the same map at the same time, so an artifact was pulled and registered twice (`TestSyncMapCell_TwoPassesAtOncePullOnce`).
   - After an update the registry refused, going back to the old graph was skipped as unchanged, so the map was gone until a restart. `xray graph serve-snapshots` had the same (`TestSyncMapCell_GoingBackAfterARefusedUpdate`, `TestMapCells_GoingBackAfterARefusedUpdate`).
   - A deleted cell whose name is not `mental-map-<subject>` left its map searchable; a map another cell carries under the same label stays (`TestReconcile_ADeletedCellTakesItsMapAlong`, `TestDropMap_ALabelAnotherCellCarriesStays`).
+- **A note cell that refuses its new vector no longer holds up the other notes (`-store cells`).** After a change of the embedding model, one cell that could not take its vector (an admission policy, for one) ended every write of its map: `forget` failed and the note stayed, `remember` failed and the note was often not stored, and the vectors of other notes were not written. What a call changes itself is written first now, then every vector that can be; the background pass writes the rest later (`TestRegistryOnCells_ACellThatRefusesItsVectorHoldsUpNoOtherNote`).
 
 ## [2.22.0] - 2026-12-23
 

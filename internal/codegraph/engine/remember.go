@@ -22,6 +22,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -274,7 +275,7 @@ func (r *Registry) Remember(ctx context.Context, label string, n Note) (Remember
 	e.notesOnly = true // it held nothing or only notes, and now holds this one
 	e.lastAccess = at
 	e.mu.Unlock()
-	if err := r.flush(ctx, e); err != nil {
+	if err := r.flush(ctx, e); err != nil && !errors.Is(err, ErrVectorsLeft) {
 		return Remembered{}, err
 	}
 	return Remembered{
@@ -338,7 +339,7 @@ func (r *Registry) Forget(ctx context.Context, label, qn string) (Forgotten, err
 	e.dirty = true
 	e.lastAccess = time.Now()
 	e.mu.Unlock()
-	if err := r.flush(ctx, e); err != nil {
+	if err := r.flush(ctx, e); err != nil && !errors.Is(err, ErrVectorsLeft) {
 		return Forgotten{}, err
 	}
 	return Forgotten{Map: e.label, QN: qn, Notes: ixr.Graph().Stats().ByKind[memoryKind]}, nil
@@ -387,7 +388,7 @@ func (r *Registry) sweepExpired(ctx context.Context, e *projectEntry, now time.T
 	e.mu.Lock()
 	e.dirty = true
 	e.mu.Unlock()
-	if err := r.flush(ctx, e); err != nil {
+	if err := r.flush(ctx, e); err != nil && !errors.Is(err, ErrVectorsLeft) {
 		return removed, err
 	}
 	return removed, nil
