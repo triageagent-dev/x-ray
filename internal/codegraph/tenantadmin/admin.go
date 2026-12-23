@@ -92,7 +92,23 @@ func Handler(svc *access.Service, h Hooks) http.Handler {
 		mcp.WithString("name", mcp.Description("A display name")),
 		mcp.WithString("flush_dir", mcp.Description("Optional absolute path of the folder holding Claude Code's project directories; the tenant's memories are then written there as Markdown files and read back. Leave empty for a tenant that has no files (a server in a cluster).")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		t, err := svc.CreateTenant(ctx, str(req, "tenant"), str(req, "name"), str(req, "flush_dir"))
+		key := str(req, "tenant")
+		// Another replica may have created it a moment ago: its memory must stay.
+		if err := svc.Load(ctx); err != nil {
+			return fail(err)
+		}
+		if _, ok := svc.Tenant(ctx, key); ok {
+			return fail(fmt.Errorf("tenant %q already exists", key))
+		}
+		// What is stored under the key of a new tenant is left from a deleted one, and
+		// is not the new one's to read. It goes before the tenant exists, so that
+		// nothing of the new one can be there yet, and a failure leaves no tenant.
+		if h.DeleteMemory != nil {
+			if err := h.DeleteMemory(ctx, key); err != nil {
+				return fail(fmt.Errorf("tenant %q not created: the memory left from a deleted tenant of that key was not removed: %w", key, err))
+			}
+		}
+		t, err := svc.CreateTenant(ctx, key, str(req, "name"), str(req, "flush_dir"))
 		if err != nil {
 			return fail(err)
 		}

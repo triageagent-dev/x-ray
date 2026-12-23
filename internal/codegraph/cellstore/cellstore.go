@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -174,16 +175,17 @@ func noteText(r parser.Result) string {
 
 func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) error {
 	n.mu.Lock()
-	known, ok := n.known[label]
+	known := n.known[label] // nil when never loaded: what is stored is not this process's to remove
 	n.mu.Unlock()
-	if !ok {
-		if _, err := n.Load(ctx, label); err != nil {
-			return err
-		}
+	// Every cell this call may have written is known from then on, also when it
+	// fails on the way: a later one removes what it no longer holds.
+	held := make(map[string]string, len(d.Files))
+	maps.Copy(held, known)
+	defer func() {
 		n.mu.Lock()
-		known = n.known[label]
+		n.known[label] = held
 		n.mu.Unlock()
-	}
+	}()
 	next := make(map[string]string, len(d.Files))
 	for rel, res := range d.Files {
 		blob, err := json.Marshal(res)
@@ -213,20 +215,20 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		if len(vec) > 0 {
 			cell.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
 		}
+		held[name] = "" // a write can land and still report an error
 		if err := n.upsert(ctx, cell); err != nil {
 			return err
 		}
+		held[name] = h
 	}
 	for name := range known {
 		if _, ok := next[name]; !ok {
 			if err := n.c.Delete(ctx, &mcell.MemoryCell{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: n.ns}}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
+			delete(held, name)
 		}
 	}
-	n.mu.Lock()
-	n.known[label] = next
-	n.mu.Unlock()
 	return nil
 }
 

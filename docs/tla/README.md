@@ -5,20 +5,33 @@ the Go code: the code needs its own tests. No build or CI step uses these files.
 
 ## NotesStore
 
-Replicas of `xray graph serve-snapshots -store cells` keep a copy of the notes in memory and write to the same
-cells. The invariant `UserWritesStand`: the store holds what users last wrote, so no forgotten note comes back
-and no edit is undone, also while a replica embeds its notes again for another embedding model.
+Replicas of `xray graph serve-snapshots` keep a copy of the notes in memory and write to the same store
+(`-store cells`; with one replica also `-store-path`). A replica can start before the map exists, and several
+calls can write at once in one replica. The invariants: `UserWritesStand`, the store holds what users last wrote,
+so no note is lost or comes back and no edit is undone; and `NothingForgotten`, a replica with nothing left to
+write has written every change made on it.
 
-| `Variant` | Rule | Two replicas |
-|---|---|---|
-| `no-reembed` | Notes are not embedded again (2.20.0) | holds |
-| `unguarded` | A flush writes every note that changed in memory, new vectors included | violated |
-| `guard-pass` | The background write-back changes only the vector, of a cell that still holds the same text | violated |
-| `guard-every-flush` | The same in every flush, for each note the user's call did not change itself | holds |
+| Constant | Rule |
+|---|---|
+| `OwnOnly` | A flush removes only notes this replica has read or written |
+| `OneFlush` | One flush of a map at a time, and a change made meanwhile is left to the next one |
+| `Reembed` | Notes with a vector of another embedding model are embedded again |
+| `VecOnly` | Of a note whose text did not change on this replica, a flush writes only the vector |
 
-Not modelled: a write that fails and is tried again, and a replica that serves an outdated copy.
+| `OwnOnly` | `OneFlush` | `Reembed` | `VecOnly` | Result |
+|---|---|---|---|---|
+| false | false | false | false | violated, also with one replica |
+| false | true | false | false | violated |
+| true | false | false | false | violated |
+| true | true | false | false | holds: the code |
+| true | true | true | false | violated |
+| true | true | true | true | holds |
 
-Run it with Java and `tla2tools.jar` from <https://github.com/tlaplus/tlaplus/releases>, about a minute:
+Not modelled: a write that fails and is tried again, a removed map, expiry, and a replica that serves an outdated
+copy. Until 2.20.2 the model took for granted that every replica had loaded the map and wrote it one flush at a
+time; the code did neither, and lost notes. An assumption of a model has to be checked against the code.
+
+Run it with Java and `tla2tools.jar` from <https://github.com/tlaplus/tlaplus/releases>, a few seconds:
 
 ```
 java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/NotesStore.cfg docs/tla/NotesStore.tla

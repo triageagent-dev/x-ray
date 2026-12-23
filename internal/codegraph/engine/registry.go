@@ -55,6 +55,9 @@ type projectEntry struct {
 	notesOnly   bool // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
 	storeBacked bool // the map lives in the registry's NotesStore, not in a snapshot file: flush writes rows
 	lastAccess  time.Time
+
+	writeMu sync.Mutex // held for a whole flush, taken before mu: two at once would undo each other
+	removed bool       // under writeMu: the map was dropped (RemoveNotesMap, ForgetMap), so nothing writes it again
 }
 
 // Registry holds every registered project and routes resolves to the right one.
@@ -523,8 +526,14 @@ func (r *Registry) ownerOf(abs string) *projectEntry {
 
 // flush rewrites an entry's snapshot from its current (possibly edited) in-memory
 // graph, so the on-disk copy stays fresh. Caller must NOT hold e.mu. No-op if the
-// entry is not loaded. Clears the dirty flag on success.
-func (r *Registry) flush(ctx context.Context, e *projectEntry) error {
+// entry is not loaded.
+//
+// One flush of an entry runs at a time, from reading its state to the end of the
+// write: an older state written after a newer one would drop what was saved in
+// between. The entry counts as clean from before its state is read, so a change
+// made during the write is left to the next flush, and is dirty again if the
+// write fails.
+func (r *Registry) flush(ctx context.Context, e *projectEntry) (err error) {
 	if !r.writable {
 		e.mu.RLock()
 		stored := e.storeBacked
@@ -533,17 +542,31 @@ func (r *Registry) flush(ctx context.Context, e *projectEntry) error {
 			return nil // read-only snapshot dir (e.g. OCI image volume): never write back
 		}
 	}
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 	e.mu.Lock()
 	if !e.loaded || e.ixr == nil || !e.dirty {
 		e.mu.Unlock()
 		return nil
 	}
+	if e.removed {
+		e.mu.Unlock()
+		return fmt.Errorf("map %q was removed", e.label)
+	}
+	e.dirty = false
 	ixr := e.ixr
 	label, path, wasEncrypted := e.label, e.snapshotPath, e.encrypted
 	stored := e.storeBacked
 	e.mu.Unlock()
+	defer func() {
+		if err != nil {
+			e.mu.Lock()
+			e.dirty = true
+			e.mu.Unlock()
+		}
+	}()
 	if stored {
-		return r.flushToStore(ctx, e)
+		return r.flushToStore(ctx, label, ixr)
 	}
 
 	// The write policy is SnapshotKeys.WriteRecipient: a map that arrived
@@ -568,7 +591,6 @@ func (r *Registry) flush(ctx context.Context, e *projectEntry) error {
 		return fmt.Errorf("write snapshot %s: %w", path, err)
 	}
 	e.mu.Lock()
-	e.dirty = false
 	e.encrypted = encrypted
 	// The header counts are what /status reports without loading; a worked
 	// copy that grew since registration would otherwise be reported at its

@@ -34,7 +34,9 @@ type NotesData struct {
 	Cache map[string][]float32
 }
 
-// NotesStore persists notes maps by label.
+// NotesStore persists notes maps by label. Sync makes the stored map that of d as
+// far as this process knows it: it removes only what it has read or written
+// before, since another replica may have stored more.
 type NotesStore interface {
 	// Labels lists the maps the store holds.
 	Labels(ctx context.Context) ([]string, error)
@@ -198,13 +200,8 @@ func (s *SQLiteNotes) Sync(ctx context.Context, label string, d NotesData) error
 	s.mu.Lock()
 	k := s.known[label]
 	s.mu.Unlock()
-	if k == nil { // first write for a label this process never loaded
-		if _, err := s.Load(ctx, label); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		k = s.known[label]
-		s.mu.Unlock()
+	if k == nil { // never loaded: what is stored is not this process's to remove
+		k = &notesKnown{}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
