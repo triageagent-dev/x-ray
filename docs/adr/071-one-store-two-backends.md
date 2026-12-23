@@ -169,7 +169,8 @@ This closes the open question of a model or dimension change (#184).
   that change by the note, without its vector, differing from what it last read or wrote. A note whose only
   change is its vector gets just the vector, its fingerprint and the cell's hash, by an update with the
   resource version it read, and only while the cell still holds the same note: a cell another replica
-  deleted or edited keeps what it holds, and no cell is created this way. A map this replica never loaded
+  deleted or edited keeps what it holds, and no cell is created this way. A write that meets another
+  replica's write of the same cell reads the cell again and applies the same rule. A map this replica never loaded
   deletes none of the cells it finds there. The rule holds in every write, `remember`, `forget` and the
   sweep included, since any of them carries the vectors a pass embedded and did not write yet. SQLite keeps
   vectors in rows of their own, keyed by text, so a new vector never touches a note there. Each cell is
@@ -182,11 +183,12 @@ This closes the open question of a model or dimension change (#184).
   `-embedding-model` (a GGUF swap in the sidecar) is not detected. Notes maps kept in snapshot files
   (`-writable` without a store) are not covered.
 - **Cost of the upgrade.** Vectors stored before this carry no fingerprint, so every replica embeds every
-  stored note once. A cell without a fingerprint keeps the hash older versions gave it, so a write that
-  leaves it unchanged does not rewrite it. During a rolling upgrade or a rollback, a write from an older replica rewrites that map's
-  cells without the annotation and with its own hash, and the newer replicas embed those notes once more.
-  Two replicas can write back the vector of the same cell at once; the second update conflicts and is
-  skipped, and both would write the same model's vector.
+  stored note once. The hash annotation covers the note and its vector, as in versions without fingerprints,
+  and not the fingerprint, so an older replica finds a newer cell unchanged during a rolling upgrade or a
+  rollback and leaves it. A note changed through an older replica loses the fingerprint, and a newer replica
+  embeds it once more when it loads. 2.22.0 and 2.22.1 had the fingerprint in the hash: their cells are taken
+  as up to date and get the new hash with their next change; until then a replica older than 2.22.0 still
+  writes them back.
 
 ### 2026-12-23 — One replica of a `serve-snapshots` that takes notes
 

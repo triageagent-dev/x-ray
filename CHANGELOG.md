@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Two replicas that write the same note cells at once no longer fail or skip a write (`-store cells`).** It happens while a pod is replaced (ADR-071).
+  - `remember` failed when another replica wrote the note's vector, or created the same note, at the same moment. It reads the cell again and writes (`TestRegistryOnCells_ARememberThatMeetsAVectorWriteIsStored`, `TestRegistryOnCells_ANoteTwoReplicasCreateAtOnceIsStored`).
+  - A new vector was skipped, and taken for written, when anything else in its cell changed meanwhile. The cell is read and checked again (`TestRegistryOnCells_AChangeBetweenTheReadAndTheWriteOfAVectorStands`).
+  - During an upgrade or a rollback, a replica older than 2.22.0 wrote its own copy of every note back over the newer cells. The hash on a cell is again the one those versions compute (`TestNotes_AnOlderVersionFindsACellWithAFingerprintUnchanged`). Cells written by 2.22.0 and 2.22.1 are not rewritten for it (`TestNotes_ACellOf2_22IsNotWrittenAgain`).
+
 ## [2.22.1] - 2026-12-23
 
 ### Added

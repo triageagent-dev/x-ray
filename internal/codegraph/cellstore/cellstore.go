@@ -74,11 +74,16 @@ type Notes struct {
 	known map[string]map[string]seenCell // map label → cell name → what this store last read or wrote there
 }
 
-// seenCell is what a Notes last read from a cell or wrote to it: the hash of
-// the whole cell, and the hash of the note alone, without its vector. Sync
-// tells a change of this replica's own (the note differs) from a vector
-// embedded again (only the vector differs) by the second.
-type seenCell struct{ hash, note string }
+// seenCell is what a Notes last read from a cell or wrote to it: the cellHash,
+// the vector's fingerprint, and the hash of the note alone, without its vector.
+// Sync tells a change of this replica's own (the note differs) from a vector
+// embedded again (only the vector or its fingerprint differs) by the last.
+type seenCell struct{ hash, fp, note string }
+
+// cellHash is a cell's annHash, over the note and its vector. The fingerprint is
+// not in it: a version older than fingerprints writes back, as is, every cell
+// whose hash is not this one, over what another replica changed there since.
+func cellHash(blob, vec []byte) string { return sum(string(blob) + "\x00" + string(vec)) }
 
 // NewNotes returns a notes store in namespace ns.
 func NewNotes(c client.Client, ns string) *Notes {
@@ -154,14 +159,14 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		}
 		rel := c.Annotations[annRel]
 		d.Files[rel] = res
-		note, err := noteSum(res)
+		blob, err := json.Marshal(res)
 		if err != nil {
 			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
 		}
-		known[c.Name] = seenCell{hash: c.Annotations[annHash], note: note}
+		seen := seenCell{hash: c.Annotations[annHash], fp: c.Annotations[annVecFP], note: sum(string(blob))}
+		var vb []byte
 		if v, ok := c.Spec.Data["vec"]; ok {
-			vb, err := base64.StdEncoding.DecodeString(v.Bytes)
-			if err != nil {
+			if vb, err = base64.StdEncoding.DecodeString(v.Bytes); err != nil {
 				return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
 			}
 			if text := noteText(res); text != "" {
@@ -169,6 +174,12 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 				d.Fingerprints[text] = c.Annotations[annVecFP]
 			}
 		}
+		// 2.22.0 and 2.22.1 had the fingerprint in the hash. Such a cell is up to
+		// date; without this the first write of the map would update every one.
+		if seen.fp != "" && seen.hash == sum(string(blob)+"\x00"+string(vb)+"\x00"+seen.fp) {
+			seen.hash = cellHash(blob, vb)
+		}
+		known[c.Name] = seen
 	}
 	n.mu.Lock()
 	n.known[label] = known
@@ -235,15 +246,12 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		if len(vec) > 0 {
 			fp = d.Fingerprints[text]
 		}
-		h := sum(string(blob) + "\x00" + string(encodeVec(vec)))
-		if fp != "" { // a cell without one keeps the hash older versions gave it
-			h = sum(string(blob) + "\x00" + string(encodeVec(vec)) + "\x00" + fp)
-		}
+		h := cellHash(blob, encodeVec(vec))
 		name := noteCellName(label, rel)
 		note := sum(string(blob))
 		next[name] = struct{}{}
 		seen, had := known[name]
-		if had && seen.hash == h {
+		if had && seen.hash == h && seen.fp == fp {
 			continue
 		}
 		if had && seen.note == note { // only the vector changed
@@ -253,7 +261,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 				if err := n.setVector(ctx, name, note, h, vec, fp); err != nil {
 					return fmt.Errorf("note %s/%s: %w", label, rel, err)
 				}
-				held[name] = seenCell{hash: h, note: note}
+				held[name] = seenCell{hash: h, fp: fp, note: note}
 				return nil
 			})
 			continue
@@ -282,7 +290,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		if err := n.upsert(ctx, cell); err != nil {
 			return err
 		}
-		held[name] = seenCell{hash: h, note: note}
+		held[name] = seenCell{hash: h, fp: fp, note: note}
 	}
 	for name := range known {
 		if _, ok := next[name]; !ok {
@@ -325,10 +333,16 @@ func (n *Notes) Delete(ctx context.Context, label string) error {
 
 // setVector writes a note's vector, its fingerprint and the cell's hash, and
 // nothing else, to the cell name, and only while the cell holds the note whose
-// hash is note. A cell that is gone, holds another note, or changed between
-// the read and the update (its resource version) is left as it is. It never
-// creates a cell.
+// hash is note. A cell that is gone or holds another note is left as it is; one
+// that changed between the read and the update (its resource version) is read
+// and checked again. It never creates a cell.
 func (n *Notes) setVector(ctx context.Context, name, note, h string, vec []float32, fp string) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		return n.trySetVector(ctx, name, note, h, vec, fp)
+	})
+}
+
+func (n *Notes) trySetVector(ctx context.Context, name, note, h string, vec []float32, fp string) error {
 	var cur mcell.MemoryCell
 	err := n.c.Get(ctx, client.ObjectKey{Namespace: n.ns, Name: name}, &cur)
 	if apierrors.IsNotFound(err) {
@@ -366,15 +380,15 @@ func (n *Notes) setVector(ctx context.Context, name, note, h string, vec []float
 	} else {
 		delete(cur.Spec.Data, "vec")
 	}
-	if err := n.c.Update(ctx, &cur); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
+	return client.IgnoreNotFound(n.c.Update(ctx, &cur))
 }
 
-// upsert creates the cell or replaces its labels, annotations and spec.
+// upsert creates the cell or replaces its labels, annotations and spec. When
+// another replica writes the cell between the read and the write, it reads again
+// and writes: a replica's own change is written as is.
 func (n *Notes) upsert(ctx context.Context, cell *mcell.MemoryCell) error {
-	return upsertCell(ctx, n.c, cell)
+	raced := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
+	return retry.OnError(retry.DefaultRetry, raced, func() error { return upsertCell(ctx, n.c, cell.DeepCopy()) })
 }
 
 func upsertCell(ctx context.Context, c client.Client, cell *mcell.MemoryCell) error {
