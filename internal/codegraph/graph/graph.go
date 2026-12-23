@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/sqlddl"
@@ -317,9 +319,13 @@ type GraphDump struct {
 
 // DumpNode is one node in a GraphDump — identity + placement, no body.
 type DumpNode struct {
-	QN    string `json:"qn"`
-	Repo  string `json:"repo,omitempty"`
-	Kind  string `json:"kind"`
+	QN   string `json:"qn"`
+	Repo string `json:"repo,omitempty"`
+	Kind string `json:"kind"`
+	// Group is the region the graph page draws the node in when its kind
+	// alone says too little: a note (kind Memory) is grouped by the type its
+	// writer gave it. Empty for every other node; the page then uses Kind.
+	Group string `json:"group,omitempty"`
 	Title string `json:"title"`
 	File  string `json:"file"`
 	Line  int    `json:"line"`
@@ -364,6 +370,7 @@ func (g *Graph) Dump() GraphDump {
 			QN:    n.QN,
 			Repo:  n.Repo,
 			Kind:  n.Kind,
+			Group: dumpGroup(n),
 			Title: DisplayTitle(n),
 			File:  n.FilePath,
 			Line:  n.LineStart,
@@ -621,4 +628,29 @@ func (g *Graph) NodesForFile(file string) []*Node {
 		}
 	}
 	return out
+}
+
+// dumpGroup is the region of a note on the graph page: attribute memory_kind
+// (pattern, fact, theory, question — written by alwayson's reflection) or,
+// without it, type (user, feedback, project, reference — ADR-070 — or any other
+// the writer chose). A type equal to a built-in kind (doc, file) is drawn in
+// that kind's region. Every note of a notes map
+// is kind Memory, so without a group the page draws one region. Only the dump
+// carries it: search, recall and the stored note keep kind Memory.
+func dumpGroup(n *Node) string {
+	if n.Kind != "Memory" {
+		return ""
+	}
+	for _, k := range []string{"memory_kind", "type"} {
+		v := strings.TrimSpace(strings.ReplaceAll(strings.ToLower(n.Attrs[k]), "_", " "))
+		if v == "" {
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(v)
+		if v = string(unicode.ToUpper(r)) + v[size:]; v == n.Kind {
+			return ""
+		}
+		return v
+	}
+	return ""
 }

@@ -401,13 +401,23 @@ function deriveCategory(kind) {
   for (let i = 0; i < DERIVED_COLORS.length && taken.has(step); i++) {
     step = (step + 1) % DERIVED_COLORS.length
   }
+  // The sector is picked the same way: a sector is two slots wide, so a slot
+  // next to a taken one would draw two kinds into one region (User and
+  // Reference hash to the same slot). Probe forward to a free pair.
+  const takenSlots = new Set([...derivedCategories.values()].map(c => c.slot))
+  const near = (a) => takenSlots.has(a) || takenSlots.has((a + 1) % 16) || takenSlots.has((a + 15) % 16)
+  let slot = h % 16
+  for (let i = 0; i < 16 && near(slot); i++) slot = (slot + 1) % 16
   const cat = {
-    id: "kind-" + kind.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    // Letters and digits of any script: a group named in Cyrillic ("Нотатка",
+    // "Рішення") would otherwise become "kind--" and share counts and labels.
+    id: "kind-" + kind.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-"),
     label: kind,
     color: DERIVED_COLORS[step],
     kind,
     tier: 0.72,
-    angle: ((h % 16) / 16) * TAU,
+    angle: (slot / 16) * TAU,
+    slot,
     derived: true,
     step,
   }
@@ -418,6 +428,11 @@ const categoryOf = (kind) => {
   if (!kind) return UNKNOWN_CATEGORY
   return CATEGORY_BY_KIND[kind] || derivedCategories.get(kind) || deriveCategory(kind)
 }
+// regionOf is the category a node is drawn in: its group when the server gave
+// one (a note's type in a notes map, see graph.DumpNode.Group), else its kind.
+// A search hit or a /node reply carries no group, so a loaded node's group is
+// looked up by qn. Filters keep reading kind.
+const regionOf = (n) => categoryOf(n.group || DUMP_GROUP.get(n.qn) || n.kind)
 // allCategories is the built-in list plus whatever kinds this map turned out to
 // carry — the HUD (which is the colour legend) iterates this, not CATEGORIES,
 // so a catalog's kinds get rows too.
@@ -497,7 +512,7 @@ function itemSeeds(nodes, width, height, parentOf) {
 
   const base = new Map()     // qn -> [x, y] for every node placed in its arc
   const place = (n) => {
-    const cat = categoryOf(n.kind)
+    const cat = regionOf(n)
     const v = lcg(hashStr(n.qn))          // angle draw
     const u = lcg(hashStr(n.qn + "#r"))   // radius draw — independently-hashed string
 
@@ -549,6 +564,9 @@ const EDGE_WEIGHT = { inherits: 0.32, implements: 0.30, calls: 0.20, imports: 0.
 
 // ── State ─────────────────────────────────────────────────────────────────────
 let DUMP = { nodes: [], edges: [] }
+// A search hit carries kind only; a hit on a loaded node takes its group from
+// here, so it is drawn in the same region as the node it points at.
+let DUMP_GROUP = new Map()
 let filter = "all"   // kept as the single, unrestricted kind filter: the All/Docs/Code toggle is gone, but every search path still asks what the filter is
 let searchQuery = ""
 let zoomB = null
@@ -595,7 +613,7 @@ function nodeMatchesQuery(n, q) {
 // degree is unknown for a node we haven't loaded locally, so it draws as an
 // unconnected point (0 synapses) rather than a guessed size.
 function hitToNode(h) {
-  return { qn: h.qn, title: h.title || "", kind: h.kind, file: h.file, line: h.line, repo: h.repo, degree: 0 }
+  return { qn: h.qn, title: h.title || "", kind: h.kind, group: DUMP_GROUP.get(h.qn), file: h.file, line: h.line, repo: h.repo, degree: 0 }
 }
 
 function build() {
@@ -625,12 +643,12 @@ function build() {
   // preview of it is actually drawn (Step 2 below).
   const catTotals = {}
   for (const n of filteredNodes) {
-    const k = categoryOf(n.kind).id
+    const k = regionOf(n).id
     catTotals[k] = (catTotals[k] || 0) + 1
   }
   const byCatFiltered = new Map()
   for (const n of filteredNodes) {
-    const k = categoryOf(n.kind).id
+    const k = regionOf(n).id
     if (!byCatFiltered.has(k)) byCatFiltered.set(k, [])
     byCatFiltered.get(k).push(n)
   }
@@ -674,7 +692,7 @@ function build() {
     const matchesByCat = new Map()
     for (const n of filteredNodes) {
       if (!nodeMatchesQuery(n, q)) continue
-      const k = categoryOf(n.kind).id
+      const k = regionOf(n).id
       if (!matchesByCat.has(k)) matchesByCat.set(k, [])
       matchesByCat.get(k).push(n)
     }
@@ -808,9 +826,9 @@ function build() {
     .data(drawnNodes)
     .join("path")
     .attr("d", (d, i) => voronoi.renderCell(i) || "")
-    .attr("fill", d => categoryOf(d.kind).color)
+    .attr("fill", d => regionOf(d).color)
     .attr("fill-opacity", 0.28)
-    .attr("data-cat", d => categoryOf(d.kind).id)
+    .attr("data-cat", d => regionOf(d).id)
     .attr("stroke", "rgba(255,255,255,0.22)")
     .attr("stroke-width", 1)
     .attr("cursor", "pointer")
@@ -845,7 +863,7 @@ function build() {
       cellSel.each(function (d) {
         const rank = serverHitRank.get(d.qn)
         if (rank === undefined) return
-        const color = categoryOf(d.kind).color
+        const color = regionOf(d).color
         const strength = Math.max(0.2, 1 - rank / 12)
         d3.select(this)
           .attr("stroke-width", 2 + strength * 2)
@@ -864,7 +882,7 @@ function build() {
   // well-defined "true total" for a match subset, so it falls back to the
   // drawn/matched count, same as the reference.
   const catGroups = {}
-  drawnNodes.forEach((n, i) => { (catGroups[categoryOf(n.kind).id] ??= { cat: categoryOf(n.kind), indices: [] }).indices.push(i) })
+  drawnNodes.forEach((n, i) => { (catGroups[regionOf(n).id] ??= { cat: regionOf(n), indices: [] }).indices.push(i) })
   const labelsG = zoomG.append("g")
   const byCategory = {}
   for (const { cat, indices } of Object.values(catGroups)) {
@@ -937,8 +955,8 @@ function build() {
   for (const e of drawnEdges) {
     const i = qnToIndex.get(e.source), j = qnToIndex.get(e.target)
     const [x1, y1] = points[i], [x2, y2] = points[j]
-    const colorI = categoryOf(drawnNodes[i].kind).color
-    const colorJ = categoryOf(drawnNodes[j].kind).color
+    const colorI = regionOf(drawnNodes[i]).color
+    const colorJ = regionOf(drawnNodes[j]).color
     const gradId = `syn-${i}-${j}`
     const grad = defs.append("linearGradient").attr("id", gradId)
       .attr("x1", x1).attr("y1", y1).attr("x2", x2).attr("y2", y2).attr("gradientUnits", "userSpaceOnUse")
@@ -961,8 +979,8 @@ function build() {
     .join("circle")
     .attr("cx", (d, i) => points[i][0]).attr("cy", (d, i) => points[i][1])
     .attr("r", d => nodeRadius(d.degree))
-    .attr("fill", d => categoryOf(d.kind).color).attr("fill-opacity", 0.35)
-    .attr("stroke", d => categoryOf(d.kind).color).attr("stroke-width", 1.5)
+    .attr("fill", d => regionOf(d).color).attr("fill-opacity", 0.35)
+    .attr("stroke", d => regionOf(d).color).attr("stroke-width", 1.5)
 
   window.__dotSel = dotSel
   window.__cellSel = cellSel
@@ -983,7 +1001,7 @@ function showTip(ev, d) {
   // (#hud is pointer-events:none, so the hover lands on the graph beneath it).
   // Suppress the hint there rather than letting it cover the magnified rows.
   if (lensActive()) { hideTip(); return }
-  const cat = categoryOf(d.kind)
+  const cat = regionOf(d)
   tipEl.style.display = "block"
   moveTip(ev)
   tipEl.innerHTML =
@@ -1394,12 +1412,21 @@ function updatePinVisibility(el) {
   pinBtn.style.display = alreadyPinned ? "none" : ""
 }
 
+// accentPanel colours a panel and names its region. A pinned panel restored
+// before the graph loads must not derive a category ("Memory" for a note whose
+// group is not known yet): that would take a colour step from the map's own
+// regions. It is repainted once the graph is loaded (reload).
+function accentPanel(el, n) {
+  const k = n.group || DUMP_GROUP.get(n.qn) || n.kind
+  const cat = DUMP?.nodes?.length ? regionOf(n) : (k && (CATEGORY_BY_KIND[k] || derivedCategories.get(k))) || UNKNOWN_CATEGORY
+  el.style.setProperty("--accent", cat.color)
+  el.querySelector(".cat").textContent = cat.label.toUpperCase()
+}
+
 // paintPanel fills a panel's header + body from a loaded node (same fields the
 // old .ctx drawer rendered: title, file:line, kind, content, relations).
 function paintPanel(el, d) {
-  const cat = categoryOf(d.kind)
-  el.style.setProperty("--accent", cat.color)
-  el.querySelector(".cat").textContent = cat.label.toUpperCase()
+  accentPanel(el, d)
   el.querySelector(".mini-title").textContent = d.title || d.qn
 
   const isDoc = DOC_KINDS.has(d.kind)
@@ -1793,7 +1820,7 @@ function flashRegions(qns, kinds) {
   const drawn = window.__drawnNodes || []
   qns.forEach((qn, i) => {
     const node = drawn.find(n => n.qn === qn)
-    const kind = node ? node.kind : (kinds && i < kinds.length ? kinds[i] : null)
+    const kind = node ? (node.group || DUMP_GROUP.get(qn) || node.kind) : (DUMP_GROUP.get(qn) || (kinds && i < kinds.length ? kinds[i] : null))
     if (kind) cats.add(categoryOf(kind).id)
   })
   if (!cats.size) return
@@ -1805,7 +1832,7 @@ function flashRegions(qns, kinds) {
   const delay = reduce ? 4000 : 0
 
   cells.filter(d => direct.has(d.qn)).each(function (d) {
-    const color = categoryOf(d.kind).color
+    const color = regionOf(d).color
     d3.select(this).interrupt()
       .attr("fill-opacity", DIRECT_FLASH_OPACITY)
       .attr("stroke-width", 3)
@@ -1816,8 +1843,8 @@ function flashRegions(qns, kinds) {
       .style("filter", null)
   })
 
-  cells.filter(d => !direct.has(d.qn) && cats.has(categoryOf(d.kind).id)).each(function (d) {
-    const color = categoryOf(d.kind).color
+  cells.filter(d => !direct.has(d.qn) && cats.has(regionOf(d).id)).each(function (d) {
+    const color = regionOf(d).color
     d3.select(this).interrupt()
       .attr("fill-opacity", REGION_FLASH_OPACITY)
       .style("filter", `drop-shadow(0 0 12px ${color})`)
@@ -1832,7 +1859,7 @@ function flashRegions(qns, kinds) {
   const dots = window.__dotSel
   if (dots) {
     dots.filter(d => direct.has(d.qn)).each(function (d) {
-      const color = categoryOf(d.kind).color
+      const color = regionOf(d).color
       d3.select(this).interrupt()
         .attr("fill-opacity", 1).attr("stroke-width", 3)
         .attr("r", nodeRadius(d.degree) * 2.1)
@@ -1842,7 +1869,7 @@ function flashRegions(qns, kinds) {
         .attr("r", nodeRadius(d.degree))
         .style("filter", null)
     })
-    dots.filter(d => !direct.has(d.qn) && cats.has(categoryOf(d.kind).id)).each(function (d) {
+    dots.filter(d => !direct.has(d.qn) && cats.has(regionOf(d).id)).each(function (d) {
       d3.select(this).interrupt()
         .attr("fill-opacity", 0.8).attr("stroke-width", 2)
         .transition().delay(delay).duration(dur).ease(d3.easeCubicOut)
@@ -1899,6 +1926,8 @@ async function reload() {
   statusEl.textContent = "Loading graph…"; statusEl.style.display = ""
   try {
     DUMP = await loadGraph()
+    DUMP_GROUP = new Map((DUMP?.nodes || []).filter(n => n.group).map(n => [n.qn, n.group]))
+    derivedCategories.clear()  // sectors and colours are probed per map: a previous map must not hold them
     if (!DUMP || !Array.isArray(DUMP.nodes) || DUMP.nodes.length === 0) {
       statusEl.textContent = "This graph is empty — nothing indexed yet."
       statusEl.style.display = ""
@@ -1908,6 +1937,7 @@ async function reload() {
     }
     statusEl.style.display = "none"
     build()
+    for (const p of pinnedPanels.values()) accentPanel(p.el, p)  // regions are known now
   } catch (e) {
     statusEl.textContent = "Failed to load graph: " + e.message
     statusEl.style.display = ""
