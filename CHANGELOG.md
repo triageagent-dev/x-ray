@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+- **The chart refuses more than one replica of an `xray graph serve-snapshots` that takes notes.** The notes live in one process, so a second replica served old ones. An installation with `replicaCount` above 1 and `-store`, `-store-path` or `-writable` has to set it to 1 before it updates. The memory server is not affected (ADR-071, #125, #128, #156).
+- **`remember`, `recall` and `forget` on the plain `/mcp` of a server with a store say that every agent reads those notes.** They called them "your own", and `remember` ignored a `project` or a `name`. Once the server has a tenant it refuses both, since a memory of a project belongs to a tenant (`/mcp/t/<tenant>`) (`TestPlainRemember_WithTenantsSaysItIsShared`, #127).
+- ADR-069 says that the right to write MemoryCells in the server's namespace is that of an admin (#126).
+
 ## [2.20.3] - 2026-12-23
 
 ### Fixed

@@ -1,3 +1,6 @@
+# More than one for the memory server, or for an `xray graph` server that takes no
+# notes: with -store, -store-path or -writable the chart refuses it (ADR-071).
+# The sign-ins at /login of an `xray graph` server stay on one pod in any case.
 replicaCount: 1
 
 # Extra volumes and mounts for the xray container, rendered as given. They carry

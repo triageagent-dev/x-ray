@@ -518,3 +518,57 @@ func TestTenantRouter_OpenModeServesByPathAndUnknownIs404(t *testing.T) {
 		}
 	}
 }
+
+// The plain endpoint of a server with a store: its notes are read by every agent,
+// and the tools say so. Once there is a tenant, remember does not take there what
+// belongs to one.
+func TestPlainRemember_WithTenantsSaysItIsShared(t *testing.T) {
+	for name, tc := range map[string]struct {
+		shared          func() bool
+		says, takesName bool
+	}{
+		"no store":         {nil, false, true},
+		"store, no tenant": {func() bool { return false }, true, true},
+		"store, a tenant":  {func() bool { return true }, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := engine.NewRegistry(hashEmbedder{dims: 16}, engine.EmbedFingerprint{Model: "hash", Dims: 16, MaxInputChars: 8192}, 1, 0, true, zerolog.Nop())
+			reg.SetSnapshotDir(t.TempDir())
+			srv := httptest.NewServer(mcpserver.NewReadOnly(mcpserver.Deps{Resolver: reg, Logger: zerolog.Nop(), Memory: reg, MemoryMap: "session", SharedNotes: tc.shared}))
+			defer srv.Close()
+			c := &mcpClient{t: t, url: srv.URL}
+			if code := c.init(); code != 200 {
+				t.Fatalf("init: %d", code)
+			}
+			c.n++
+			_, raw := c.post(map[string]any{"jsonrpc": "2.0", "id": c.n, "method": "tools/list"})
+			var list struct {
+				Result struct {
+					Tools []struct{ Name, Description string }
+				}
+			}
+			if err := json.Unmarshal(raw, &list); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range list.Result.Tools {
+				if tool.Name != "remember" && tool.Name != "recall" && tool.Name != "forget" {
+					continue
+				}
+				if own := strings.Contains(strings.ToLower(tool.Description), "your own notes"); own == tc.says {
+					t.Errorf("%s calls the notes the caller's own: %v", tool.Name, own)
+				}
+			}
+			out, isErr := c.call("remember", map[string]any{"text": "for one team", "project": "lab", "name": "plan"})
+			if isErr == tc.takesName {
+				t.Errorf("a project memory: error %v, %s", isErr, out)
+			}
+			out, isErr = c.call("remember", map[string]any{"text": "for everyone"})
+			if isErr || strings.Contains(out, "every agent of this server can read") != tc.says {
+				t.Errorf("a note: error %v, %s", isErr, out)
+			}
+			if out, _ = c.call("recall", nil); strings.Contains(out, "for one team") != tc.takesName {
+				t.Errorf("recall: %s", out)
+			}
+		})
+	}
+}

@@ -39,12 +39,20 @@ const memoryKind = "Memory"
 // agent-notes map and the default lifetime, which are configuration, not
 // constants.
 func rememberDesc(d Deps) string {
-	return fmt.Sprintf("Write one note into your own notes (the %q map) so a later conversation can recall it: what the user told you, asked, decided, a preference, where the call ended. The note is embedded at once and persisted. Read notes back with recall — it lists the newest first, or ranks them by a query. Keep a note to one or two sentences that will make sense out of context; name people, maps and symbols in full. A note ABOUT a person or record that a map holds (a student, a service) must carry about=<the record's title or handle> in attrs, e.g. attrs=about=octocat42, so recall with that handle as the query returns it beside the map's own result; such a note supplements the record and never replaces it — the map stays the source of the facts. A note expires after the server default of %s unless ttl says otherwise (ttl=30d, ttl=never); forget removes one early by the qn this call returns.", d.MemoryMap, FormatTTL(d.memoryTTL()))
+	where := fmt.Sprintf("Write one note into your own notes (the %q map) so a later conversation can recall it: what the user told you, asked, decided, a preference, where the call ended.", d.MemoryMap)
+	if d.SharedNotes != nil {
+		where = fmt.Sprintf("Write one note into the shared notes (the %q map), which EVERY agent of this server can read, whatever its tenant: something all of them should know. What belongs to one user, project or tenant goes to that tenant's own endpoint, /mcp/t/<tenant>.", d.MemoryMap)
+	}
+	return fmt.Sprintf("%s The note is embedded at once and persisted. Read notes back with recall — it lists the newest first, or ranks them by a query. Keep a note to one or two sentences that will make sense out of context; name people, maps and symbols in full. A note ABOUT a person or record that a map holds (a student, a service) must carry about=<the record's title or handle> in attrs, e.g. attrs=about=octocat42, so recall with that handle as the query returns it beside the map's own result; such a note supplements the record and never replaces it — the map stays the source of the facts. A note expires after the server default of %s unless ttl says otherwise (ttl=30d, ttl=never); forget removes one early by the qn this call returns.", where, FormatTTL(d.memoryTTL()))
 }
 
 // forgetDesc is the forget tool's description.
 func forgetDesc(d Deps) string {
-	return fmt.Sprintf("Remove one of your own notes from the %q map by its qualified name — the qn remember returned, or the one each note carries in a recall reply. Only a Memory node in the notes map can be forgotten; a code or catalog node is refused. Use it for a note that was wrong, superseded, or that the user asked you to drop; notes also expire on their own after their ttl.", d.MemoryMap)
+	whose := "one of your own notes"
+	if d.SharedNotes != nil {
+		whose = "one note, for every agent that reads it,"
+	}
+	return fmt.Sprintf("Remove %s from the %q map by its qualified name — the qn remember returned, or the one each note carries in a recall reply. Only a Memory node in the notes map can be forgotten; a code or catalog node is refused. Use it for a note that was wrong, superseded, or that the user asked you to drop; notes also expire on their own after their ttl.", whose, d.MemoryMap)
 }
 
 // memoryTTL is the default lifetime the description states: Deps.MemoryTTL
@@ -78,6 +86,9 @@ func registerRemember(s *server.MCPServer, d Deps) {
 		mcp.WithString("ttl", mcp.Description("Optional lifetime: a duration such as 7d, 24h or 90m, or never. Omitted means the server default; after it the note is swept out of the map.")),
 	), logged(d, "remember", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
+		if d.SharedNotes != nil && d.SharedNotes() && (argStr(args, "project") != "" || argStr(args, "name") != "") {
+			return mcp.NewToolResultError(fmt.Sprintf("not saved: a memory with a project or a name belongs to a tenant, and the notes here (%q) are read by every tenant; save it at /mcp/t/<tenant>, or leave both out to save a shared note", d.MemoryMap)), nil
+		}
 		attrs, err := parseAttrs(argStr(args, "attrs"))
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
@@ -89,6 +100,9 @@ func registerRemember(s *server.MCPServer, d Deps) {
 		out, err := remember(ctx, d, argStr(args, "text"), argStr(args, "title"), attrs, ttl)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if d.SharedNotes != nil {
+			out["shared"] = "every agent of this server can read this note, whatever its tenant"
 		}
 		return jsonResult(out)
 	}))

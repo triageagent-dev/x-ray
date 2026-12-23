@@ -121,6 +121,10 @@ Tenants and agents are records, changed while the server runs through the admin 
 
 On a tenant path `remember` with `project` and `name` saves a Claude Code memory and replaces it on a second save; with neither it saves a free note, as on the plain `/mcp`. Agents that share a tenant share its memory; an agent in another tenant cannot see it.
 
+With tenants, a note saved on the plain `/mcp` goes to the shared notes map, which every tenant reads. The tools there say so, and `remember` refuses a `project` or a `name` once there is a tenant.
+
+Run one replica of a server that takes notes (a store, or `-writable`), and update it with the `Recreate` strategy. It answers from the copy of the notes it read at start and keeps the UI's sign-ins in memory, so a second one serves old notes and sends people back to `/login`; the chart refuses `replicaCount` above 1. The memory server (`xray serve`) does run in several replicas (ADR-068).
+
 In a cluster, `charts/xray/examples/values-snapshots-cells.yaml` runs this server in auth mode, internal only, with the embedder sidecar; read the first admin's token from the pod's log after the first start.
 
 ## Command line

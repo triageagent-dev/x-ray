@@ -184,3 +184,9 @@ jobs:
             exit 1
           fi
         done
+        # With a store the notes live in one process: one replica renders, two do not.
+        helm template xray charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml > /dev/null
+        if helm template xray charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml --set replicaCount=2 > /dev/null 2>&1; then
+          echo 'two replicas of serve-snapshots with a store must not render' >&2
+          exit 1
+        fi
