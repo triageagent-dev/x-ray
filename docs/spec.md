@@ -81,8 +81,8 @@ spec:
 | operational_pattern | Recurring behaviour worth remembering | none |
 | active_concern | Open problems being tracked | none |
 | watch_item | Things to keep an eye on | none |
-| hypothesis | Unconfirmed explanations | none |
-| unknown | Known gaps | none |
+| hypothesis | Unconfirmed explanations | 1 day |
+| unknown | Known gaps | 7 days |
 | event | Something that happened at a time; carries `eventDate` | 30 days |
 | recent_change | Releases and changes | 90 days |
 | note | Free notes | 90 days |
