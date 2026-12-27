@@ -124,6 +124,11 @@ func main() {
 		googleClientID            string
 		googleClientSecret        string
 		googleDomain              string
+		oidcIssuer                string
+		oidcClientID              string
+		oidcClientSecret          string
+		oidcGroup                 string
+		oidcGroupsClaim           string
 		accessUsers               string
 		accessAdmins              string
 		dev                       bool
@@ -200,11 +205,16 @@ func main() {
 	flag.StringVar(&googleClientID, "google-client-id", "", "Google OAuth client ID")
 	flag.StringVar(&googleClientSecret, "google-client-secret", "", "Google OAuth client secret")
 	flag.StringVar(&googleDomain, "google-domain", "", "Required Google Workspace domain (the ID token's hd claim) for access")
-	flag.StringVar(&accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
+	flag.StringVar(&oidcIssuer, "oidc-issuer", "", "OIDC issuer URL (Authentik, Keycloak, Dex, …); endpoints come from discovery")
+	flag.StringVar(&oidcClientID, "oidc-client-id", "", "OIDC client ID")
+	flag.StringVar(&oidcClientSecret, "oidc-client-secret", "", "OIDC client secret")
+	flag.StringVar(&oidcGroup, "oidc-group", "", "Required OIDC group for access (the ID token's groups claim)")
+	flag.StringVar(&oidcGroupsClaim, "oidc-groups-claim", "", "ID token claim that holds group names (default groups)")
+	flag.StringVar(&accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>, oidc:<sub>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
 	flag.StringVar(&accessAdmins, "access-admins", "", "Comma-separated principals, in the same forms as --access-users except google:*@<domain>, granted the admin interface (MCP token, voice writes); they may also sign in")
 	flag.BoolVar(&webUI, "ui", true, "Serve the embedded web UI at / (when this binary was built with one)")
 	flag.BoolVar(&dev, "dev", false, "Dev mode: disable auth requirement and allow all CORS origins")
-	flag.BoolVar(&allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id) or any Google account (no --google-domain) sign in. Without it the server refuses to start with a provider and no restriction")
+	flag.BoolVar(&allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id), any Google account (no --google-domain) or any OIDC account (no --oidc-group) sign in. Without it the server refuses to start with a provider and no restriction")
 	flag.BoolVar(&mcpOAuth, "mcp-oauth", false, "Enable the co-located OAuth 2.1 authorization server for MCP (RFC 9728 discovery + /authorize + /token, mounted on the main server)")
 	flag.StringVar(&mcpResourceURL, "mcp-resource-url", "", "MCP resource URL advertised in OAuth metadata (default: <public-url>/mcp)")
 	flag.DurationVar(&mcpTokenTTL, "mcp-token-ttl", 15*time.Minute, "Lifetime of issued MCP access tokens")
@@ -242,6 +252,14 @@ func main() {
 	envDefault(&googleClientID, "GOOGLE_CLIENT_ID")
 	envDefault(&googleClientSecret, "GOOGLE_CLIENT_SECRET")
 	envDefault(&googleDomain, "GOOGLE_DOMAIN")
+	envDefault(&oidcIssuer, "OIDC_ISSUER")
+	envDefault(&oidcClientID, "OIDC_CLIENT_ID")
+	envDefault(&oidcClientSecret, "OIDC_CLIENT_SECRET")
+	envDefault(&oidcGroup, "OIDC_GROUP")
+	envDefault(&oidcGroupsClaim, "OIDC_GROUPS_CLAIM")
+	if oidcGroupsClaim == "" {
+		oidcGroupsClaim = "groups"
+	}
 	envDefault(&accessUsers, "ACCESS_USERS")
 	envDefault(&accessAdmins, "ACCESS_ADMINS")
 
@@ -272,8 +290,8 @@ func main() {
 
 	// Production safety checks — fatal unless --dev is set.
 	if !dev {
-		if githubClientID == "" && azureClientID == "" && googleClientID == "" {
-			log.Fatal().Msg("no OAuth provider configured — set --github-client-id, --azure-client-id or --google-client-id, or pass --dev for local development")
+		if githubClientID == "" && azureClientID == "" && googleClientID == "" && oidcClientID == "" {
+			log.Fatal().Msg("no OAuth provider configured — set --github-client-id, --azure-client-id, --google-client-id or --oidc-client-id, or pass --dev for local development")
 		}
 		if mcpAddr != "" && mcpTokenSecret == "" {
 			log.Fatal().Msg("--mcp-address requires --mcp-token-secret in production — pass --dev to skip")
@@ -288,8 +306,8 @@ func main() {
 	// --dev means sign-in is off. Together with a provider the server would run two
 	// authorisation models at once (MCP and CORS follow the flag, the API follows
 	// the provider), so the combination is refused.
-	if dev && (githubClientID != "" || azureClientID != "" || googleClientID != "") {
-		log.Fatal().Msg("--dev turns sign-in off and cannot be combined with --github-client-id, --azure-client-id or --google-client-id")
+	if dev && (githubClientID != "" || azureClientID != "" || googleClientID != "" || oidcClientID != "") {
+		log.Fatal().Msg("--dev turns sign-in off and cannot be combined with --github-client-id, --azure-client-id, --google-client-id or --oidc-client-id")
 	}
 	if err := checkStaticClientFlags(mcpOAuth, mcpStaticClientID, mcpStaticClientRedirects); err != nil {
 		log.Fatal().Err(err).Msg("invalid --mcp-static-client-id / --mcp-static-client-redirect-uris")
@@ -316,7 +334,7 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("--access-users / --access-admins")
 	}
-	if err := accessGrants.RequireProviders(googleClientID != "", githubClientID != "", azureClientID != ""); err != nil {
+	if err := accessGrants.RequireProviders(googleClientID != "", githubClientID != "", azureClientID != "", oidcClientID != ""); err != nil {
 		log.Fatal().Err(err).Msg("--access-users / --access-admins")
 	}
 	if nu, na := accessGrants.Counts(); nu+na > 0 {
@@ -328,6 +346,17 @@ func main() {
 			log.Fatal().Msg("google sign-in needs --google-domain (any Google account would otherwise get a session); pass --allow-any-user to admit everyone")
 		}
 		log.Warn().Msg("google OAuth without --google-domain: any Google user can log in (--allow-any-user)")
+	}
+	if oidcClientID != "" {
+		if oidcIssuer == "" || oidcClientSecret == "" {
+			log.Fatal().Msg("OIDC sign-in needs --oidc-issuer and --oidc-client-secret")
+		}
+		if oidcGroup == "" {
+			if !allowAnyUser {
+				log.Fatal().Msg("OIDC sign-in needs --oidc-group (any account of that issuer would otherwise get a session); pass --allow-any-user to admit everyone")
+			}
+			log.Warn().Msg("OIDC without --oidc-group: any account of the issuer can log in (--allow-any-user)")
+		}
 	}
 
 	otelToken := &observability.BearerToken{}
@@ -547,7 +576,7 @@ func main() {
 			// out despite a valid row in the CR. The flush callback only marks stats
 			// dirty; the actual CR write needs the writer wired below, which happens
 			// before any flush can fire. See ADR-047.
-			if key := sessionHMACKey(githubClientSecret, azureClientSecret, googleClientSecret); key != nil {
+			if key := sessionHMACKey(githubClientSecret, azureClientSecret, googleClientSecret, oidcClientSecret); key != nil {
 				xray.SetSessionPersistence(key, memory.FlushStats)
 				logger.Info().Msg("session persistence enabled — logins survive restart, shared across replicas")
 			} else {
@@ -670,6 +699,15 @@ func main() {
 			PublicURL:         publicURL,
 			UICallbackOrigins: uiOrigins,
 		}),
+		xray.WithOIDCOAuth(xray.OIDCOAuthConfig{
+			Issuer:            oidcIssuer,
+			ClientID:          oidcClientID,
+			ClientSecret:      oidcClientSecret,
+			Group:             oidcGroup,
+			GroupsClaim:       oidcGroupsClaim,
+			PublicURL:         publicURL,
+			UICallbackOrigins: uiOrigins,
+		}),
 		xray.WithBasePath(xray.BasePath(publicURL)))
 	if meshInst != nil {
 		srv.JoinMesh(meshInst, meshSelf) // a sign-in may complete on any replica
@@ -711,7 +749,7 @@ func main() {
 		// session HMAC key (ADR-050), so every replica converges on one key and
 		// cross-replica token validation works. nil seed (no secret) ⇒ random
 		// per-process key, single-replica only.
-		mcpSeed := xray.MCPSigningSeed(githubClientSecret, azureClientSecret, googleClientSecret)
+		mcpSeed := xray.MCPSigningSeed(githubClientSecret, azureClientSecret, googleClientSecret, oidcClientSecret)
 		mcpAuth, err := xray.NewMCPAuthorizer(issuer, resourceURL, mcpTokenTTL, dev, nil, mcpSeed, logger)
 		if err != nil {
 			log.Fatal().Err(err).Msg("MCP authorizer init failed")

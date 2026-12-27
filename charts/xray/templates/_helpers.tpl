@@ -124,6 +124,23 @@ xray container env, generated from values.
       key: GOOGLE_DOMAIN
       optional: true
 {{- end }}
+{{- if .Values.oidc.secretName }}
+- name: OIDC_CLIENT_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.oidc.secretName }}
+      key: OIDC_CLIENT_ID
+- name: OIDC_CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.oidc.secretName }}
+      key: OIDC_CLIENT_SECRET
+- name: OIDC_ISSUER
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.oidc.secretName }}
+      key: OIDC_ISSUER
+{{- end }}
 {{- if .Values.embedding.secretName }}
 - name: EMBEDDING_API_KEY
   valueFrom:

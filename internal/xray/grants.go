@@ -26,7 +26,7 @@ var grants AccessGrants
 // SetAccessGrants installs the grants. Call before serving.
 func SetAccessGrants(g AccessGrants) { grants = g }
 
-const principalForms = "google:<address>, google:*@<domain>, github:<numeric user id>, azure:<object id>"
+const principalForms = "google:<address>, google:*@<domain>, github:<numeric user id>, azure:<object id>, oidc:<sub>"
 
 var azureOID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -34,8 +34,9 @@ var azureOID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 // be in the Workspace domain (--google-domain): sign-in then admits only that
 // domain's managed accounts (the hd claim), whereas a consumer Google account can
 // carry a verified address on any domain and would match a list without that
-// check. GitHub and Entra principals are the numeric id and the object id, the
-// same ids the session carries: a login or UPN can be renamed and re-registered.
+// check. GitHub, Entra and OIDC principals are the numeric id, the object id
+// and the subject, the same ids the session carries: a login, UPN or username
+// can be renamed and re-registered.
 func NewAccessGrants(users, admins, domain string) (AccessGrants, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	u, err := parsePrincipals(users, domain, true)
@@ -106,6 +107,10 @@ func parsePrincipal(e, domain string, wildcard bool) (string, error) {
 		if !azureOID.MatchString(id) {
 			return "", fmt.Errorf("%q is not an Entra object id (a GUID); use one of %s", e, principalForms)
 		}
+	case "oidc":
+		if id == "" {
+			return "", fmt.Errorf("%q is not an OIDC subject; use one of %s", e, principalForms)
+		}
 	default:
 		return "", fmt.Errorf("%q has no known provider prefix; use one of %s", e, principalForms)
 	}
@@ -114,8 +119,8 @@ func parsePrincipal(e, domain string, wildcard bool) (string, error) {
 
 // RequireProviders fails when a principal names a provider that is not
 // configured, so a grant can never sit unused behind a missing sign-in.
-func (g AccessGrants) RequireProviders(google, github, azure bool) error {
-	configured := map[string]bool{"google": google, "github": github, "azure": azure}
+func (g AccessGrants) RequireProviders(google, github, azure, oidc bool) error {
+	configured := map[string]bool{"google": google, "github": github, "azure": azure, "oidc": oidc}
 	for _, p := range slices.Concat(g.users, g.admins) {
 		provider, _, _ := strings.Cut(p, ":")
 		if !configured[provider] {

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Generic OpenID Connect sign-in (ADR-074).** `--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret` and `--oidc-group` (or `OIDC_*`, chart `oidc.secretName`). Authentik, Keycloak, Dex and similar issuers work through discovery. Only accounts in that group get a session: the check is on the ID token's groups claim (`--oidc-groups-claim`, default `groups`). The ID token signature is verified against the issuer JWKS. The session id is `oidc:<sub>`. Without `--oidc-group` the server refuses to start unless `--allow-any-user`. `--access-users` and `--access-admins` take `oidc:<sub>`. Existing deployments derive the same session and MCP signing keys.
+
 ## [2.24.0] - 2026-12-27
 
 ### Added

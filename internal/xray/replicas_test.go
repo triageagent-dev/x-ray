@@ -443,7 +443,7 @@ func TestReplicas_AForgedAuthorizationCodeIsDropped(t *testing.T) {
 // against the token endpoint at tokenURL.
 func googleReplica(mm *mesh.Mesh, self, tokenURL string) *googleAuth {
 	g := newTestGoogleAuth(tokenURL)
-	joinLoginMesh(mm, self, zerolog.Nop(), g, newGitHubAuth(GitHubOAuthConfig{}), newAzureAuth(AzureOAuthConfig{}))
+	joinLoginMesh(mm, self, zerolog.Nop(), g, newGitHubAuth(GitHubOAuthConfig{}), newAzureAuth(AzureOAuthConfig{}), newOIDCAuth(OIDCOAuthConfig{}))
 	return g
 }
 

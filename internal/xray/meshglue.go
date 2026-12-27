@@ -230,11 +230,11 @@ type loginClaimReply struct {
 // provider's callback may reach any replica, which asks the one the state names.
 // Call before the mesh starts.
 func (s *Server) JoinMesh(mm *mesh.Mesh, self string) {
-	joinLoginMesh(mm, self, s.logger, s.google, s.github, s.azure)
+	joinLoginMesh(mm, self, s.logger, s.google, s.github, s.azure, s.oidc)
 }
 
-func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleAuth, gh *githubAuth, az *azureAuth) {
-	consume := map[string]func(string) (loginState, bool){"google": g.consumeState, "github": gh.consumeState, "entra": az.consumeState}
+func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleAuth, gh *githubAuth, az *azureAuth, oidc *oidcAuth) {
+	consume := map[string]func(string) (loginState, bool){"google": g.consumeState, "github": gh.consumeState, "entra": az.consumeState, "oidc": oidc.consumeState}
 	mm.HandleRequest(frameLoginClaim, func(_ string, data json.RawMessage) any {
 		var c loginClaim
 		if json.Unmarshal(data, &c) != nil || consume[c.Provider] == nil {
@@ -260,4 +260,5 @@ func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleA
 	g.self, g.claim = self, claim("google")
 	gh.self, gh.claim = self, claim("github")
 	az.self, az.claim = self, claim("entra")
+	oidc.self, oidc.claim = self, claim("oidc")
 }

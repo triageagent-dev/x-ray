@@ -6,7 +6,7 @@
 
 **X-Ray** is an agentic memory substrate for local and Kubernetes-native use, written in Go. It keeps authored memory (typed items, `MemoryCell` objects in a cluster) and derived memory (a code graph, `xray graph`), and searches both by keyword and by meaning (exact cosine). The binary has two servers:
 
-- **`xray serve`, the memory server** (`cmd/xray/main.go`, `internal/xray/`): MCP, REST `/v1`, server-sent events and Gemini Live voice, with GitHub, Entra or Google sign-in and OAuth 2.1 for MCP. The Helm chart runs it by default.
+- **`xray serve`, the memory server** (`cmd/xray/main.go`, `internal/xray/`): MCP, REST `/v1`, server-sent events and Gemini Live voice, with GitHub, Entra, Google or OIDC sign-in and OAuth 2.1 for MCP. The Helm chart runs it by default.
 - **`xray graph serve-snapshots`, the tenant memory server** (`cmd/xray/graph_servesnapshots.go`, `internal/codegraph/`): code maps plus one private memory per tenant (`mem.<tenant>` at `/mcp/t/<tenant>`), with notes, tenants and agents in SQLite (`-store-path`) or `MemoryCell`s (`-store cells`). Locally on loopback the path names the tenant and no token is asked; with `-require-token` every route needs an agent token (only its hash is stored) and a browser signs in at `/login` (ADR-069, ADR-070, ADR-071). No voice, no REST, no OAuth.
 
 It also ships as Go packages (`pkg/memory`, `pkg/codegraph`, `pkg/memstore`, `pkg/xray`), so the docs cover three ways to run it: locally, on Kubernetes, and as a Go package.
@@ -75,7 +75,7 @@ xray/
 - CORS enabled for all origins
 
 **Session Lifecycle**
-1. **OAuth Login** → `/v1/auth/github`, `/v1/auth/entra` or `/v1/auth/google` → session cookie (24h expiry)
+1. **OAuth Login** → `/v1/auth/github`, `/v1/auth/entra`, `/v1/auth/google` or `/v1/auth/oidc` → session cookie (24h expiry)
 2. **Voice** → `GET /v1/voice` (WebSocket upgrade) → Gemini Live bidirectional audio session
 
 Session carriers (all resolved by one function, `sessionFromRequest` in `auth.go`): the `xray_session` cookie (same-origin browser), `Authorization: Bearer <token>` (MCP clients, and a UI on another origin), and `Sec-WebSocket-Protocol: bearer, <token>` — read **only** on an upgrade request, because a browser cannot set headers on a WebSocket handshake and `/v1/voice` would otherwise be unreachable for a bearer-authenticated UI. A login may hand its token to a UI on another host via `/v1/auth/github?ui=<origin>`, but only for origins listed in `--ui-callback-origins` (empty by default = feature off; exact scheme+host+port match, checked at login so an unapproved origin is never bound to a live login).
