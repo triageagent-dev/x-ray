@@ -26,6 +26,7 @@ xray/
 │   ├── main.go              # Server initialization, k8s Secret watch, voice setup
 │   ├── graph*.go            # `xray graph <sub>`: serve, snapshot, serve-snapshots, search, impact, ...
 │   ├── graph_servesnapshots.go # the tenant memory server: buildServeSnapshots builds the handler
+│   ├── graph_tenantmaps.go  # a tenant's own maps: /mcp/t/<tenant>/maps and `xray graph push` (ADR-072)
 │   ├── graph_tenants.go     # /mcp/t/<tenant> router, scoped map visibility, memory-dir sync
 │   └── graph_authmode.go    # -require-token: agent tokens, /login sessions, per-agent UI visibility
 ├── internal/

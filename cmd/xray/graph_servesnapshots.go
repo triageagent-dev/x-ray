@@ -118,6 +118,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
 	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
 	flushDirs := fs.String("memory-flush-dir", "", "tenant=dir[,tenant=dir]: set where a tenant's memories are written as Claude Code's Markdown files, creating the tenant if missing (needs a store: -store-path or -store cells). The same can be set with the admin endpoint (ADR-070)")
+	tenantMaps := fs.Int("tenant-maps", 10, "how many maps of its own a tenant may add with `xray graph push` (needs a store); 0 takes none (ADR-072)")
+	tenantMapMB := fs.Int("tenant-map-mb", 16, "the largest map upload of a tenant, in MiB as sent (compressed)")
+	tenantMapNodes := fs.Int("tenant-map-nodes", 20000, "the most nodes in one map of a tenant; each is embedded here, with -embedding-endpoint")
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
 	keyPath := snapshotKeyFlag(fs)
 	recipient := snapshotRecipientFlag(fs)
@@ -341,6 +344,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		if err := reg.LoadStoredNotes(ctx); err != nil {
 			return nil, err
 		}
+		if err := reg.LoadOwnedMaps(ctx); err != nil {
+			return nil, err
+		}
 		imports := splitList(*storeImport)
 		if len(imports) == 0 && *memoryMap != "" {
 			imports = []string{*memoryMap}
@@ -354,28 +360,28 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 			}
 		}
 		if dropped := reg.DropUnstoredTenantMaps(); len(dropped) > 0 {
-			logger.Warn().Strs("maps", dropped).Msg("snapshot files under tenant memory labels not served: a tenant's memory lives in the store (copy one in with -store-import)")
+			logger.Warn().Strs("maps", dropped).Msg("snapshot files under a tenant's label (mem.<tenant>, map.<tenant>/<name>) not served: a tenant's memory and maps live in the store (-store-import copies a memory in, xray graph push a map)")
 		}
 		if accessSvc != nil {
-			// Memory of a tenant that no longer exists (deleted on another
-			// replica while a sync wrote it back) goes now. The tenants are
+			// Memory and maps of a tenant that no longer exists (deleted on
+			// another replica while a sync wrote it back) go now. The tenants are
 			// read after the notes: a tenant is stored before its first note,
 			// so a note whose tenant is missing here is one whose tenant went.
 			if err := accessSvc.Load(ctx); err != nil {
 				return nil, err
 			}
 			for _, l := range reg.Labels() {
-				key, ok := strings.CutPrefix(l, engine.TenantLabelPrefix)
+				key, ok := engine.LabelTenant(l)
 				if !ok {
 					continue
 				}
 				if _, live := accessSvc.Tenant(ctx, key); live {
 					continue
 				}
-				if _, err := reg.RemoveNotesMap(ctx, l); err != nil {
-					return nil, fmt.Errorf("remove the memory of deleted tenant %q: %w", key, err)
+				if err := reg.RemoveTenantMaps(ctx, key); err != nil {
+					return nil, fmt.Errorf("remove the memory and maps of deleted tenant %q: %w", key, err)
 				}
-				logger.Warn().Str("map", l).Msg("memory of a deleted tenant removed from the store")
+				logger.Warn().Str("map", l).Msg("memory and maps of a deleted tenant removed from the store")
 			}
 		}
 		if registered == 0 {
@@ -400,6 +406,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		// stored before vectors carried a fingerprint) are embedded in the
 		// background; a failed attempt is tried again a minute later.
 		reg.StartNotesEmbedder(ctx, time.Minute)
+		reg.StartOwnedMapEmbedder(ctx, time.Minute)
 	}
 
 	// Watch the snapshot dir so snapshots added/refreshed/removed at runtime (e.g.
@@ -429,6 +436,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		// Local and open: no auth mode on a loopback address, so a client picks
 		// its tenant by path and needs no token. Anywhere else a token is checked.
 		router.open = localOpen
+		router.maps = engine.MapLimits{MaxMaps: *tenantMaps, MaxBytes: int64(*tenantMapMB) << 20, MaxNodes: *tenantMapNodes}
 		if router.open {
 			logger.Info().Msg("tenancy: local and open, a tenant is chosen by its path with no token (loopback, no -require-token)")
 		}
@@ -445,8 +453,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 			DefaultTokenTTL: defTTL,
 			DeleteMemory: func(ctx context.Context, tenant string) error {
 				router.forget(tenant)
-				_, err := reg.RemoveNotesMap(ctx, engine.TenantMapLabel(tenant))
-				return err
+				return reg.RemoveTenantMaps(ctx, tenant)
 			},
 			Changed: func() {
 				router.forgetAll()
@@ -612,7 +619,7 @@ const maxRequestBytes = 1 << 20
 
 func capBody(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
+		if r.Body != nil && !isMapUpload(r) {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 		}
 		h.ServeHTTP(w, r)

@@ -121,6 +121,17 @@ Tenants and agents are records, changed while the server runs through the admin 
 
 On a tenant path `remember` with `project` and `name` saves a Claude Code memory and replaces it on a second save; with neither it saves a free note, as on the plain `/mcp`. Agents that share a tenant share its memory; an agent in another tenant cannot see it.
 
+A tenant can have maps of its own beside its memory, seen by nobody else (ADR-072). Its agent's token adds one while the server runs, and the sender needs no embedder:
+
+```bash
+export XRAY_AUTH_TOKEN=...   # the agent's token; not needed on a local open server
+xray graph push -server https://xray.example.com -tenant acme -name docs ~/code/project/docs
+xray graph push -server https://xray.example.com -tenant acme -list
+xray graph push -server https://xray.example.com -tenant acme -name docs -delete
+```
+
+The map is `map.acme/docs`; the tenant's own session may call it `docs`. It is found by its words at once and by meaning when the server has embedded it (`"embedding": false` in the list). Push it again after a change; only changed texts are embedded. Limits: `-tenant-maps` 10, `-tenant-map-mb` 16, `-tenant-map-nodes` 20000. A map from `-snapshot-dir` or a `mental_map` cell is shared with every tenant.
+
 With tenants, a note saved on the plain `/mcp` goes to the shared notes map, which every tenant reads. The tools there say so, and `remember` refuses a `project` or a `name` once there is a tenant.
 
 Run one replica of a server that takes notes (a store, or `-writable`), and update it with the `Recreate` strategy. It answers from the copy of the notes it read at start and keeps the UI's sign-ins in memory, so a second one serves old notes and sends people back to `/login`; the chart refuses `replicaCount` above 1. The memory server (`xray serve`) does run in several replicas (ADR-068).
@@ -134,6 +145,7 @@ In a cluster, `charts/xray/examples/values-snapshots-cells.yaml` runs this serve
 | `update <file>...`, `status`, `build` | Thin HTTP clients onto a running server; `update` re-indexes changed files in roughly 10 to 70 ms |
 | `search <query>` | What `search_graph` does, straight over the snapshots with no server; needs the embedder. `-project`, `-kind code\|docs`, `-limit`, `-server URL` |
 | `impact <qn>...` | `get_graph_impact` over a snapshot, with no server and no embedder |
+| `push <folder>` | Add a private map to a tenant of a running `serve-snapshots`; also a built `.graph.gob.gz`. `-tenant`, `-name`, `-summary`, `-list`, `-delete` |
 | `dump <target>` | A repository directory is parsed; a snapshot is read. `-header`, `-vectors`, `-routing`, `-json` |
 | `keygen` | Make an age identity for encrypted snapshots |
 | `version` | Print the version |

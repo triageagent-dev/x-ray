@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- **A tenant can have maps of its own (ADR-072, `serve-snapshots`).** Until now only a tenant's memory was private and every other map was shared with all tenants.
+  - `xray graph push -tenant acme -name docs <folder>` adds the documentation of a repository, a book or a project to a running server, with the agent's token. `-list` and `-delete` manage them; the route is `/mcp/t/<tenant>/maps`.
+  - The map is `map.<tenant>/<name>`. Only the tenant's agents find it, on MCP, in the UI and in the live feed (`TestTenantMap_OnlyItsTenantSeesIt`), and it is deleted with its tenant.
+  - The sender needs no embedder. The map is found by its words at once and embedded by the server in the background; a new version embeds only what changed.
+  - Limits: `-tenant-maps` (10; 0 turns it off), `-tenant-map-mb` (16), `-tenant-map-nodes` (20000).
+
+### Changed
+- With a store, a map file or map cell labelled `map.<something>/<name>` is refused: the label belongs to a tenant.
+
 ## [2.22.2] - 2026-12-23
 
 ### Fixed

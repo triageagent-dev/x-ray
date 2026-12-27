@@ -32,9 +32,15 @@ import (
 type scopedResolver struct {
 	*engine.Registry
 	visible func(label string) bool
+	tenant  string // the caller's own, whose maps answer to their short names; "" for none
 }
 
 func (s scopedResolver) Resolve(ctx context.Context, mapName, query string) ([]mcpserver.Resolved, error) {
+	if s.tenant != "" && mapName != "" {
+		if label, ok := s.Registry.OwnedMapEntry(s.tenant, mapName); ok {
+			mapName = label
+		}
+	}
 	return s.Registry.Resolve(engine.WithLabelFilter(ctx, s.visible), mapName, query)
 }
 
@@ -186,8 +192,11 @@ type tenantRouter struct {
 	// store anyway (ADR-069, the local column).
 	open bool
 
-	mu       sync.Mutex
-	handlers map[string]cachedHandler
+	maps engine.MapLimits // what a tenant may keep of its own maps
+
+	mu        sync.Mutex
+	handlers  map[string]cachedHandler
+	uploading map[string]bool // tenants with a map upload being read
 }
 
 type cachedHandler struct {
@@ -222,7 +231,7 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 		sink = memfiles.WriterFor(tenant.FlushDir)
 	}
 	h := mcpserver.NewReadOnly(mcpserver.Deps{
-		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key)},
+		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key), tenant: tenant.Key},
 		Logger:      t.logger,
 		SkillsMap:   t.skillsMap,
 		Memory:      scopeMemory(t.memory, engine.TenantVisibility(tenant.Key)),
@@ -263,6 +272,10 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A signed-in caller gets one 404 for a tenant that does not exist and one
 		// it may not use, so a valid token learns no tenant name (ADR-069, decision 7).
 		http.NotFound(w, r)
+		return
+	}
+	if _, name, ok := tenantMapsPath(r.URL.Path); ok {
+		t.serveMaps(w, r, tenant, name)
 		return
 	}
 	t.handlerFor(tenant).ServeHTTP(w, r)
@@ -333,9 +346,9 @@ func (m *syncManager) reconcile(ctx context.Context) {
 	// here. Only the registry entry goes; the store's rows are removed at the
 	// next start, when the tenants and notes are read in a safe order.
 	for _, l := range m.reg.Labels() {
-		if key, ok := strings.CutPrefix(l, engine.TenantLabelPrefix); ok && !live[key] {
+		if key, ok := engine.LabelTenant(l); ok && !live[key] {
 			m.reg.ForgetMap(l)
-			m.logger.Info().Str("map", l).Msg("memory of a deleted tenant no longer served")
+			m.logger.Info().Str("map", l).Msg("memory or map of a deleted tenant no longer served")
 		}
 	}
 	m.mu.Lock()

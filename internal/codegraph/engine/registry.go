@@ -53,8 +53,9 @@ type projectEntry struct {
 	loaded      bool
 	dirty       bool              // in-memory graph has edits not yet flushed to the snapshot
 	notesOnly   bool              // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
+	owned       bool              // a tenant's own map (ownedmaps.go): it leaves only through RemoveOwnedMap
 	storeBacked bool              // the map lives in the registry's NotesStore, not in a snapshot file: flush writes rows
-	unembedded  bool              // store-backed, with notes that have no vector of this server's embedder: EmbedStoredNotes embeds them
+	unembedded  bool              // store-backed or owned, with nodes that have no vector of this server's embedder: EmbedStoredNotes or EmbedOwnedMaps embeds them
 	embedding   bool              // embedStoredNotes is running for this entry
 	stale       map[string]string // registerStoredNotes → loadEntry: Indexer.stale of the map
 	lastAccess  time.Time
@@ -77,6 +78,8 @@ type Registry struct {
 	keys        SnapshotKeys  // opens encrypted snapshots, keeps them encrypted on flush; a recipient encrypts all writes (SetSnapshotKeys)
 	memoryTTL   time.Duration // lifetime of a note that names none; mcpserver.DefaultMemoryTTL unless SetMemoryTTL says otherwise, negative = never
 	notesStore  NotesStore    // when set, notes maps persist as rows here instead of in files (ADR-071)
+	ownedMu     sync.Mutex    // one change of the tenants' maps at a time, store and entries together; taken before mu
+	ownedWake   chan struct{} // wakes StartOwnedMapEmbedder
 	sweepMu     sync.Mutex    // serializes expiry sweeps so two searches finding the same dead note rebuild once, not twice
 	logger      zerolog.Logger
 
@@ -99,6 +102,7 @@ func NewRegistry(embedder index.Embedder, fp EmbedFingerprint, fanout int, ttl t
 	}
 	return &Registry{
 		entries:     map[string]*projectEntry{},
+		ownedWake:   make(chan struct{}, 1),
 		embedder:    embedder,
 		fingerprint: fp,
 		fanout:      fanout,
@@ -245,14 +249,15 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 	return r.addSnapshotBytes(ctx, b, false)
 }
 
-// reservedLabel reports whether label belongs to the notes store: with a store,
-// mem.<tenant> is a tenant's memory, and no map file or map cell may register,
-// replace or remove it (ADR-069).
+// reservedLabel reports whether label belongs to a tenant (LabelTenant): with a
+// store, its memory and its maps live there, and no map file or map cell may
+// register, replace or remove one (ADR-069, ADR-072).
 func (r *Registry) reservedLabel(label string) bool {
 	r.mu.RLock()
 	hasStore := r.notesStore != nil
 	r.mu.RUnlock()
-	return hasStore && strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), TenantLabelPrefix)
+	_, owned := LabelTenant(label)
+	return hasStore && owned
 }
 
 func (r *Registry) addSnapshotBytes(ctx context.Context, b []byte, fromStore bool) error {
@@ -309,9 +314,9 @@ func (r *Registry) RemoveSnapshotByLabel(label string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if e, ok := r.entries[label]; ok {
-		if e.storeBacked {
-			// A store-held map (a tenant's memory) leaves only through the
-			// store: a map cell that names it must not drop it.
+		if e.storeBacked || e.owned {
+			// A store-held map (a tenant's memory, or its own map) leaves only
+			// through the store: a map cell that names it must not drop it.
 			r.logger.Warn().Str("project", label).Msg("not de-registered: the notes store holds this map")
 			return
 		}
@@ -868,9 +873,10 @@ func (r *Registry) loadEntry(ctx context.Context, e *projectEntry) (mcpserver.Re
 			return mcpserver.Resolved{}, fmt.Errorf("read snapshot %s: %w", e.snapshotPath, err)
 		}
 	}
-	// A stored notes map is built from the vectors it holds, with no embedder
-	// call: EmbedStoredNotes embeds the rest in the background.
-	ixr, err := newIndexerFromSnapshot(ctx, snap, r.embedder, r.logger, !e.storeBacked)
+	// A stored notes map and a tenant's map are built from the vectors they hold,
+	// with no embedder call: EmbedStoredNotes and EmbedOwnedMaps embed the rest
+	// in the background.
+	ixr, err := newIndexerFromSnapshot(ctx, snap, r.embedder, r.logger, !e.storeBacked && !e.owned)
 	if err != nil {
 		return mcpserver.Resolved{}, err
 	}
@@ -1180,9 +1186,10 @@ func cosine32(a, b []float32) float32 {
 	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))
 }
 
-// DropUnstoredTenantMaps removes every mem.* map the notes store does not
-// hold: after start-up import, a tenant's memory lives in the store or not at
-// all, so a file cannot stand in for it. It returns the labels dropped.
+// DropUnstoredTenantMaps removes every map under a tenant's label that the store
+// does not hold: after start-up import, a tenant's memory and maps live in the
+// store or not at all, so a file cannot stand in for one. It returns the labels
+// dropped.
 func (r *Registry) DropUnstoredTenantMaps() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1191,7 +1198,7 @@ func (r *Registry) DropUnstoredTenantMaps() []string {
 	}
 	var out []string
 	for label, e := range r.entries {
-		if !e.storeBacked && strings.HasPrefix(strings.ToLower(label), TenantLabelPrefix) {
+		if _, tenants := LabelTenant(label); tenants && !e.storeBacked && !e.owned {
 			delete(r.entries, label)
 			out = append(out, label)
 		}
