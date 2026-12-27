@@ -98,9 +98,9 @@ func (c *shardCluster) served() bool {
 func newShardCluster(t *testing.T, n int, l limits.Limits) *shardCluster {
 	t.Helper()
 	t.Cleanup(shard.SpeedUpForTest(10))
-	was := []time.Duration{findFor, staleFrom}
-	findFor, staleFrom = 6*time.Second, 1500*time.Millisecond
-	t.Cleanup(func() { findFor, staleFrom = was[0], was[1] })
+	was := []time.Duration{findFor, staleFrom, searchFor}
+	findFor, staleFrom, searchFor = 6*time.Second, 1500*time.Millisecond, 6*time.Second
+	t.Cleanup(func() { findFor, staleFrom, searchFor = was[0], was[1], was[2] })
 	s := runtime.NewScheme()
 	if err := errors.Join(mcell.AddToScheme(s), coordv1.AddToScheme(s)); err != nil {
 		t.Fatal(err)
@@ -591,5 +591,117 @@ func TestShards_TheLiveFeedShowsTheOtherReplicas(t *testing.T) {
 	case f := <-other:
 		t.Fatalf("another tenant sees %s", f.Data)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// A replica that died without a word costs a search a moment and not the time it takes
+// to give up on it. One that refuses costs nothing.
+func TestShards_ASearchDoesNotWaitForASilentReplica(t *testing.T) {
+	s := &shardRouter{send: func(ctx context.Context, p passedOn) (reply, error) {
+		switch p.To {
+		case "silent":
+			<-ctx.Done()
+			return reply{}, ctx.Err()
+		case "refuses":
+			return refused, nil
+		}
+		return reply{Status: 200, Body: []byte(p.To)}, nil
+	}}
+	for _, tc := range []struct {
+		ids  []string
+		want string
+		most time.Duration
+	}{
+		{[]string{"good", "silent"}, "good", askNext / 2},
+		{[]string{"refuses", "good"}, "good", askNext / 2},
+		{[]string{"silent", "good"}, "good", askNext + 200*time.Millisecond},
+		{[]string{"refuses", "refuses"}, "", askNext / 2},
+		{nil, "", askNext / 2},
+	} {
+		at := time.Now()
+		out, ok := s.search(context.Background(), tc.ids, passedOn{})
+		if took := time.Since(at); string(out.Body) != tc.want || ok != (tc.want != "") || took > tc.most {
+			t.Errorf("%v: %q %v after %s", tc.ids, out.Body, ok, took)
+		}
+	}
+}
+
+// A replica that is cut off tells the agent so within moments, and closes the
+// connection, so that the next request goes to another replica.
+func TestShards_ACutOffReplicaSendsTheAgentElsewhere(t *testing.T) {
+	c := newShardCluster(t, 2, limits.Limits{})
+	tok := c.tenant(t, "acme")
+	c.down.Store(true) // it can do nothing any more
+	time.Sleep(shard.TrustFor + 100*time.Millisecond)
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "remember",
+		"arguments": map[string]any{"project": "p", "name": "n", "description": "d", "type": "project", "text": "x"}}})
+	req, _ := http.NewRequest("POST", c.servers[0].url+"/mcp/t/acme", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	at := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(raw), "nothing was saved") || !resp.Close {
+		t.Fatalf("closed: %v, %s", resp.Close, raw)
+	}
+	if took := time.Since(at); took > staleFrom+time.Second {
+		t.Fatalf("it took %s", took)
+	}
+}
+
+// A save lies on a broken connection. Its agent is told that nobody knows, and saves
+// something newer through another replica, which is confirmed. The old one arrives after
+// that: it must not be carried out.
+func TestShards_AStaleSaveThatArrivesLateIsNotCarriedOut(t *testing.T) {
+	c := newShardCluster(t, 3, limits.Limits{})
+	tok := c.tenant(t, "acme")
+	sh := cellstore.ShardOf(engine.TenantMapLabel("acme"))
+	at := -1
+	for i, v := range c.servers {
+		if v.router.shards.rep.Writes(sh) {
+			at = i
+		}
+	}
+	primary, via := c.servers[at], c.servers[(at+1)%3]
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "remember",
+		"arguments": map[string]any{"project": "p", "name": "n", "description": "d", "type": "project", "text": "the old one"}}})
+	p := passedOn{To: primary.router.shards.rep.ID(), Tenant: "acme", Credential: tok, Write: true, Body: body, ID: "given up"}
+	if out, bad := save(c.client(t, (at+2)%3, "acme", tok), "n", "the newer one"); bad {
+		t.Fatal(out)
+	}
+	arrive := func() reply {
+		var out reply
+		if err := via.mesh.Request(context.Background(), fmt.Sprint("r", at), frameShardMCP, p, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	find := func(want string) {
+		t.Helper()
+		if out, bad := c.client(t, at, "acme", tok).call("recall", map[string]any{}); bad || !strings.Contains(out, want) {
+			t.Fatalf("want %q, found %s", want, out)
+		}
+	}
+	if out := arrive(); strings.Contains(string(out.Body), "qn") {
+		t.Errorf("a save nobody waits for was carried out: %s", out.Body)
+	}
+	find("the newer one")
+	// While its agent waits it is carried out: the question is what makes the difference.
+	r := via.router.shards
+	r.mu.Lock()
+	r.open["given up"] = true
+	r.mu.Unlock()
+	arrive()
+	find("the old one")
+	r.mu.Lock()
+	n := len(r.open)
+	r.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d writes are still open", n)
 	}
 }

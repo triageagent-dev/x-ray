@@ -578,3 +578,27 @@ func TestReplicas_NeverTwoPrimariesUnderRandomFaults(t *testing.T) {
 		}
 	}
 }
+
+// A leader that takes over from a dead one has watched the leases before, and does not
+// begin to wait only then.
+func TestLeader_ANewOneKnowsSinceWhenALeaseIsQuiet(t *testing.T) {
+	ctx, k := context.Background(), newClock()
+	c := cluster(t, nil)
+	b := lease(t, c, "b", k)
+	lease(t, c, "dead", k)
+	old, next := leader(c, k), leader(c, k)
+	must(t, old.Step(ctx))
+	for waited := time.Duration(0); waited < WaitFor; waited += RenewEvery {
+		if _, _, err := next.watch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		must(t, b.Renew(ctx))
+		k.add(RenewEvery)
+	}
+	must(t, next.Step(ctx)) // its first
+	for s, h := range read(t, c) {
+		if h.Primary != "b" || h.Holds("dead") {
+			t.Fatalf("shard %d: %+v", s, h)
+		}
+	}
+}

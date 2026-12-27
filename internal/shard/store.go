@@ -135,21 +135,22 @@ func (s Store) Write(ctx context.Context, from *Stored, m *Map) (*Stored, error)
 	return &Stored{Map: *m, cell: c}, nil
 }
 
-// Others reports whether another replica than one of pod seems to live: its lease
-// is not ended and was renewed lately, by the clock of its owner. Only whether to
-// join rests on it, and no rule.
-func (s Store) Others(ctx context.Context, pod string, at time.Time) (bool, error) {
+// Renewing returns the replicas whose lease is not ended and was renewed within the
+// last d, by the clock of its owner. Who may join, and who is taken for cut off, rests
+// on it; no rule does.
+func (s Store) Renewing(ctx context.Context, at time.Time, d time.Duration) ([]string, error) {
 	var list coordv1.LeaseList
 	if err := s.c.List(ctx, &list, client.InNamespace(s.ns), client.MatchingLabels{LabelLease: "true"}); err != nil {
-		return false, fmt.Errorf("replica leases: %w", err)
+		return nil, fmt.Errorf("replica leases: %w", err)
 	}
+	var out []string
 	for i := range list.Items {
 		o := &list.Items[i]
-		if PodOf(o.Name) != pod && !ended(o) && o.Spec.RenewTime != nil && at.Sub(o.Spec.RenewTime.Time) < WaitFor {
-			return true, nil
+		if !ended(o) && o.Spec.RenewTime != nil && at.Sub(o.Spec.RenewTime.Time) < d {
+			out = append(out, o.Name)
 		}
 	}
-	return false, nil
+	return out, nil
 }
 
 // GiveUp takes id out of shard s after it stopped answering for it, and hands a

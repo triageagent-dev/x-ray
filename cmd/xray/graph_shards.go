@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,8 +35,9 @@ import (
 // request to a replica that does when it does not. Only the mesh carries that.
 
 const (
-	frameShardAsk = "shard-ask" // a shard.Question
-	frameShardMCP = "shard-mcp" // a passedOn
+	frameShardAsk   = "shard-ask"    // a shard.Question
+	frameShardMCP   = "shard-mcp"    // a passedOn
+	frameShardAsked = "shard-wanted" // a wantedWrite: does its caller still wait?
 
 	// passMax bounds a request and an answer that are passed on, below the mesh's
 	// limit for a frame after base64.
@@ -44,11 +46,14 @@ const (
 
 // How long a request looks for somebody to serve it.
 var (
-	findFor   = 40 * time.Second // a primary that died is replaced within that
+	findFor   = 40 * time.Second // a write: a primary that died is replaced within that
+	searchFor = 10 * time.Second // a search: only a replica that is cut off finds nobody for so long
 	staleFrom = 3 * time.Second  // a search takes an answer that may be out of date after that
 	passFor   = 50 * time.Second // a write on another replica: longer than it may take there
 	readFor   = 10 * time.Second // a search on another replica, before the next one is asked
 	findAgain = 100 * time.Millisecond
+	wantedFor = 2 * time.Second        // for the question whether a write is still wanted
+	askNext   = 300 * time.Millisecond // a search without an answer goes to the next holder as well
 )
 
 // passedOn is a request on its way to another replica: these fields and nothing
@@ -60,6 +65,9 @@ type passedOn struct {
 	Write      bool   `json:"write,omitempty"`
 	Stale      bool   `json:"stale,omitempty"` // an answer that may be out of date will do
 	Body       []byte `json:"body"`
+	// ID names a write among those of the replica that passes it on, which is asked
+	// for it before anything is written (cellstore.WithWanted).
+	ID string `json:"id,omitempty"`
 }
 
 type reply struct {
@@ -67,6 +75,8 @@ type reply struct {
 	Status  int    `json:"status,omitempty"`
 	Type    string `json:"type,omitempty"`
 	Body    []byte `json:"body,omitempty"`
+
+	last bool // this replica can do nothing for the caller: the next request should go to another
 }
 
 var refused = reply{Refused: true}
@@ -81,18 +91,40 @@ type shardRouter struct {
 	logger zerolog.Logger
 
 	mu   sync.Mutex
-	busy map[string]int // replica → requests this one has passed to it and waits for
+	send func(context.Context, passedOn) (reply, error) // pass, or a test's
+	open map[string]bool                                // writes passed on whose caller waits
+	busy map[string]int                                 // replica → requests this one has passed to it and waits for
 }
 
 func newShardRouter(rep *shard.Replica, m *mesh.Mesh, svc *access.Service, local func(access.Tenant) http.Handler, l *limits.Tenants, logger zerolog.Logger) *shardRouter {
 	s := &shardRouter{rep: rep, mesh: m, svc: svc, local: local, limits: l, logger: logger, busy: map[string]int{}}
-	m.HandleRequest(frameShardMCP, func(_ string, data json.RawMessage) any {
+	s.send = s.pass
+	s.open = map[string]bool{}
+	m.HandleRequest(frameShardAsked, func(_ string, data json.RawMessage) any {
+		var id string
+		_ = json.Unmarshal(data, &id)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.open[id]
+	})
+	m.HandleRequest(frameShardMCP, func(from string, data json.RawMessage) any {
 		var p passedOn
 		if json.Unmarshal(data, &p) != nil {
 			return refused
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), passFor)
 		defer cancel()
+		if p.Write {
+			if p.ID == "" {
+				return refused
+			}
+			ctx = cellstore.WithWanted(ctx, func(ctx context.Context) bool {
+				ctx, cancel := context.WithTimeout(ctx, wantedFor)
+				defer cancel()
+				var yes bool
+				return m.Request(ctx, from, frameShardAsked, p.ID, &yes) == nil && yes
+			})
+		}
 		return s.receive(ctx, p)
 	})
 	return s
@@ -101,8 +133,6 @@ func newShardRouter(rep *shard.Replica, m *mesh.Mesh, svc *access.Service, local
 // shardPeers lets the shard protocol ask over the mesh. A replica's name on the
 // mesh is its pod's; the id in the question says which life of it is meant.
 type shardPeers struct{ m *mesh.Mesh }
-
-func (p shardPeers) Reachable() int { return p.m.Connected() }
 
 func (p shardPeers) Ask(ctx context.Context, q shard.Question) (a shard.Answer, err error) {
 	err = p.m.Request(ctx, shard.PodOf(q.To), frameShardAsk, q, &a)
@@ -173,6 +203,9 @@ func (s *shardRouter) serve(w http.ResponseWriter, r *http.Request, tenant acces
 	if out.Type != "" {
 		w.Header().Set("Content-Type", out.Type)
 	}
+	if out.last {
+		w.Header().Set("Connection", "close") // a Service chooses a replica for a connection, not for a request
+	}
 	w.WriteHeader(out.Status)
 	_, _ = w.Write(out.Body)
 }
@@ -184,17 +217,34 @@ func (s *shardRouter) find(ctx context.Context, tenant access.Tenant, credential
 	defer cancel()
 	sh := cellstore.ShardOf(engine.TenantMapLabel(tenant.Key))
 	write := c.kind == callWrite
-	for start := time.Now(); time.Since(start) < findFor && ctx.Err() == nil; {
+	within := searchFor
+	if write {
+		within = findFor
+	}
+	for start := time.Now(); time.Since(start) < within && ctx.Err() == nil; {
 		stale := !write && time.Since(start) > staleFrom
+		if write && time.Since(start) > staleFrom && !s.rep.Ready() {
+			break // cut off itself: another replica can do it, and nothing was sent
+		}
 		if out := s.here(ctx, tenant, body, sh, write, stale); !out.Refused {
 			return out
 		}
-		for _, id := range s.others(sh, write) {
-			out, err := s.pass(ctx, passedOn{To: id, Tenant: tenant.Key, Credential: credential, Write: write, Stale: stale, Body: body})
+		p := passedOn{Tenant: tenant.Key, Credential: credential, Write: write, Stale: stale, Body: body}
+		if !write {
+			if out, ok := s.search(ctx, s.others(sh, false), p); ok {
+				return out
+			}
+		}
+		for _, id := range s.others(sh, true) {
+			if !write {
+				break
+			}
+			p.To = id
+			out, err := s.passWrite(ctx, sh, p)
 			if err == nil && !out.Refused {
 				return out
 			}
-			if err != nil && write && !errors.Is(err, mesh.ErrNoPeer) {
+			if err != nil && !errors.Is(err, mesh.ErrNoPeer) && !errors.Is(err, mesh.ErrNotSent) {
 				s.logger.Warn().Err(err).Str("replica", id).Msg("shards: no answer to a write that was passed on")
 				return toolError(c.id, cellstore.ErrMaybeSaved.Error()+": the replica that writes this memory did not answer. Look with recall, or save it again under the same name.")
 			}
@@ -204,10 +254,88 @@ func (s *shardRouter) find(ctx context.Context, tenant access.Tenant, credential
 		case <-time.After(findAgain):
 		}
 	}
+	text := "no replica can answer for this memory at the moment. Try again."
 	if write {
-		return toolError(c.id, cellstore.ErrNotSaved.Error()+": no replica can write this memory at the moment. Try again.")
+		text = cellstore.ErrNotSaved.Error() + ": no replica can write this memory at the moment. Try again."
 	}
-	return toolError(c.id, "no replica can answer for this memory at the moment. Try again.")
+	out := toolError(c.id, text)
+	out.last = true
+	return out
+}
+
+// search asks the replicas ids one after another, the next one as soon as the last has
+// not answered for askNext, and takes the first answer: a replica that died without a
+// word costs a search no more than that.
+func (s *shardRouter) search(ctx context.Context, ids []string, p passedOn) (reply, bool) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	got := make(chan reply, len(ids))
+	open := 0
+	for next := 0; next < len(ids) || open > 0; {
+		var more <-chan time.Time
+		if next < len(ids) {
+			q := p
+			q.To = ids[next]
+			next++
+			open++
+			go func() {
+				out, err := s.send(ctx, q)
+				if err != nil {
+					out = refused
+				}
+				got <- out
+			}()
+		}
+		if next < len(ids) {
+			more = time.After(askNext)
+		}
+		select {
+		case out := <-got:
+			open--
+			if !out.Refused {
+				return out, true
+			}
+		case <-more:
+		case <-ctx.Done():
+			return reply{}, false
+		}
+	}
+	return reply{}, false
+}
+
+// passWrite passes a write to the primary of shard sh and waits for its answer for as
+// long as it is the primary, and this replica is not cut off: after that none can come
+// that says it is saved.
+func (s *shardRouter) passWrite(ctx context.Context, sh int, p passedOn) (reply, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	p.ID = rand.Text()
+	s.mu.Lock()
+	s.open[p.ID] = true
+	s.mu.Unlock()
+	defer func() { // before the caller hears anything: from here on it is not to be done any more
+		s.mu.Lock()
+		delete(s.open, p.ID)
+		s.mu.Unlock()
+	}()
+	go func() {
+		for ctx.Err() == nil {
+			if s.rep.Holders(sh).Primary != p.To || !s.rep.Ready() {
+				// It may just have handed over, with this write done: its answer is on its way.
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					cancel()
+				}
+				return
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(findAgain):
+			}
+		}
+	}()
+	return s.pass(ctx, p)
 }
 
 // others are the replicas to ask, the least busy first.
@@ -348,7 +476,8 @@ func toolError(id json.RawMessage, text string) reply {
 type refusalKey struct{}
 
 // watchRefusal returns a context in which shardMemory notes that a write was turned
-// down because this replica is not the primary, and nothing was saved.
+// down with nothing saved, because this replica is not the primary or could not ask
+// whether the write is still wanted: it may be tried again.
 func watchRefusal(ctx context.Context) (context.Context, func() bool) {
 	var mu sync.Mutex
 	hit := false
@@ -385,7 +514,7 @@ func (m shardMemory) allowed(label string, n *mcpserver.Note) error {
 }
 
 func turnedDown(ctx context.Context, err error) {
-	if errors.Is(err, shard.ErrNotPrimary) && errors.Is(err, cellstore.ErrNotSaved) {
+	if (errors.Is(err, shard.ErrNotPrimary) || errors.Is(err, cellstore.ErrNotWanted)) && errors.Is(err, cellstore.ErrNotSaved) {
 		if set, ok := ctx.Value(refusalKey{}).(func()); ok {
 			set()
 		}

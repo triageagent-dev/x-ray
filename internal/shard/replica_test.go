@@ -32,8 +32,6 @@ func (n *network) add(pod string, r *Replica) {
 	n.mu.Unlock()
 }
 
-func (n *network) Reachable() int { return len(n.pods) - 1 }
-
 func (n *network) Ask(ctx context.Context, q Question) (Answer, error) {
 	n.mu.Lock()
 	r := n.pods[PodOf(q.To)]
@@ -108,4 +106,38 @@ func TestReplica_StartsOverWhenItsLeaseIsEnded(t *testing.T) {
 	l.Report(was)
 	wait("a new id", 10*time.Second, func() bool { whole(); return reps[0].ID() != was })
 	wait("both hold every shard again", WaitFor+20*time.Second, whole)
+}
+
+// A replica that may not join, because no other answers it, still follows the map: it
+// passes requests on.
+func TestReplica_FollowsTheMapWhileItWaitsToJoin(t *testing.T) {
+	s := runtime.NewScheme()
+	must(t, errors.Join(mcell.AddToScheme(s), coordv1.AddToScheme(s)))
+	st := ForTest(kubetest.New(s), ns)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	other, err := st.NewLease(ctx, "other-0000000000") // it lives, and never answers
+	must(t, err)
+	r := &Replica{Store: st, Pod: "a", Logger: zerolog.Nop(), Shards: followFunc(func(ctx context.Context, _ int, _ func()) { <-ctx.Done() })}
+	done := make(chan struct{})
+	go func() { defer close(done); r.Run(ctx) }()
+	for _, primary := range []string{"other-0000000000", "other-1111111111"} {
+		from, err := st.Read(ctx)
+		must(t, err)
+		m := from.Map
+		m[3].Primary = primary
+		_, err = st.Write(ctx, from, &m)
+		must(t, err)
+		for end := time.Now().Add(3 * RenewEvery); r.Holders(3).Primary != primary; time.Sleep(10 * time.Millisecond) {
+			must(t, other.Renew(ctx))
+			if time.Now().After(end) {
+				t.Fatalf("it still knows %q, want %q", r.Holders(3).Primary, primary)
+			}
+		}
+	}
+	if r.ID() != "" {
+		t.Fatal("it joined although nobody answers it")
+	}
+	cancel()
+	<-done
 }

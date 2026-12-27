@@ -12,6 +12,7 @@
 - With `-shards` the web UI is the same on every replica: a sign-in or sign-out counts on all of them, a page about a tenant's memory comes from a replica that holds it and checks the caller again, `/projects` lists what all of them hold, and the live feed shows what happens on the others (`TestShards_TheUIIsTheSameOnEveryReplica`, `TestShards_TheLiveFeedShowsTheOtherReplicas`). `/status` and `/metrics` stay per replica.
 - `/readyz`: with `-shards` a replica is ready when it knows who holds what.
 - Chart: `shards.enabled` with `replicaCount` 2 or more, a disruption budget, and pods spread over nodes (`examples/values-snapshots-shards.yaml`). The first time, update with `strategy.type: Recreate`.
+- `hack/shard-load`: the test of `-shards` on a cluster. Its results are in ADR-073.
 
 ### Changed
 - `-store cells`: a forgotten note leaves an empty cell for ten minutes, so a write that was delayed on its way cannot bring the note back (`TestForget_ADelayedCreateDoesNotBringTheNoteBack`, `TestSweepMarks_RemovesAMarkOnlyAfterItsTime`). Nothing of the note stays in it. Forgetting now needs the right to update cells, which saving a note already needs.

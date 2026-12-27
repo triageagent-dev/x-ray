@@ -48,6 +48,8 @@ func (l *Leader) Report(id string) {
 }
 
 // Run calls Step every two seconds while leads says that this replica is the leader.
+// Otherwise it only watches the leases, so that a new leader knows since when a lease
+// has not changed, and need not begin to wait.
 func (l *Leader) Run(ctx context.Context, leads func() bool, logger zerolog.Logger) {
 	for ctx.Err() == nil {
 		if leads() {
@@ -56,18 +58,44 @@ func (l *Leader) Run(ctx context.Context, leads func() bool, logger zerolog.Logg
 				logger.Warn().Err(err).Msg("shards: the leader's step failed, tried again")
 			}
 			done()
+		} else {
+			call, done := context.WithTimeout(ctx, callTimeout)
+			_, _, _ = l.watch(call)
+			done()
 		}
 		sleep(ctx, RenewEvery)
 	}
 }
 
-// Step looks at the leases once and changes the map if it must. An error, a
-// conflict too, means: call it again.
-func (l *Leader) Step(ctx context.Context) error {
+// watch reads the leases and notes since when each has the version it has. Only this
+// process's clock counts, from when it first saw that version: the time written in a
+// lease is from another machine.
+func (l *Leader) watch(ctx context.Context) ([]coordv1.Lease, time.Time, error) {
 	now := time.Now
 	if l.Now != nil {
 		now = l.Now
 	}
+	var list coordv1.LeaseList
+	if err := l.Store.c.List(ctx, &list, client.InNamespace(l.Store.ns), client.MatchingLabels{LabelLease: "true"}); err != nil {
+		return nil, time.Time{}, fmt.Errorf("replica leases: %w", err)
+	}
+	at := now()
+	seen := make(map[string]seenLease, len(list.Items))
+	for i := range list.Items {
+		o := &list.Items[i]
+		sl, ok := l.seen[o.Name]
+		if !ok || sl.version != o.ResourceVersion {
+			sl = seenLease{version: o.ResourceVersion, since: at}
+		}
+		seen[o.Name] = sl
+	}
+	l.seen = seen
+	return list.Items, at, nil
+}
+
+// Step looks at the leases once and changes the map if it must. An error, a
+// conflict too, means: call it again.
+func (l *Leader) Step(ctx context.Context) error {
 	// The map is read before the leases. A replica has its lease before it is in
 	// the map, so an id in this map with no lease in the later list has lost it.
 	// Read the other way round, a replica that has just joined would look gone.
@@ -75,14 +103,13 @@ func (l *Leader) Step(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var list coordv1.LeaseList
-	if err := l.Store.c.List(ctx, &list, client.InNamespace(l.Store.ns), client.MatchingLabels{LabelLease: "true"}); err != nil {
-		return fmt.Errorf("replica leases: %w", err)
+	leases, at, err := l.watch(ctx)
+	if err != nil {
+		return err
 	}
 	l.mu.Lock()
 	stalled := maps.Clone(l.stalled)
 	l.mu.Unlock()
-	at := now()
 	held := map[string]bool{}
 	for s := range st.Map {
 		for _, id := range st.Map[s].all() {
@@ -92,24 +119,17 @@ func (l *Leader) Step(ctx context.Context) error {
 	v := View{Gone: map[string]bool{}, Weight: l.Weight, Readers: l.Readers, MaxMoves: l.MaxMoves}
 	answers := map[string]map[int]bool{}
 	v.Answers = func(id string, s int) bool { return answers[id][s] }
-	seen := make(map[string]seenLease, len(list.Items))
-	for i := range list.Items {
-		o := &list.Items[i]
+	for i := range leases {
+		o := &leases[i]
 		id := o.Name
-		// Only this process's clock counts, from when it first saw this version:
-		// the time written in the lease is from another machine.
-		sl, ok := l.seen[id]
-		if !ok || sl.version != o.ResourceVersion {
-			sl = seenLease{version: o.ResourceVersion, since: at}
-		}
-		seen[id] = sl
+		sl := l.seen[id]
 		quiet := at.Sub(sl.since) >= WaitFor
 		switch {
 		case stopped(o) || (ended(o) && quiet):
 			v.Gone[id] = true
 			if !held[id] && quiet { // nothing refers to it any more
 				if err := l.Store.c.Delete(ctx, o, client.Preconditions{UID: &o.UID, ResourceVersion: &o.ResourceVersion}); err == nil {
-					delete(seen, id)
+					delete(l.seen, id)
 				}
 			}
 		case ended(o): // waiting until its owner has stopped trusting it
@@ -132,16 +152,15 @@ func (l *Leader) Step(ctx context.Context) error {
 			answers[id] = answersOf(o)
 		}
 	}
-	l.seen = seen
 	l.mu.Lock()
 	for id := range stalled {
-		if _, ok := seen[id]; !ok || v.Gone[id] {
+		if _, ok := l.seen[id]; !ok || v.Gone[id] {
 			delete(l.stalled, id)
 		}
 	}
 	l.mu.Unlock()
 	for id := range held {
-		if _, ok := seen[id]; !ok {
+		if _, ok := l.seen[id]; !ok {
 			v.Gone[id] = true
 		}
 	}

@@ -58,30 +58,15 @@ func (n *testNet) setCut(pod string, cut bool) {
 	n.mu.Unlock()
 }
 
-func (n *testNet) Reachable() int {
-	r := n.root()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cut[n.self] {
-		return 0
-	}
-	c := 0
-	for p := range r.pods {
-		if p != n.self && !r.cut[p] {
-			c++
-		}
-	}
-	return c
-}
-
 func (n *testNet) Ask(ctx context.Context, q shard.Question) (shard.Answer, error) {
 	r := n.root()
 	r.mu.Lock()
 	to := r.pods[shard.PodOf(q.To)]
 	cut := r.cut[shard.PodOf(q.To)] || r.cut[shard.PodOf(q.From)]
 	r.mu.Unlock()
-	if to == nil || cut {
-		return shard.Answer{}, errors.New("not connected")
+	if to == nil || cut { // as on a network: nobody says so, there is just no answer
+		<-ctx.Done()
+		return shard.Answer{}, ctx.Err()
 	}
 	a := to.Answer(ctx, q)
 	return a, ctx.Err()
@@ -370,6 +355,92 @@ func TestWriter_AReplicaInTroubleHoldsAWriteUpOnlyForAWhile(t *testing.T) {
 	}
 }
 
+// A replica that is cut off from the others but not from the API server steps aside by
+// itself. It must not end the leases of the others, which it takes for silent.
+func TestReplicas_OneThatIsCutOffDoesNotTakeTheOthersWithIt(t *testing.T) {
+	for _, n := range []int{2, 3, 4} {
+		t.Run(fmt.Sprint(n, " replicas"), func(t *testing.T) {
+			c := newCluster(t)
+			for range n {
+				c.start()
+			}
+			eventually(t, 20*time.Second, "every shard is served", c.served)
+			ids := map[*spod]string{}
+			for _, q := range c.live() {
+				ids[q] = q.rep.ID()
+			}
+			// Notes of many tenants, so that every replica has a write to confirm.
+			ctx, stop := context.WithCancel(c.ctx)
+			var wg sync.WaitGroup
+			for i := range 24 {
+				label := fmt.Sprint("mem.cut", i)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for ctx.Err() == nil {
+						if p := c.primary(ShardOf(label)); p != nil {
+							_, _ = p.w.Remember(ctx, label, engine.Note{Text: "x", Key: "p/a"})
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+			out := c.live()[0]
+			c.net.setCut(out.name, true)
+			time.Sleep(4 * time.Second)
+			stop()
+			wg.Wait()
+			kept := 0
+			for q, id := range ids {
+				answers := false
+				for s := range shard.Count {
+					answers = answers || q.rep.Serves(s)
+				}
+				if q.rep.ID() == id && answers { // one that waits to join again still shows its last id
+					kept++
+					if n > 2 && q == out {
+						t.Error("the one that is cut off kept its lease")
+					}
+				}
+			}
+			if kept != n-1 {
+				t.Fatalf("%d of %d replicas kept their lease, want all but one", kept, n)
+			}
+		})
+	}
+}
+
+// A replica that is cut off finds out by itself, with no write under way, and gives its
+// lease back: the shards go on without the time a dead one costs. It is not ready then.
+func TestReplicas_OneThatIsCutOffStepsAsideInTime(t *testing.T) {
+	c := newCluster(t)
+	for range 3 {
+		c.start()
+	}
+	eventually(t, 20*time.Second, "every shard is served", c.served)
+	out := c.live()[1]
+	at := time.Now()
+	c.net.setCut(out.name, true)
+	eventually(t, 5*time.Second, "it steps aside", func() bool { return !out.rep.Ready() })
+	out.dead.Store(true) // for served: the others alone
+	eventually(t, 5*time.Second, "the others hold every shard", func() bool {
+		for s := range shard.Count {
+			if c.primary(s) == nil {
+				return false
+			}
+		}
+		return true
+	})
+	took := time.Since(at)
+	t.Logf("the others write every shard after %s, ten times faster than in use", took.Round(10*time.Millisecond))
+	if took > shard.WaitFor { // what waiting its lease out would take alone
+		t.Fatalf("it took %s", took)
+	}
+	c.net.setCut(out.name, false)
+	out.dead.Store(false)
+	eventually(t, 10*time.Second, "it joins again", func() bool { return out.rep.Ready() && c.served() })
+}
+
 // Agents save, change and forget notes, one per note at a time, while replicas
 // crash, are cut off, lose the API server, stop hearing of changes and write late.
 // Whenever a write is confirmed, every replica that answers searches has it, and
@@ -623,6 +694,29 @@ func TestWriter_AHandOverWaitsForTheWriteUnderWay(t *testing.T) {
 				t.Fatalf("the new primary has %q", v)
 			}
 		})
+	}
+}
+
+// The question whether a write is wanted comes under the note's lock: a newer save that
+// has begun is not overtaken, and one that is not wanted leaves the cell alone.
+func TestWriter_AWriteNobodyWaitsForChangesNothing(t *testing.T) {
+	c := newCluster(t)
+	c.start()
+	eventually(t, 20*time.Second, "the shard is written", func() bool { return c.primary(ShardOf(tnt)) != nil })
+	p := c.primary(ShardOf(tnt))
+	if _, err := p.w.Remember(c.ctx, tnt, engine.Note{Text: "newer", Key: "p/a"}); err != nil {
+		t.Fatal(err)
+	}
+	before := noteCells(t, c.api)[0].ResourceVersion
+	late := WithWanted(c.ctx, func(context.Context) bool { return false })
+	if _, err := p.w.Remember(late, tnt, engine.Note{Text: "older", Key: "p/a"}); !errors.Is(err, ErrNotWanted) || !errors.Is(err, ErrNotSaved) {
+		t.Fatalf("remember: %v", err)
+	}
+	if _, err := p.w.ForgetKey(late, tnt, "p/a"); !errors.Is(err, ErrNotWanted) {
+		t.Fatalf("forget: %v", err)
+	}
+	if after := noteCells(t, c.api)[0].ResourceVersion; after != before {
+		t.Fatal("the cell was changed")
 	}
 }
 
