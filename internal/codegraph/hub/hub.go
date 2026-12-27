@@ -247,6 +247,31 @@ func PublishChange(evt ChangeEvent) {
 // PublishChange are called from every search/update regardless of whether
 // anyone is watching.
 func broadcast(kind FrameType, v any) {
+	if relay, _ := relayTo.Load().(func(any)); relay != nil {
+		relay(v)
+	}
+	deliver(kind, v)
+}
+
+// relayTo, when set, is given every event of this process, for the subscribers of
+// other replicas.
+var relayTo atomic.Value // func(any)
+
+// Relay has tell called with every HitEvent and ChangeEvent of this process. It must
+// not block: a search waits for it.
+func Relay(tell func(event any)) { relayTo.Store(tell) }
+
+// Deliver gives the subscribers of this process an event of another one.
+func Deliver(event any) {
+	switch e := event.(type) {
+	case HitEvent:
+		deliver(FrameHit, e)
+	case ChangeEvent:
+		deliver(FrameChange, e)
+	}
+}
+
+func deliver(kind FrameType, v any) {
 	mu.RLock()
 	n := len(clients)
 	if n == 0 {

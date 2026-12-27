@@ -193,6 +193,14 @@ func (r *Replica) Holders(s int) Holders {
 	return r.holders(s).clone()
 }
 
+// Ready reports whether this replica knows who holds what, and so can serve or pass on
+// any request.
+func (r *Replica) Ready() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.view != nil && r.view.cell != nil
+}
+
 // ID is the id of the replica's present life, "" before the first.
 func (r *Replica) ID() string {
 	r.mu.Lock()

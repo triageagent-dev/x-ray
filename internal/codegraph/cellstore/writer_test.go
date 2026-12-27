@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 	"github.com/triageagent-dev/x-ray/v2/internal/kubetest"
@@ -651,5 +652,51 @@ func TestWriter_TendRemovesExpiredNotesAndEmbedsStaleOnes(t *testing.T) {
 	}
 	if len(live) != 1 || live[0].Annotations[annVecFP] != modelA.Digest() {
 		t.Fatalf("%d live notes, %v", len(live), live)
+	}
+}
+
+// Replicas that start together on an empty cluster make one admin, and only the one
+// that made it shows a token, which works.
+func TestAccess_ReplicasThatStartTogetherMakeOneAdmin(t *testing.T) {
+	c := newCluster(t)
+	ctx := context.Background()
+	for _, when := range []string{"no admin yet", "the admin has expired"} {
+		var mu sync.Mutex
+		var tokens []string
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				svc := access.NewService(NewAccess(c.api, "xray"))
+				if err := svc.Load(ctx); err != nil {
+					t.Error(err)
+					return
+				}
+				tok, err := svc.EnsureAdmin(ctx, time.Hour)
+				if err != nil {
+					t.Error(err)
+				}
+				if tok != "" {
+					mu.Lock()
+					tokens = append(tokens, tok)
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if len(tokens) != 1 {
+			t.Fatalf("%s: %d tokens were shown", when, len(tokens))
+		}
+		svc := access.NewService(NewAccess(c.api, "xray"))
+		if err := svc.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if a, ok := svc.Authenticate(ctx, tokens[0]); !ok || !a.Admin || !a.Allows("*") {
+			t.Fatalf("%s: the token that was shown does not work", when)
+		}
+		if err := NewAccess(c.api, "xray").UpdateAgent(ctx, access.FirstAdminName, func(a *access.Agent) { a.ExpiresAt = time.Now().Add(-time.Minute) }); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

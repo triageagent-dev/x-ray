@@ -1,0 +1,19 @@
+# The snapshot server on three replicas that share the tenants (ADR-073). Use it
+# together with values-snapshots-cells.yaml:
+#
+#   helm upgrade --install xray ./charts/xray -n xray \
+#     -f charts/xray/examples/values-snapshots-cells.yaml \
+#     -f charts/xray/examples/values-snapshots-shards.yaml
+#
+# Coming from 2.24.0 or older, add --set strategy.type=Recreate the first time.
+replicaCount: 3
+shards:
+  enabled: true
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+    maxSurge: 1
+embedding:
+  sidecar:
+    podOnly: true
