@@ -115,8 +115,8 @@ must see exactly what the rule allows. A surface added later joins the table or 
 - Every read path takes a principal. The code graph's local tools have none today (the hub says so in its
   header), so each gets a "no principal means local, all visible" default that a server with tenants
   configured refuses.
-- A map built without `-tenant` is shared. Moving an existing map into a tenant needs a rebuild or a header
-  edit.
+- A map an operator loads is shared. A map of one tenant is added with `xray graph push` and carries its owner in
+  its label, not in the header (ADR-072).
 - Grants live in one place per deployment, so replicas must read the same cell (ADR-068).
 - The tenant is a column in the store of ADR-071 (SQLite) and a tag on the cell (cluster), so the filter is
   applied when data loads as well as when it is read.
@@ -188,5 +188,5 @@ must see exactly what the rule allows. A surface added later joins the table or 
   tenant checks of the server do not cover the namespace: give it one of its own, and treat the right to read or
   write MemoryCells there as that of a tenant admin.
 - **Not built:** the main memory server (it does not serve tenant endpoints yet), grants by sign-in (people, teams), per-tenant quotas, tenant
-  rename, a `-tenant` on the build commands, and the `/v1/maps/` page of the main server, which serves every
+  rename, and the `/v1/maps/` page of the main server, which serves every
   map it has.

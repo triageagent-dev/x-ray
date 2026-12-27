@@ -57,7 +57,7 @@ func uiRoute(r *http.Request) bool {
 
 // pageVisibility is what the UI may show this request. With a signed-in agent:
 // everything for one granted every tenant, else the shared maps and the memory
-// of the tenants it holds. With none (no auth mode), the server's rule.
+// and maps of the tenants it holds. With none (no auth mode), the server's rule.
 func pageVisibility(r *http.Request, fallback func(string) bool) func(string) bool {
 	a, ok := agentFrom(r.Context())
 	if !ok {
@@ -66,16 +66,7 @@ func pageVisibility(r *http.Request, fallback func(string) bool) func(string) bo
 	if a.Allows("*") {
 		return nil
 	}
-	own := map[string]bool{}
-	for _, t := range a.Tenants {
-		own[engine.TenantMapLabel(t)] = true
-	}
-	return func(label string) bool {
-		if strings.HasPrefix(label, engine.TenantLabelPrefix) {
-			return own[label]
-		}
-		return true
-	}
+	return engine.TenantVisibility(a.Tenants...)
 }
 
 func authOnly(svc *access.Service, next http.Handler) http.Handler {

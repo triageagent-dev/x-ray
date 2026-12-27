@@ -11,7 +11,12 @@ package main
 // These stubs exist so the static binary fails with an explanation instead of
 // "unknown recall subcommand", which would read like the feature was dropped.
 
-import "errors"
+import (
+	"context"
+	"errors"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+)
 
 var errNeedsCGO = errors.New(
 	"this build has no Tree-sitter parser: rebuild with CGO_ENABLED=1, " +
@@ -19,3 +24,8 @@ var errNeedsCGO = errors.New(
 
 func runServe(argv []string) error    { return errNeedsCGO }
 func runSnapshot(argv []string) error { return errNeedsCGO }
+
+// buildPushMap: this build sends a map built elsewhere, as a .graph.gob.gz file.
+func buildPushMap(context.Context, string, string, bool) (*engine.Snapshot, error) {
+	return nil, errNeedsCGO
+}

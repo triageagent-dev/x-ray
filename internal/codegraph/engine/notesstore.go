@@ -96,6 +96,11 @@ CREATE TABLE IF NOT EXISTS vecs (
 	vec   BLOB NOT NULL,
 	fp    TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (label, key)
+);
+CREATE TABLE IF NOT EXISTS tenant_maps (
+	label      TEXT PRIMARY KEY,
+	snapshot   BLOB NOT NULL,
+	updated_at INTEGER NOT NULL
 );`
 
 // OpenSQLiteNotes opens (creating if needed) the database at path. WAL keeps
@@ -325,6 +330,52 @@ func (s *SQLiteNotes) Delete(ctx context.Context, label string) error {
 	delete(s.known, label)
 	s.mu.Unlock()
 	return nil
+}
+
+// maxSQLiteMap is far below SQLite's own limit for one value (1 GB).
+const maxSQLiteMap = 256 << 20
+
+// MaxMapBytes implements MapStore.
+func (s *SQLiteNotes) MaxMapBytes() int { return maxSQLiteMap }
+
+// Maps implements MapStore.
+func (s *SQLiteNotes) Maps(ctx context.Context) ([]StoredMap, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT label, length(snapshot), updated_at FROM tenant_maps ORDER BY label`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StoredMap
+	for rows.Next() {
+		var m StoredMap
+		var at int64
+		if err := rows.Scan(&m.Label, &m.Bytes, &at); err != nil {
+			return nil, err
+		}
+		m.UpdatedAt = time.Unix(at, 0)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// LoadMap implements MapStore.
+func (s *SQLiteNotes) LoadMap(ctx context.Context, label string) ([]byte, error) {
+	var b []byte
+	err := s.db.QueryRowContext(ctx, `SELECT snapshot FROM tenant_maps WHERE label = ?`, label).Scan(&b)
+	return b, err
+}
+
+// PutMap implements MapStore.
+func (s *SQLiteNotes) PutMap(ctx context.Context, label string, snapshot []byte) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tenant_maps (label, snapshot, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(label) DO UPDATE SET snapshot = excluded.snapshot, updated_at = excluded.updated_at`, label, snapshot, nowUnix())
+	return err
+}
+
+// DeleteMap implements MapStore.
+func (s *SQLiteNotes) DeleteMap(ctx context.Context, label string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tenant_maps WHERE label = ?`, label)
+	return err
 }
 
 func sum(b []byte) string {

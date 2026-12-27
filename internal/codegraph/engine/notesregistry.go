@@ -11,7 +11,6 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
@@ -437,19 +436,17 @@ const TenantLabelPrefix = "mem."
 // TenantMapLabel is the memory map of a tenant.
 func TenantMapLabel(tenant string) string { return TenantLabelPrefix + tenant }
 
-// TenantVisibility is the rule for a caller bound to tenant: it sees every map
-// that is not some tenant's memory, and its own tenant's. An empty tenant is
-// a caller with none, and sees no tenant's memory.
-func TenantVisibility(tenant string) func(label string) bool {
-	own := ""
-	if tenant != "" {
-		own = TenantMapLabel(tenant)
+// TenantVisibility is the rule for a caller bound to tenants: it sees every
+// shared map, and the memory and the maps of its own tenants (LabelTenant). A
+// caller with none, or with only the empty tenant, sees the shared maps.
+func TenantVisibility(tenants ...string) func(label string) bool {
+	own := map[string]bool{}
+	for _, t := range tenants {
+		own[t] = t != ""
 	}
 	return func(label string) bool {
-		if strings.HasPrefix(label, TenantLabelPrefix) {
-			return label == own
-		}
-		return true
+		t, owned := LabelTenant(label)
+		return !owned || own[t]
 	}
 }
 
