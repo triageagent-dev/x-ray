@@ -22,6 +22,8 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -67,7 +69,11 @@ func memorySummary(label string) string {
 // expires is when the note dies; zero means never, and then no "expires"
 // attribute is written at all (see expiresAt).
 func noteResult(n Note, at, expires time.Time) (rel string, res parser.Result, name string) {
-	name = at.UTC().Format("20060102T150405.000Z")
+	// The time alone is no name: two notes can be saved within a millisecond, and the
+	// second would replace the first.
+	b := make([]byte, 4)
+	_, _ = rand.Read(b) // never fails (crypto/rand)
+	name = at.UTC().Format("20060102T150405.000Z") + "-" + hex.EncodeToString(b)
 	if s := slug(n.Title); s != "" {
 		name += "-" + s
 	}
@@ -234,8 +240,11 @@ func (r *Registry) Remember(ctx context.Context, label string, n Note) (Remember
 		return Remembered{}, err
 	}
 	e.mu.RLock()
-	stored := e.storeBacked
+	stored, followed := e.storeBacked, e.followed
 	e.mu.RUnlock()
+	if followed {
+		return Remembered{}, fmt.Errorf("remember into %s: %w", e.label, ErrFollowed)
+	}
 	if !r.writable && !stored {
 		// A notes store makes the registry willing to remember, but only into maps the
 		// store holds: a map that lives in a read-only file would keep the note in
@@ -316,8 +325,11 @@ func (r *Registry) Forget(ctx context.Context, label, qn string) (Forgotten, err
 		return Forgotten{}, err
 	}
 	e.mu.RLock()
-	ixr := e.ixr
+	ixr, followed := e.ixr, e.followed
 	e.mu.RUnlock()
+	if followed {
+		return Forgotten{}, fmt.Errorf("forget in %s: %w", e.label, ErrFollowed)
+	}
 	if ixr == nil {
 		return Forgotten{}, fmt.Errorf("map %q is not loaded", label)
 	}
@@ -386,8 +398,12 @@ func (r *Registry) sweepExpired(ctx context.Context, e *projectEntry, now time.T
 		return removed, fmt.Errorf("sweep %s: %w", e.label, err)
 	}
 	e.mu.Lock()
-	e.dirty = true
+	followed := e.followed
+	e.dirty = !followed
 	e.mu.Unlock()
+	if followed {
+		return removed, nil // hidden here at once; the replica that writes the map removes it from the store
+	}
 	if err := r.flush(ctx, e); err != nil && !errors.Is(err, ErrVectorsLeft) {
 		return removed, err
 	}

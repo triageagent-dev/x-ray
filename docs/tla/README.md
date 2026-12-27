@@ -64,6 +64,9 @@ late write and two writes at once do occur in it.
 | `Recovers`, `Answers` (`ShardLive.cfg`) | 2 | 1 | 2 | 1 |
 | `Recovers`, `Answers` | 3 | 1 | 1 | 1 |
 
+In the code a replica the leader has chosen is first *joining*, and the primary makes it a reader when it counts it in. In the
+model `AddReader` is that write of the primary, together with its `Learn`; the model also allows it at any other time.
+
 Taken for granted: the leader sees a lease as expired only after its owner stopped trusting it, and a request does not
 live longer than the mark of a forgotten note. Not modelled: a search marked as possibly out of date, passing a request on,
 the embedder, limits, and how shards are spread.

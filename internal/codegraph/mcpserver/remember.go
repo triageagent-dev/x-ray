@@ -198,3 +198,6 @@ func parseAttrs(s string) (map[string]string, error) {
 	}
 	return out, nil
 }
+
+// WritesNotes reports whether the tool of that name changes notes.
+func WritesNotes(tool string) bool { return tool == "remember" || tool == "forget" }

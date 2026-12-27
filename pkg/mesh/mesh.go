@@ -56,6 +56,7 @@ const (
 	dialTimeout = 10 * time.Second
 	pongWait    = 60 * time.Second
 	pingEvery   = 20 * time.Second
+	nameWait    = 2 * time.Second // for a connected peer to say its name
 )
 
 // Frame is one message on the mesh.
@@ -199,17 +200,12 @@ func (m *Mesh) HandleRequest(kind string, fn RequestHandler) {
 // into reply (nil to ignore it). Use it when exactly one replica must decide:
 // the same question broadcast to all would be answered by each on its own. It
 // fails with ErrNoPeer when this replica is not connected to the one asked, and
-// with ctx's error when no answer comes.
+// with ctx's error when no answer comes. A peer says its name just after it is
+// connected; Request waits a moment for one that has not yet.
 func (m *Mesh) Request(ctx context.Context, origin, kind string, v, reply any) error {
-	var pc *peerConn
-	for _, c := range m.connected() {
-		if o, _ := c.origin.Load().(string); o == origin {
-			pc = c
-			break
-		}
-	}
-	if pc == nil {
-		return ErrNoPeer
+	pc, err := m.peerNamed(ctx, origin)
+	if err != nil {
+		return err
 	}
 	id := m.nextID.Add(1)
 	f, ok := m.frame(kind, v, id)
@@ -231,6 +227,31 @@ func (m *Mesh) Request(ctx context.Context, origin, kind string, v, reply any) e
 		return json.Unmarshal(raw, reply)
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// peerNamed returns the connection to the replica called origin. While a connected
+// peer has not said its name yet, it can be the one: it is waited for, up to
+// nameWait.
+func (m *Mesh) peerNamed(ctx context.Context, origin string) (*peerConn, error) {
+	until := time.Now().Add(nameWait)
+	for {
+		unnamed := false
+		for _, c := range m.connected() {
+			o, _ := c.origin.Load().(string)
+			if o == origin {
+				return c, nil
+			}
+			unnamed = unnamed || o == ""
+		}
+		if !unnamed || !time.Now().Before(until) {
+			return nil, ErrNoPeer
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 

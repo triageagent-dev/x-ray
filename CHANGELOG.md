@@ -4,6 +4,19 @@
 
 ### Added
 - **Generic OpenID Connect sign-in (ADR-074).** `--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret` and `--oidc-group` (or `OIDC_*`, chart `oidc.secretName`). Authentik, Keycloak, Dex and similar issuers work through discovery. Only accounts in that group get a session: the check is on the ID token's groups claim (`--oidc-groups-claim`, default `groups`). The ID token signature is verified against the issuer JWKS. The session id is `oidc:<sub>`. Without `--oidc-group` the server refuses to start unless `--allow-any-user`. `--access-users` and `--access-admins` take `oidc:<sub>`. Existing deployments derive the same session and MCP signing keys.
+- First part of ADR-073, not in use yet: `internal/shard` has the replica leases that can be ended, the shard map, and the leader's step that spreads 64 shards over the replicas (`TestReplicas_NeverTwoPrimariesUnderRandomFaults`, `TestLeader_*`, `TestLease_*`, `TestPlan_*`).
+- `-store cells`: every note's cell carries the number of its shard in a label. Notes without one get it within a minute (`TestLabelShards_GivesOlderNotesTheirShard`).
+- Second part of ADR-073, not in use yet: a replica holds only the shards the map gives it (`shard.Replica`) and follows their notes in the cluster with a watch, vectors included, writing nothing (`cellstore.Follower`; `TestReplicas_EachHoldsOnlyItsShards`, `TestFollower_*`, `TestReplica_StartsOverWhenItsLeaseIsEnded`). The tests run on an API server in memory (`internal/kubetest`) and, with `KUBEBUILDER_ASSETS`, on a real one.
+- Third part of ADR-073, not in use yet: the primary of a shard saves and forgets notes in the cluster, each write conditional on the version it was based on, and reports success only when every replica that answers searches has the change (`cellstore.Writer`, `shard.Replica.Confirm`; `TestWriter_*`). `TestWriter_NoConfirmedNoteIsMissedOrUndoneUnderFaults` runs 15 s of random faults, longer with `XRAY_FAULTS_FOR`.
+- `serve-snapshots -shards` shares the tenants among several replicas (ADR-073, phase 2). Any replica takes any tenant's request; one that does not hold the tenant passes it over the mesh to one that does, where the token is checked again (`TestShards_*`). Without the API server searches go on, with a note that they may be out of date, and nothing is said to be saved. A planned hand-over of a shard, and an orderly stop, first finish the writes under way (`TestWriter_AHandOverWaitsForTheWriteUnderWay`). The chart does not offer it yet, and the UI shows only what its replica holds.
+- With `-shards`, limits for each tenant: `-tenant-requests`, `-tenant-writes-per-minute`, `-tenant-notes`, `-tenant-notes-mb`. The embedder takes searches before writes and writes before background work, and tenants in turn (`-embed-at-once`; `TestQueue_*`, `TestTenants_*`).
+
+### Changed
+- `-store cells`: a forgotten note leaves an empty cell for ten minutes, so a write that was delayed on its way cannot bring the note back (`TestForget_ADelayedCreateDoesNotBringTheNoteBack`, `TestSweepMarks_RemovesAMarkOnlyAfterItsTime`). Nothing of the note stays in it. Forgetting now needs the right to update cells, which saving a note already needs.
+
+### Fixed
+- Two free notes (saved without project and name) within the same millisecond got the same name, and the second replaced the first. The name of a free note now ends in a random part (`TestRemember_FreeNotesOfOneMomentHaveNamesOfTheirOwn`). Notes saved before keep their names.
+- Mesh: a request to one replica by name failed in the moment between the connection and that replica saying its name. It waits up to two seconds for the name (`TestRequest_WaitsForAPeerThatHasNotSaidItsName`). A sign-in completed on another replica right after the two connected could be refused by this.
 
 ## [2.24.0] - 2026-12-27
 

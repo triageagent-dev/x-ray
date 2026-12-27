@@ -1,6 +1,9 @@
 # ADR-073: Shards, Primaries and Read Replicas
 
-**Status:** Proposed. Nothing is built. The protocol is modelled in `docs/tla/Shard.tla`.
+**Status:** Phases 1 and 2 implemented, behind `serve-snapshots -shards`: leases, shard map, leader and replicas (`internal/shard`),
+notes followed and written with confirmation (`internal/codegraph/cellstore`), requests passed on (`cmd/xray/graph_shards.go`)
+and limits (`internal/codegraph/limits`). The chart does not offer it. Phases 3 and 4 and section 8 are not built. The protocol is
+modelled in `docs/tla/Shard.tla`.
 
 ## Context
 
@@ -83,10 +86,15 @@ one of them TLC finds a history that breaks a guarantee.
 | 8 | A replica that renews its lease but does not follow the store or answer the others has its lease ended | writes of its shards wait for ever |
 | 9 | A forgotten note leaves a mark for 10 minutes, longer than any request can live | a delayed write brings a forgotten note back |
 
-**Counting in (4).** The reader sends "count me in" with its id and the shard to the primary the map names. The primary reads the
-map from the store, checks that the id is a reader of the shard there, asks it from then on about every write, and only
-then says yes. If the primary does not know the shard, dies or does not answer, the reader reads the map again and asks the
-one it names, or finds itself named primary.
+**Counting in (4).** The leader gives a shard to a replica as *joining*. A joining replica answers nothing, and no write waits
+for it. It asks the primary the map names to count it in. The primary reads the map from the store, and if the replica
+is joining there, makes it a *reader* by a conditional write, and only then says yes. So the primary itself writes every
+reader into the map, and knows whom to ask. If the primary dies or does not answer, the replica asks the next one the map names, or
+finds itself named primary. A replica that can reach the API server but no other replica never gets further than joining, and
+does not hold up a write.
+
+A replica that starts while others live waits until it reaches one of them before it takes a lease. When every replica is cut off
+from every other, their leases end one after another and one goes on alone.
 
 **A consistent read (5)** is a list with `resourceVersion` left empty, page by page, and a watch from the version it
 returned. A list with `resourceVersion=0`, and the first list of a controller-runtime cache, may be old and must not be used here.
@@ -97,8 +105,9 @@ in its own memory: if the reader dies, it starts again at rule 4 and owes nothin
 
 **A replica that stalls (8).** Asked about a write it has not seen, a reader reads that note from the store. If that fails for 5 s it
 stops answering for the shard, says so, and starts again at rule 4. A replica that cannot do its work for any shard
-stops renewing. One that does not answer the primary for 5 s is reported to the leader, which ends its lease. A renewal
-proves only that the process runs.
+stops renewing. When one does not answer the primary for 5 s, the primary ends its lease: ending a lease is a conditional
+write that needs no leader, and only the leader then gives the shards away. A primary that reaches no other replica at all is the one cut
+off, and gives up its own lease. A renewal proves only that the process runs.
 
 **Writes at once, and conflicts.** The primary works on many notes at once and on one write at a time for each note. Every
 write is conditional on the version it was based on. A conflict (409) comes from a former primary's late write or from a person
@@ -106,13 +115,17 @@ who edited the cell. The primary reads the note again and tries again, up to 5 t
 what is there. After that the caller gets an error that says nothing was saved. If the store did not answer, the caller hears
 "may be saved".
 
+A confirmation always stands for a change of the cell. Forgetting a note that is already forgotten writes its mark once more:
+without that, a save sent earlier could still land after the confirmed "forget".
+
 ### 5. What a caller sees
 
 | Event | Searches | Writes |
 |---|---|---|
-| A replica stops in order (update, scale down) | go on | wait for the hand-over |
-| A reader dies or stalls | go on, on the other holders | its shards wait until its lease is ended, about 15 s, or 20 s for a stall |
-| A primary dies | go on, on the readers | its shards wait about 15 s, until a reader has taken over |
+| A shard moves, or a replica stops in order (update, scale down) | go on | the ones under way are finished first, the next ones wait for the hand-over |
+| A reader dies or does not answer | go on, on the other holders | its shards wait until its lease is ended and waited out, 20 to 25 s |
+| A reader's watch stalls | go on, on the other holders | its shards wait 4 s; the reader then loads them again |
+| A primary dies | go on, on the readers | its shards wait until a reader has taken over, 15 to 20 s |
 | The leader dies | go on | go on; no shard moves until there is a new one, about 15 s, which adds to the waits above |
 | Every holder of a shard dies at once | wait until another replica has loaded it | the same; nothing confirmed is lost |
 | A new reader loads a shard | go on, on the other holders | go on |
@@ -126,7 +139,8 @@ second one.
 
 ### 6. One tenant and the others
 
-Limits are counted per tenant where the tenant lives: searches at once, writes a minute, notes, bytes. In the
+Limits are counted per tenant on the replica that answers: requests at once, writes a minute, notes, bytes. Only the primary
+writes, so the last three are exact; with one reader a tenant can have twice the requests at once. In the
 embedder a search goes before a write, and a write before background work; tenants take turns. Each replica
 has its own embedder, so its load is split as the shards are. Private data is in the memory of the holders only.
 

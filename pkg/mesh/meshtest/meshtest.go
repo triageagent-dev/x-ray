@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -137,4 +139,25 @@ func Group(t *testing.T, n int) []*mesh.Mesh {
 		out[i] = mesh.New(mesh.Config{Self: fmt.Sprintf("r%d", i), Address: addrs[i], StaticPeers: peers, TLS: tc, DialInterval: 50 * time.Millisecond, Logger: zerolog.Nop()})
 	}
 	return out
+}
+
+// WriteTLS writes ca.crt, tls.crt and tls.key of a mesh of its own into dir, as
+// mesh.LoadTLS reads them.
+func WriteTLS(t *testing.T, dir string) {
+	t.Helper()
+	ca, caPEM := newCA(t)
+	c := issue(t, ca, 2)
+	key, err := x509.MarshalPKCS8PrivateKey(c.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{
+		"ca.crt":  caPEM,
+		"tls.crt": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Certificate[0]}),
+		"tls.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
