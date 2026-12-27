@@ -15,6 +15,35 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/kubetest"
 )
 
+type followFunc func(ctx context.Context, s int, loaded func())
+
+func (f followFunc) Follow(ctx context.Context, s int, loaded func()) { f(ctx, s, loaded) }
+func (followFunc) Has(int, string) bool                               { return true }
+
+// network connects the replicas of a test.
+type network struct {
+	mu   sync.Mutex
+	pods map[string]*Replica
+}
+
+func (n *network) add(pod string, r *Replica) {
+	n.mu.Lock()
+	n.pods[pod] = r
+	n.mu.Unlock()
+}
+
+func (n *network) Reachable() int { return len(n.pods) - 1 }
+
+func (n *network) Ask(ctx context.Context, q Question) (Answer, error) {
+	n.mu.Lock()
+	r := n.pods[PodOf(q.To)]
+	n.mu.Unlock()
+	if r == nil {
+		return Answer{}, errors.New("no such pod")
+	}
+	return r.Answer(ctx, q), nil
+}
+
 // A replica whose lease is ended drops every shard, comes back under a new id and
 // gets shards again. Meanwhile no shard has two primaries, and no replica holds a
 // shard twice.
@@ -29,8 +58,9 @@ func TestReplica_StartsOverWhenItsLeaseIsEnded(t *testing.T) {
 	defer cancel()
 	var mu sync.Mutex
 	following := map[string]map[int]bool{"a": {}, "b": {}}
+	net := &network{pods: map[string]*Replica{}}
 	start := func(pod string) *Replica {
-		r := &Replica{Store: st, Pod: pod, Logger: zerolog.Nop(), Follow: func(ctx context.Context, s int, loaded func()) {
+		r := &Replica{Store: st, Pod: pod, Logger: zerolog.Nop(), Peers: net, Shards: followFunc(func(ctx context.Context, s int, loaded func()) {
 			mu.Lock()
 			if following[pod][s] {
 				t.Errorf("%s follows shard %d twice", pod, s)
@@ -43,7 +73,8 @@ func TestReplica_StartsOverWhenItsLeaseIsEnded(t *testing.T) {
 			mu.Lock()
 			delete(following[pod], s)
 			mu.Unlock()
-		}}
+		})}
+		net.add(pod, r)
 		wg.Add(1)
 		go func() { defer wg.Done(); r.Run(ctx) }()
 		return r
@@ -56,14 +87,11 @@ func TestReplica_StartsOverWhenItsLeaseIsEnded(t *testing.T) {
 	whole := func() bool {
 		all := true
 		for s := range Count {
-			_, p0 := reps[0].Holds(s)
-			_, p1 := reps[1].Holds(s)
+			p0, p1 := reps[0].Writes(s), reps[1].Writes(s)
 			if p0 && p1 {
 				t.Fatalf("shard %d has two primaries", s)
 			}
-			h0, _ := reps[0].Holds(s)
-			h1, _ := reps[1].Holds(s)
-			all = all && h0 && h1 && (p0 || p1)
+			all = all && reps[0].Serves(s) && reps[1].Serves(s) && (p0 || p1)
 		}
 		return all
 	}

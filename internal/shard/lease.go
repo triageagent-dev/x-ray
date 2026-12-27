@@ -56,7 +56,7 @@ func newLease(ctx context.Context, c client.Client, ns, id string, now func() ti
 	l := &Lease{c: c, ns: ns, id: id, now: now}
 	at := now()
 	stamp := metav1.NewMicroTime(at)
-	secs := int32(WaitFor / time.Second)
+	secs := int32(max(1, WaitFor/time.Second))
 	obj := &coordv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: ns, Labels: map[string]string{LabelLease: "true"}, Annotations: map[string]string{}},
 		Spec:       coordv1.LeaseSpec{HolderIdentity: &id, LeaseDurationSeconds: &secs, AcquireTime: &stamp, RenewTime: &stamp},

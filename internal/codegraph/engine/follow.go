@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
@@ -131,7 +133,98 @@ func (ixr *Indexer) applyStored(notes []StoredNote, own EmbedFingerprint) error 
 	ixr.buildGraphLocked()
 	ixr.ix.Reindex()
 	ixr.ix.PruneCache()
+	if len(ixr.stale) > 0 {
+		kept := ixr.ix.CacheSnapshot()
+		maps.DeleteFunc(ixr.stale, func(text, _ string) bool { _, ok := kept[text]; return !ok })
+	}
 	ixr.lastBuilt = time.Now()
 	hub.PublishChange(hub.ChangeEvent{Op: "update", Paths: paths})
 	return nil
 }
+
+// PrepareNote makes of n what is stored in the map label, with its vector. It keeps
+// nothing: the note is held when the store has it and this replica has followed.
+func (r *Registry) PrepareNote(ctx context.Context, label string, n Note) (StoredNote, Remembered, error) {
+	if strings.TrimSpace(n.Text) == "" {
+		return StoredNote{}, Remembered{}, fmt.Errorf("text is required: a note with nothing in it cannot be found again")
+	}
+	at := time.Now()
+	expires := r.expiresAt(n, at)
+	rel, res, name := noteResult(n, at, expires)
+	out := StoredNote{Rel: rel, Result: res, Fingerprint: r.fingerprint.Digest()}
+	vecs, err := r.embedder.EmbedBatch(ctx, []string{out.text()})
+	if err != nil {
+		return StoredNote{}, Remembered{}, fmt.Errorf("embed the note: %w", err)
+	}
+	if len(vecs) != 1 {
+		return StoredNote{}, Remembered{}, fmt.Errorf("embed the note: %d vectors for one text", len(vecs))
+	}
+	out.Vec = vecs[0]
+	return out, Remembered{Map: label, QN: repoRelPath(label, rel+"::"+name), At: at, Expires: expires}, nil
+}
+
+// FollowedNotes is how many notes a followed map holds.
+func (r *Registry) FollowedNotes(label string) int {
+	if ixr := r.followed(label); ixr != nil {
+		return ixr.Graph().Stats().ByKind[memoryKind]
+	}
+	return 0
+}
+
+func (r *Registry) followed(label string) *Indexer {
+	r.mu.RLock()
+	e := r.entries[label]
+	r.mu.RUnlock()
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.followed {
+		return nil
+	}
+	return e.ixr
+}
+
+// FindFollowed returns the file and the qualified name of a note of a followed map,
+// asked for by one of the two: its qn, or the key it was saved under.
+func (r *Registry) FindFollowed(label, qn, key string) (rel, name string, err error) {
+	ixr := r.followed(label)
+	if ixr == nil {
+		return "", "", fmt.Errorf("no map named %q", label)
+	}
+	if key != "" {
+		rel := "memory/" + key + ".md"
+		for _, n := range ixr.Graph().Nodes() {
+			if n.Kind == memoryKind && n.FilePath == rel {
+				return rel, n.QN, nil
+			}
+		}
+		return "", "", fmt.Errorf("no memory %q in map %q", key, label)
+	}
+	n, ok := ixr.Graph().Get(qn)
+	if !ok || n.Kind != memoryKind {
+		return "", "", fmt.Errorf("no note %q in map %q (it may have expired or been forgotten already; recall lists what is there)", qn, label)
+	}
+	return n.FilePath, n.QN, nil
+}
+
+// NoteExpired reports whether a stored note's time is over.
+func NoteExpired(res parser.Result, now time.Time) bool {
+	for _, n := range res.Nodes {
+		if t, err := time.Parse(time.RFC3339, n.Attrs[expiresAttr]); err == nil && !t.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// EmbedStored embeds the texts of stored notes and names the embedder. What failed
+// is missing from the result.
+func (r *Registry) EmbedStored(ctx context.Context, texts []string) (map[string][]float32, string, error) {
+	vecs, err := embedEach(ctx, r.embedder, texts)
+	return vecs, r.fingerprint.Digest(), err
+}
+
+// FingerprintDigest names the embedder of this registry in stored notes.
+func (r *Registry) FingerprintDigest() string { return r.fingerprint.Digest() }

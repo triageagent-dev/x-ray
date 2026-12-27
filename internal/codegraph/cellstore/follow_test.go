@@ -272,10 +272,12 @@ func TestReplicas_EachHoldsOnlyItsShards(t *testing.T) {
 		var wg sync.WaitGroup
 		defer wg.Wait()
 		defer cancel()
+		net := &testNet{pods: map[string]*shard.Replica{}}
 		start := func(name string) *pod {
 			p := &pod{reg: reader(), done: make(chan struct{})}
 			f := fastFollower(c, p.reg)
-			p.rep = &shard.Replica{Store: st, Pod: name, Follow: f.Follow, Logger: zerologNop()}
+			p.rep = &shard.Replica{Store: st, Pod: name, Shards: f, Peers: net, Logger: zerologNop()}
+			net.add(name, p.rep)
 			run, stop := context.WithCancel(ctx)
 			p.stop = stop
 			wg.Add(1)
@@ -293,11 +295,10 @@ func TestReplicas_EachHoldsOnlyItsShards(t *testing.T) {
 			for s := range shard.Count {
 				primaries, holders := 0, 0
 				for _, p := range pods {
-					h, prim := p.rep.Holds(s)
-					if h {
+					if p.rep.Serves(s) {
 						holders++
 					}
-					if prim {
+					if p.rep.Writes(s) {
 						primaries++
 					}
 				}
@@ -308,7 +309,7 @@ func TestReplicas_EachHoldsOnlyItsShards(t *testing.T) {
 			for i, p := range pods {
 				n := 0
 				for _, label := range tenants {
-					holds, _ := p.rep.Holds(ShardOf(label))
+					holds := p.rep.Holds(ShardOf(label))
 					got := texts(p.reg, label)
 					if !holds && len(got) > 0 {
 						return fmt.Sprintf("replica %d has notes of %s, which is not its", i, label)
@@ -318,7 +319,7 @@ func TestReplicas_EachHoldsOnlyItsShards(t *testing.T) {
 					}
 				}
 				for s := range shard.Count {
-					if h, _ := p.rep.Holds(s); h {
+					if p.rep.Holds(s) {
 						n++
 					}
 				}

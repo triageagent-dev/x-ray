@@ -50,7 +50,7 @@ func Plan(m *Map, v View) *Map {
 	for s := range out {
 		h := &out[s]
 		dead := func(id string) bool { return v.Gone[id] }
-		h.Readers = slices.DeleteFunc(h.Readers, dead)
+		h.Readers, h.Joining = slices.DeleteFunc(h.Readers, dead), slices.DeleteFunc(h.Joining, dead)
 		h.Leaving = slices.DeleteFunc(h.Leaving, func(id string) bool { return dead(id) || !h.Holds(id) })
 		if dead(h.Primary) {
 			h.Primary = ""
@@ -97,21 +97,27 @@ func Plan(m *Map, v View) *Map {
 			}
 			if best != "" {
 				h.Primary, h.Readers = best, without(h.Readers, best)
+			} else if len(h.Joining) > 0 && slices.ContainsFunc(h.Joining, func(id string) bool { return live[id] }) {
+				// Nobody answers for the shard any more. One that has begun to load it is as
+				// good as any: a primary loads it from the store before it does anything.
+				i := slices.IndexFunc(h.Joining, func(id string) bool { return live[id] })
+				h.Primary = h.Joining[i]
+				h.Joining = without(h.Joining, h.Primary)
 			} else if id := lightest(func(string) bool { return true }); id != "" {
 				h.Primary = id
 				load[id] += weight(s)
 			}
 		}
 		// A holder that is leaving does not count: its place is filled first.
-		for h.Primary != "" && len(h.Readers)-len(h.Leaving) < v.Readers {
+		for h.Primary != "" && h.spare() < v.Readers {
 			id := lightest(func(id string) bool { return !h.Holds(id) })
 			if id == "" {
 				break
 			}
-			h.Readers = append(h.Readers, id)
+			h.Joining = append(h.Joining, id)
 			load[id] += weight(s)
 		}
-		if len(h.Leaving) > 0 || len(h.Readers) > v.Readers {
+		if len(h.Leaving) > 0 || h.spare() > v.Readers {
 			moving++
 		}
 	}
@@ -126,7 +132,7 @@ func Plan(m *Map, v View) *Map {
 		}
 		heavy := slices.MaxFunc(h.all(), func(a, b string) int { return load[a] - load[b] })
 		w := weight(s)
-		if len(h.Readers) <= v.Readers {
+		if h.spare() <= v.Readers {
 			if moving >= v.MaxMoves {
 				continue
 			}
@@ -135,7 +141,7 @@ func Plan(m *Map, v View) *Map {
 			if to == "" || load[heavy]-load[to] <= w {
 				continue
 			}
-			h.Readers = append(h.Readers, to)
+			h.Joining = append(h.Joining, to)
 			load[to] += w
 			moving++
 			continue
@@ -149,9 +155,12 @@ func Plan(m *Map, v View) *Map {
 	return out
 }
 
+// spare is how many holders a shard has besides one, not counting those that leave.
+func (h *Holders) spare() int { return len(h.Readers) + len(h.Joining) - len(h.Leaving) }
+
 func equal(a, b *Map) bool {
 	for i := range a {
-		if a[i].Primary != b[i].Primary || !slices.Equal(a[i].Readers, b[i].Readers) || !slices.Equal(a[i].Leaving, b[i].Leaving) {
+		if a[i].Primary != b[i].Primary || !slices.Equal(a[i].Readers, b[i].Readers) || !slices.Equal(a[i].Joining, b[i].Joining) || !slices.Equal(a[i].Leaving, b[i].Leaving) {
 			return false
 		}
 	}

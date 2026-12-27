@@ -64,18 +64,23 @@ func (n *Notes) mark(ctx context.Context, name string) error {
 		if forgotten(&cur) {
 			return nil
 		}
-		if cur.Labels == nil {
-			cur.Labels = map[string]string{}
-		}
-		cur.Labels[labelForgotten] = "true"
-		label := cur.Annotations[annMap]
-		cur.Annotations = map[string]string{annMap: label}
-		cur.Spec = mcell.MemoryCellSpec{
-			ID: name, Kind: kindNote, Scope: "private", Subject: label, Title: "Forgotten note",
-			Confidence: "1.0", Status: statusForgotten, CreatedAt: now(), UpdatedAt: now(),
-		}
+		makeMark(&cur)
 		return client.IgnoreNotFound(n.c.Update(ctx, &cur))
 	})
+}
+
+// makeMark makes the cell of a note its mark.
+func makeMark(c *mcell.MemoryCell) {
+	if c.Labels == nil {
+		c.Labels = map[string]string{}
+	}
+	c.Labels[labelForgotten] = "true"
+	label := c.Annotations[annMap]
+	c.Annotations = map[string]string{annMap: label}
+	c.Spec = mcell.MemoryCellSpec{
+		ID: c.Name, Kind: kindNote, Scope: "private", Subject: label, Title: "Forgotten note",
+		Confidence: "1.0", Status: statusForgotten, CreatedAt: now(), UpdatedAt: now(),
+	}
 }
 
 // SweepMarks removes the marks that have stood long enough and returns how many.
