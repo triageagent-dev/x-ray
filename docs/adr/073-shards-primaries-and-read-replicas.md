@@ -40,42 +40,86 @@ Two objects are added:
 - **The shard map**, one object: the primary and the readers of each shard. Every write to it is conditional on the
   version that was read, so two leaders at once do no harm.
 
+Each start of a replica, and each return after a lost lease, takes a new id: the pod's name and a random part. The
+lease, the shard map and the mesh use that id. The pod's name alone, which `pkg/leaderlease` uses today, would give
+a restarted container the rights of its former life.
+
 ### 3. The path of a request
 
 Any replica takes any request: it checks the token, finds the shard and answers, or passes the request to a replica that
-holds it, over the mesh's mutual TLS. A search goes to the least busy holder, a write to the primary. The caller's token
-goes with it and is checked again there. A replica that does not hold the shard refuses, and the first one reads
-the map again.
+holds it. A search goes to the least busy holder, a write to the primary. A replica that does not hold the shard
+refuses, and the first one reads the map again.
 
-### 4. Seven rules
+**What passes between replicas goes over the mesh only** (`pkg/mesh`): requests passed on, "count me in", "do you have
+this change". It has its own port and its own certificate authority. The server port does not serve these calls, also not with
+`-tls-require-client-cert`: agents hold certificates of that authority.
+
+- **Where to.** The map names a replica's id, never an address to call. A request goes out on the mesh connection of that
+  id, and the mesh dials and accepts only pods its headless Service resolves to. Nothing in a request can choose the target.
+- **What.** A message with fixed fields: tenant, operation, body, and the caller's credential. No header of the original request
+  is passed on, `X-Forwarded-*` included.
+- **Who.** The holder checks the credential and the tenant again, as if the caller had come to it. It believes nothing
+  the first replica says about the caller. The mesh certificate is the same for all pods, so it proves a pod of the release and no
+  more. A message passed on is not passed on again.
+- **Browsers.** A session holds no token, so none can be passed on. Sessions become known to every replica over the
+  mesh, stored under a hash of their id and sealed, as the memory server does (ADR-068), and a sign-out removes them everywhere.
+  The holder looks the session up itself and checks its subject's access again.
+
+### 4. The rules
 
 Kubernetes cannot write a lease and a note in one transaction. A paused replica can wake up and finish a write
 after another took its place, so "one primary holds the lease" is not enough. The model needs each of these: without any
 one of them TLC finds a history that breaks a guarantee.
 
-| Rule | Without it |
-|---|---|
-| A replica trusts its lease for 10 s after the last renewal was sent; the leader waits 15 s | two primaries |
-| The leader ends the lease in the store first, by a conditional write, and gives the shard away after that | a late renewal revives the old primary: two primaries |
-| A write is confirmed when every reader of the shard has it | a search misses a saved note |
-| A new reader answers only after the primary counts it in | a search misses a note saved while it was joining |
-| It then lists the shard from etcd, not from the API server's cache | a search misses older notes |
-| A live replica is asked to give a shard up; it stops first and then takes itself out of the map | a search on the dropped reader misses new notes |
-| A forgotten note leaves a mark for 10 minutes, longer than any request can live | a delayed write brings a forgotten note back |
+| | Rule | Without it |
+|---|---|---|
+| 1 | A replica trusts its lease for 10 s after the last renewal was sent; the leader waits 15 s | two primaries |
+| 2 | The leader ends the lease in the store first, by a conditional write, waits, and gives the shard away after that | a late renewal revives the old primary: two primaries |
+| 3 | A write is confirmed when every reader that answers searches has it | a search misses a saved note |
+| 4 | A new reader answers only after the primary counts it in | a search misses a note saved while it was joining |
+| 5 | It then lists the shard with a consistent read | a search misses older notes |
+| 6 | A reader that is still loading lets writes go on, and answers searches once it has every change it let go | a search misses a note saved while it was loading |
+| 7 | A live replica is asked to give a shard up; it stops first and then takes itself out of the map | a search on the dropped reader misses new notes |
+| 8 | A replica that renews its lease but does not follow the store or answer the others has its lease ended | writes of its shards wait for ever |
+| 9 | A forgotten note leaves a mark for 10 minutes, longer than any request can live | a delayed write brings a forgotten note back |
 
-Every write of a note is also conditional on the version it was based on. A replica that lost its lease comes
-back under a new name, so nothing granted to its former life applies to it.
+**Counting in (4).** The reader sends "count me in" with its id and the shard to the primary the map names. The primary reads the
+map from the store, checks that the id is a reader of the shard there, asks it from then on about every write, and only
+then says yes. If the primary does not know the shard, dies or does not answer, the reader reads the map again and asks the
+one it names, or finds itself named primary.
+
+**A consistent read (5)** is a list with `resourceVersion` left empty, page by page, and a watch from the version it
+returned. A list with `resourceVersion=0`, and the first list of a controller-runtime cache, may be old and must not be used here.
+
+**Loading (6).** The primary's question carries the note and its version. A loading reader writes both down before it answers
+"still loading", and answers searches only when its watch has shown it each of them at that version or a later one. The list is
+in its own memory: if the reader dies, it starts again at rule 4 and owes nothing.
+
+**A replica that stalls (8).** Asked about a write it has not seen, a reader reads that note from the store. If that fails for 5 s it
+stops answering for the shard, says so, and starts again at rule 4. A replica that cannot do its work for any shard
+stops renewing. One that does not answer the primary for 5 s is reported to the leader, which ends its lease. A renewal
+proves only that the process runs.
+
+**Writes at once, and conflicts.** The primary works on many notes at once and on one write at a time for each note. Every
+write is conditional on the version it was based on. A conflict (409) comes from a former primary's late write or from a person
+who edited the cell. The primary reads the note again and tries again, up to 5 times: "remember" replaces the text, "forget" forgets
+what is there. After that the caller gets an error that says nothing was saved. If the store did not answer, the caller hears
+"may be saved".
 
 ### 5. What a caller sees
 
 | Event | Searches | Writes |
 |---|---|---|
 | A replica stops in order (update, scale down) | go on | wait for the hand-over |
-| A reader dies | go on, on the other holders | its shards wait until its lease is ended, about 15 s |
+| A reader dies or stalls | go on, on the other holders | its shards wait until its lease is ended, about 15 s, or 20 s for a stall |
 | A primary dies | go on, on the readers | its shards wait about 15 s, until a reader has taken over |
-| The leader dies | go on | go on; no shard moves until there is a new one, about 15 s |
+| The leader dies | go on | go on; no shard moves until there is a new one, about 15 s, which adds to the waits above |
 | Every holder of a shard dies at once | wait until another replica has loaded it | the same; nothing confirmed is lost |
-| The API server is away | go on, marked as possibly out of date after 10 s | refused |
+| A new reader loads a shard | go on, on the other holders | go on |
+| The API server is away | go on; after 10 s the answer is marked "may be out of date" | refused |
+
+Rule 1 is about answers without that mark: they, and writes, stop 10 s after the last renewal. A marked answer
+promises only what the replica had, and no guarantee of the model covers it.
 
 A write whose primary died before it answered is reported as "may be saved". Sent again, it is the same note and not a
 second one.
@@ -86,18 +130,40 @@ Limits are counted per tenant where the tenant lives: searches at once, writes a
 embedder a search goes before a write, and a write before background work; tenants take turns. Each replica
 has its own embedder, so its load is split as the shards are. Private data is in the memory of the holders only.
 
-### 7. Maps
+Two heavy tenants can fall in one shard. Their notes are confirmed separately, so a slow write of one does not hold up the
+other's, but they share a primary and its embedder. Taking turns limits that, and the leader can leave such a shard alone
+on a replica. It cannot part the two.
+
+Moving shards must not flood the API server: a replica loads two shards at a time, lists page by page, and waits longer after each
+failure; the leader moves shards at most every 30 s, except to replace a lost holder, and gives none to a replica
+that restarted three times in ten minutes.
+
+### 7. What Kubernetes does and does not protect
+
+- **A replica can write every tenant's cells and the shard map.** RBAC cannot limit it to its shards or to its own lease.
+  The parting of tenants is done by X-Ray, not by the API server, so a replica that is taken over reaches all tenants.
+  Run it in a namespace of its own, with a role limited to that namespace: get, list, watch, create, update and delete on
+  MemoryCells and leases, nothing cluster-wide.
+- **Notes are plain text in their cells**, as every other memory cell is. Whoever may read the cells can read them; this record
+  changes nothing there.
+- **The shard map** names shards and replicas, no tenants.
+
+### 8. Maps
 
 The server embeds no map. A person builds one locally, vectors included, and pushes it to an OCI registry; a cell
 names it by digest. This replaces the uploads of ADR-072. Which registries a tenant may name, and with which key, has
-its own record. Here it only matters that a tenant's maps load where its shard lives.
+its own record, and until that exists no tenant can name one: a reference is an address to call and
+a file to unpack, so it needs an allowed list and the size limits of uploads. Here it only matters that a tenant's
+maps load where its shard lives.
 
 ## Phases
 
-1. **Hold a part.** Shard label on the cells, watch per shard, the mark of a forgotten note, the shard map, the leases.
-2. **Share the work.** Primaries, readers, routing, confirmation. The chart allows more than one replica.
-3. **What is still per pod.** UI sign-in, the live feed, the race for the first admin token, the limits of section 6.
-4. **Prove it.** On a cluster: 3 replicas under load, killed and cut off at random, every confirmed note searched
+1. **Hold a part.** Shard label on the cells, watch per shard, the mark of a forgotten note, the shard map, the leases with an
+   id per start.
+2. **Share the work.** Primaries, readers, the mesh calls of section 3, confirmation, the limits of section 6.
+3. **What is still per pod.** Browser sessions, the live feed, the race for the first admin token. Only now does the chart
+   allow more than one replica.
+4. **Prove it.** On a cluster: 3 replicas under load, killed, cut off and stalled at random, every confirmed note searched
    for on every holder; search speed with 1, 2 and 3 replicas.
 
 No release has a part of this before phase 4 has passed.
@@ -107,6 +173,7 @@ No release has a part of this before phase 4 has passed.
 - With one replica there are no readers to wait for, and it works as today. SQLite is one process and does not change.
 - A tenant must fit in one replica. Splitting a tenant is not planned; a busy one gets more readers.
 - A write waits for the watch of the readers. That is expected to be tens of milliseconds, and is measured in phase 2.
+- A new primary is a reader that already answers searches, if there is one.
 - A dead reader holds up the writes of its shards until its lease ends. The alternative, to confirm without it, lets a
   search miss a saved note.
 - The timings assume that clocks run at nearly the same speed, not that they show the same time.

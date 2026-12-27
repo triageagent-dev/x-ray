@@ -34,8 +34,8 @@ time; the code did neither, and lost notes. An assumption of a model has to be c
 ## Shard
 
 The protocol of [ADR-073](../adr/073-shards-primaries-and-read-replicas.md), before any code: one shard, its primary, its
-readers and the leader, with replicas that crash, lose their lease, come back late, join and leave, and writes that reach
-the store long after their sender is gone.
+readers and the leader, with replicas that crash, lose their lease, come back late, stall while their lease goes on, join, load
+and leave, several writes at once, and writes that reach the store long after their sender is gone.
 
 | Checked | Meaning |
 |---|---|
@@ -44,21 +44,22 @@ the store long after their sender is gone.
 | `OnePrimary` | Two replicas never act as primary at once |
 | `Recovers`, `Answers` | When faults stop, a primary serves again and every write gets an answer (`ShardLive.cfg`) |
 
-They hold with all seven rules on. With any one of them off TLC finds a violation (3 replicas, 3 writes, 2 faults):
+They hold with all rules on. With any one of them off TLC finds a violation (3 replicas, 3 writes, 2 faults):
 
 | Rule off | Violated |
 |---|---|
 | `SelfStop`, `EvictFirst` | `OnePrimary` |
-| `WaitReaders`, `AskFirst`, `FreshList`, `AskLeave` | `SearchFindsConfirmed` |
+| `WaitReaders`, `AskFirst`, `FreshList`, `AskLeave`, `Owes` | `SearchFindsConfirmed` |
 | `Tombstone` | `NothingUndone` |
+| `EndStuck` | `Answers` (2 replicas, 1 write, 1 fault) |
 
-`NoTakeover` and `NoLateWrite` check the model itself: TLC must find them violated, which shows that a takeover and a late
-write do occur in it.
+`NoTakeover`, `NoLateWrite` and `NoTwoWrites` check the model itself: TLC must find them violated, which shows that a takeover, a
+late write and two writes at once do occur in it.
 
 | Checked to the end, all rules on | Replicas | Notes | Writes | Faults |
 |---|---|---|---|---|
 | The three invariants (`Shard.cfg`) | 2 | 1 | 3 | 2 |
-| The three invariants | 2 | 2 | 3 | 2 |
+| The three invariants | 2 | 2 | 2 | 2 |
 | The three invariants | 3 | 1 | 2 | 2 |
 | `Recovers`, `Answers` (`ShardLive.cfg`) | 2 | 1 | 2 | 1 |
 | `Recovers`, `Answers` | 3 | 1 | 1 | 1 |
