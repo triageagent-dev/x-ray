@@ -59,6 +59,7 @@ write do occur in it.
 |---|---|---|---|---|
 | The three invariants (`Shard.cfg`) | 2 | 1 | 3 | 2 |
 | The three invariants | 2 | 2 | 3 | 2 |
+| The three invariants | 3 | 1 | 2 | 2 |
 | `Recovers`, `Answers` (`ShardLive.cfg`) | 2 | 1 | 2 | 1 |
 | `Recovers`, `Answers` | 3 | 1 | 1 | 1 |
 
