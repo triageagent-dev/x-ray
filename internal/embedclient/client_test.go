@@ -2,10 +2,14 @@ package embedclient
 
 import (
 	"bytes"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -353,4 +357,35 @@ func TestScrub_HidesUserinfoAndQuery(t *testing.T) {
 	assert.NotContains(t, got, "tok-user")
 	assert.NotContains(t, got, "q-secret")
 	assert.Contains(t, got, "127.0.0.1:1")
+}
+
+func TestClient_ReusesConnectionsOfABatch(t *testing.T) {
+	var opened atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Millisecond) // so the requests of a round overlap
+		_, _ = w.Write([]byte("{}"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	c, _, err := New(srv.URL, 5*time.Second)
+	require.NoError(t, err)
+	for range 20 {
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				resp, err := c.Get(srv.URL)
+				if assert.NoError(t, err) {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			})
+		}
+		wg.Wait()
+	}
+	assert.LessOrEqual(t, opened.Load(), int32(16), "160 requests, 8 at a time")
 }

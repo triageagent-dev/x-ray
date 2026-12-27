@@ -132,11 +132,57 @@ func (r *Registry) PutOwnedMap(ctx context.Context, tenant, name string, upload 
 		return nil, err
 	}
 
+	snap.Header.Summary = capSummary(name + ": " + strings.TrimSpace(snap.Header.Summary))
+	m, e, err := r.storeOwned(ctx, st, tenant, label, snap, lim, alive)
+	if err != nil {
+		return nil, err
+	}
+	m.Name = name
+	// The one text embedded in the request, once the map is accepted and kept.
+	// Without it the map is found by its name only, until the background pass.
+	if err := r.routeOwned(ctx, e); err != nil {
+		r.logger.Warn().Err(err).Str("map", label).Msg("tenant map: its summary has no vector yet, so only a search that names the map finds it")
+	}
+	r.pokeOwned()
+	return m, nil
+}
+
+// routeWait bounds the embedding of one summary: an upload holds one of a few
+// slots meanwhile, and the background pass tries again.
+const routeWait = 3 * time.Second
+
+// routeOwned gives e the vector of its summary when it has none. With it a search
+// that names no map reaches e before its nodes have their vectors. It is kept in
+// memory only: in the stored header it marks a map whose nodes all have theirs.
+func (r *Registry) routeOwned(ctx context.Context, e *projectEntry) error {
+	e.mu.RLock()
+	has := len(e.summaryVec) > 0
+	e.mu.RUnlock()
+	if has {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, routeWait)
+	defer cancel()
+	vec, err := r.embedder.EmbedQuery(ctx, e.summary)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if len(e.summaryVec) == 0 {
+		e.summaryVec = vec
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+// storeOwned checks snap against the tenant's limits, stores it as label and
+// serves it.
+func (r *Registry) storeOwned(ctx context.Context, st MapStore, tenant, label string, snap *Snapshot, lim MapLimits, alive func() bool) (*OwnedMap, *projectEntry, error) {
 	r.ownedMu.Lock()
 	defer r.ownedMu.Unlock()
 	stored, err := st.Maps(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	others, replaces := 0, false
 	for _, m := range stored {
@@ -147,11 +193,10 @@ func (r *Registry) PutOwnedMap(ctx context.Context, tenant, name string, upload 
 		}
 	}
 	if others >= lim.MaxMaps {
-		return nil, fmt.Errorf("%w: this tenant keeps at most %d", ErrTooManyMaps, lim.MaxMaps)
+		return nil, nil, fmt.Errorf("%w: this tenant keeps at most %d", ErrTooManyMaps, lim.MaxMaps)
 	}
 
 	snap.Header.Label, snap.Header.Fingerprint, snap.Header.BuiltAt = label, r.fingerprint, time.Now()
-	snap.Header.Summary = capSummary(name + ": " + strings.TrimSpace(snap.Header.Summary))
 	if replaces {
 		// A vector that cannot be read back is only embedded again.
 		if old, err := r.readOwned(ctx, st, label); err == nil && old.Header.Fingerprint == r.fingerprint {
@@ -162,27 +207,39 @@ func (r *Registry) PutOwnedMap(ctx context.Context, tenant, name string, upload 
 	// here and not on every search.
 	pending, err := r.prepareOwned(ctx, snap)
 	if err != nil {
-		return nil, fmt.Errorf("the map cannot be served: %w", err)
+		return nil, nil, fmt.Errorf("the map cannot be served: %w", err)
 	}
 	b, err := r.encodeOwned(snap)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Vectors do not compress: count those still to come, or a map that fits now
 	// would be too large to store when it has them.
 	if full, most := len(b)+pending*(4*r.fingerprint.Dims+16), st.MaxMapBytes(); full > most {
-		return nil, fmt.Errorf("%w: with its vectors it takes about %d MiB, this server keeps at most %d MiB a map", ErrMapTooLarge, full>>20+1, most>>20)
+		return nil, nil, fmt.Errorf("%w: with its vectors it takes about %d MiB, this server keeps at most %d MiB a map", ErrMapTooLarge, full>>20+1, most>>20)
 	}
 	if !alive() {
-		return nil, ErrTenantGone
+		return nil, nil, ErrTenantGone
 	}
 	if err := st.PutMap(ctx, label, b); err != nil {
-		return nil, fmt.Errorf("store the map: %w", err)
+		return nil, nil, fmt.Errorf("store the map: %w", err)
 	}
-	r.registerOwned(snap.Header, b)
-	r.pokeOwned()
+	// The same summary has the same vector: a new version stays reachable while the
+	// embedder is down.
+	var route []float32
+	r.mu.RLock()
+	old := r.entries[label]
+	r.mu.RUnlock()
+	if old != nil {
+		old.mu.RLock()
+		if old.summary == snap.Header.Summary {
+			route = old.summaryVec
+		}
+		old.mu.RUnlock()
+	}
+	e := r.registerOwned(snap.Header, b, route)
 	r.logger.Info().Str("map", label).Int("nodes", snap.Header.Nodes).Int("toEmbed", pending).Msg("tenant map stored")
-	return &OwnedMap{Name: name, Label: label, Nodes: snap.Header.Nodes, Edges: snap.Header.Edges, Bytes: len(b), UpdatedAt: snap.Header.BuiltAt.UTC(), Embedding: true}, nil
+	return &OwnedMap{Label: label, Nodes: snap.Header.Nodes, Edges: snap.Header.Edges, Bytes: len(b), UpdatedAt: snap.Header.BuiltAt.UTC(), Embedding: true}, e, nil
 }
 
 // prepareOwned builds the graph of snap, sets the header's counts, keeps of the
@@ -223,15 +280,22 @@ func (r *Registry) readOwned(ctx context.Context, st MapStore, label string) (*S
 }
 
 // registerOwned serves the stored snapshot b. A header with no summary vector is
-// that of a map whose nodes wait for theirs.
-func (r *Registry) registerOwned(h SnapshotHeader, b []byte) {
+// that of a map whose nodes wait for theirs; route is then what a search with no
+// map named finds it by, nil for nothing yet.
+func (r *Registry) registerOwned(h SnapshotHeader, b []byte, route []float32) *projectEntry {
+	unembedded := len(h.SummaryVec) == 0
+	if !unembedded {
+		route = h.SummaryVec
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.entries[h.Label] = &projectEntry{
-		label: h.Label, snapshotBytes: b, summary: h.Summary, summarySource: h.SummarySource, summaryVec: h.SummaryVec,
+	e := &projectEntry{
+		label: h.Label, snapshotBytes: b, summary: h.Summary, summarySource: h.SummarySource, summaryVec: route,
 		nodes: h.Nodes, edges: h.Edges, encrypted: IsEncryptedSnapshotBytes(b),
-		owned: true, unembedded: len(h.SummaryVec) == 0,
+		owned: true, unembedded: unembedded,
 	}
+	r.entries[h.Label] = e
+	return e
 }
 
 // LoadOwnedMaps serves every map the store holds. A map it cannot read is
@@ -286,7 +350,7 @@ func (r *Registry) loadOwned(ctx context.Context, st MapStore, label string) err
 		}
 		h = &snap.Header
 	}
-	r.registerOwned(*h, b)
+	r.registerOwned(*h, b, nil)
 	return nil
 }
 
@@ -414,6 +478,14 @@ func (r *Registry) EmbedOwnedMaps(ctx context.Context) {
 	}
 	r.mu.RUnlock()
 	sort.Slice(todo, func(i, j int) bool { return todo[i].nodes < todo[j].nodes })
+	// The summaries first, so after a restart every map is reached again before
+	// the long work starts. One failure means the embedder is down for all.
+	for _, e := range todo {
+		if err := r.routeOwned(ctx, e); err != nil {
+			r.logger.Warn().Err(err).Str("map", e.label).Msg("tenant map: its summary has no vector yet; tried again later")
+			break
+		}
+	}
 	for len(todo) > 0 && ctx.Err() == nil {
 		next := todo[:0]
 		for _, e := range todo {
@@ -474,10 +546,12 @@ func (r *Registry) finishOwned(ctx context.Context, e *projectEntry, cache map[s
 	if st == nil {
 		return ErrNoMapStore
 	}
-	route, err := r.embedder.EmbedQuery(ctx, e.summary)
-	if err != nil {
+	if err := r.routeOwned(ctx, e); err != nil {
 		return fmt.Errorf("embed the summary: %w", err)
 	}
+	e.mu.RLock()
+	route := e.summaryVec
+	e.mu.RUnlock()
 	r.ownedMu.Lock()
 	defer r.ownedMu.Unlock()
 	r.mu.RLock()
@@ -502,7 +576,7 @@ func (r *Registry) finishOwned(ctx context.Context, e *projectEntry, cache map[s
 		return err
 	}
 	e.mu.Lock()
-	e.snapshotBytes, e.summaryVec, e.unembedded = b, route, left > 0
+	e.snapshotBytes, e.unembedded = b, left > 0
 	e.mu.Unlock()
 	r.logger.Info().Str("map", e.label).Int("vectors", len(cache)).Int("left", left).Msg("tenant map embedded")
 	return nil
