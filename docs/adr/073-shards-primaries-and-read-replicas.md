@@ -1,6 +1,8 @@
 # ADR-073: Shards, Primaries and Read Replicas
 
-**Status:** Proposed. Nothing is built. The protocol is modelled in `docs/tla/Shard.tla`.
+**Status:** Phase 1 in progress. Built: the leases, the shard map, the leader's step (`internal/shard`, not in use yet), the shard
+label and the mark of a forgotten note (`internal/codegraph/cellstore`). Not built: a replica that follows and holds only its
+shards, and phases 2 to 4. The protocol is modelled in `docs/tla/Shard.tla`.
 
 ## Context
 

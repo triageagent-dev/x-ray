@@ -125,7 +125,7 @@ func (n *Notes) Labels(ctx context.Context) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	for _, c := range cells {
-		if l := c.Annotations[annMap]; l != "" {
+		if l := c.Annotations[annMap]; l != "" && !forgotten(&c) {
 			seen[l] = true
 		}
 	}
@@ -273,7 +273,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		cell := &mcell.MemoryCell{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name, Namespace: n.ns,
-				Labels:      map[string]string{labelKind: "notes", labelMap: sum(label)[:32]},
+				Labels:      noteLabels(label),
 				Annotations: ann,
 			},
 			Spec: mcell.MemoryCellSpec{
@@ -294,7 +294,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 	}
 	for name := range known {
 		if _, ok := next[name]; !ok {
-			if err := n.c.Delete(ctx, &mcell.MemoryCell{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: n.ns}}); err != nil && !apierrors.IsNotFound(err) {
+			if err := n.mark(ctx, name); err != nil {
 				return err
 			}
 			delete(held, name)
@@ -321,7 +321,7 @@ func (n *Notes) Delete(ctx context.Context, label string) error {
 		return err
 	}
 	for i := range cells {
-		if err := n.c.Delete(ctx, &cells[i]); err != nil && !apierrors.IsNotFound(err) {
+		if err := n.mark(ctx, cells[i].Name); err != nil {
 			return err
 		}
 	}
@@ -401,7 +401,10 @@ func upsertCell(ctx context.Context, c client.Client, cell *mcell.MemoryCell) er
 		return err
 	}
 	cur.Labels, cur.Annotations = cell.Labels, cell.Annotations
-	created := cur.Spec.CreatedAt
+	created, was := cur.Spec.CreatedAt, cell.Spec.CreatedAt
+	if forgottenSpec(&cur.Spec) {
+		created = was // a note under the name of a forgotten one is a new note
+	}
 	cur.Spec = cell.Spec
 	cur.Spec.CreatedAt = created
 	return c.Update(ctx, &cur)

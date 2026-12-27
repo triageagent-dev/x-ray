@@ -274,7 +274,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 			return nil, fmt.Errorf("-store cells: %w", err)
 		}
 		cellClient, cellNS = kc, ns
-		store = cellstore.NewNotes(kc, ns)
+		notes := cellstore.NewNotes(kc, ns)
+		store = notes
+		go tendNoteCells(ctx, notes, logger)
 		accessBackend = cellstore.NewAccess(kc, ns)
 		logger.Info().Str("namespace", ns).Msg("store: MemoryCells in Kubernetes; notes and access records live in etcd")
 	}
@@ -677,4 +679,28 @@ func loopbackHost(h string) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
+}
+
+// tendNoteCells gives notes without a shard label theirs and removes the marks of
+// forgotten notes when their time is over (ADR-073), once a minute for as long as
+// the server runs: a replica of an older version can still write notes without the
+// label. Every replica may do it at once: each write is conditional.
+func tendNoteCells(ctx context.Context, notes *cellstore.Notes, logger zerolog.Logger) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		if n, err := notes.LabelShards(ctx); err != nil {
+			logger.Warn().Err(err).Msg("notes: shard labels not written yet, tried again in a minute")
+		} else if n > 0 {
+			logger.Info().Int("notes", n).Msg("notes: shard labels added")
+		}
+		if _, err := notes.SweepMarks(ctx, time.Now()); err != nil {
+			logger.Warn().Err(err).Msg("notes: marks of forgotten notes not removed yet, tried again in a minute")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
