@@ -22,6 +22,8 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -67,7 +69,11 @@ func memorySummary(label string) string {
 // expires is when the note dies; zero means never, and then no "expires"
 // attribute is written at all (see expiresAt).
 func noteResult(n Note, at, expires time.Time) (rel string, res parser.Result, name string) {
-	name = at.UTC().Format("20060102T150405.000Z")
+	// The time alone is no name: two notes can be saved within a millisecond, and the
+	// second would replace the first.
+	b := make([]byte, 4)
+	_, _ = rand.Read(b) // never fails (crypto/rand)
+	name = at.UTC().Format("20060102T150405.000Z") + "-" + hex.EncodeToString(b)
 	if s := slug(n.Title); s != "" {
 		name += "-" + s
 	}

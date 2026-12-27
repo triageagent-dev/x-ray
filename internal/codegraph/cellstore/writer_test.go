@@ -574,6 +574,57 @@ func TestWriter_AConfirmedForgetStopsASaveThatIsOnItsWay(t *testing.T) {
 	}
 }
 
+// A primary that is asked to hand its shard over, or whose process is stopped, first
+// finishes the write under way: the agent hears that it is saved.
+func TestWriter_AHandOverWaitsForTheWriteUnderWay(t *testing.T) {
+	for _, how := range []string{"asked to leave", "stopped"} {
+		t.Run(how, func(t *testing.T) {
+			c := newCluster(t)
+			for range 3 {
+				c.start()
+			}
+			eventually(t, 20*time.Second, "every shard is served", c.served)
+			s := ShardOf(tnt)
+			p := c.primary(s)
+			for _, q := range c.live() {
+				if q != p && q.rep.Serves(s) { // the write waits for this one
+					q.api.quiet.Store(true)
+					time.AfterFunc(300*time.Millisecond, func() { q.api.quiet.Store(false) })
+				}
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := p.w.Remember(c.ctx, tnt, engine.Note{Text: "kept", Key: "p/a"})
+				done <- err
+			}()
+			time.Sleep(50 * time.Millisecond)
+			if how == "stopped" {
+				p.dead.Store(true)
+				p.stop()
+			} else {
+				st := shard.ForTest(c.api, "xray")
+				eventually(t, 5*time.Second, "the map is changed", func() bool {
+					m, err := st.Read(c.ctx)
+					if err != nil {
+						return false
+					}
+					next := m.Map
+					next[s].Leaving = []string{p.rep.ID()}
+					_, err = st.Write(c.ctx, m, &next)
+					return err == nil
+				})
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("the write under way: %v", err)
+			}
+			eventually(t, 10*time.Second, "another replica writes the shard", func() bool { q := c.primary(s); return q != nil && q != p })
+			if v, _ := text(c.primary(s), "p/a"); v != "kept" {
+				t.Fatalf("the new primary has %q", v)
+			}
+		})
+	}
+}
+
 // The primary removes what has expired and gives a note of another model its vector.
 func TestWriter_TendRemovesExpiredNotesAndEmbedsStaleOnes(t *testing.T) {
 	c := newCluster(t)

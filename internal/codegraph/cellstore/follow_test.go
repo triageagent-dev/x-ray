@@ -343,12 +343,12 @@ func TestReplicas_EachHoldsOnlyItsShards(t *testing.T) {
 			}
 			t.Logf("%s after %s", what, (within - time.Until(end)).Round(100*time.Millisecond))
 		}
-		settle("three replicas hold everything", 30*time.Second)
+		settle("three replicas hold everything", 90*time.Second) // the first may take all of them before the others are there
 		write(60)
 		settle("changes are followed", 10*time.Second)
 		pods = append(pods, start("d"))
 		write(20)
-		settle("a fourth replica has its share", 60*time.Second)
+		settle("a fourth replica has its share", 90*time.Second)
 		pods[0].stop()
 		<-pods[0].done
 		if len(pods[0].reg.Labels()) != 0 {
@@ -356,6 +356,6 @@ func TestReplicas_EachHoldsOnlyItsShards(t *testing.T) {
 		}
 		pods = pods[1:]
 		write(20)
-		settle("a stopped replica is replaced", 60*time.Second)
+		settle("a stopped replica is replaced", 90*time.Second)
 	})
 }

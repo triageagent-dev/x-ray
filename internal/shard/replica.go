@@ -3,12 +3,14 @@ package shard
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 )
 
 var (
@@ -97,9 +99,12 @@ type held struct {
 	again   context.CancelFunc // drop it and start again
 	done    chan struct{}
 	serving bool
-	// owed are the versions the primary was told to go on without while this
-	// replica did not answer searches. It has them all before it does (rule 6).
-	owed []string
+	writes  int  // under way (Begin)
+	leaving bool // no new write begins: the shard is about to be given up
+	// owed is the newest version the primary was told to go on without while this
+	// replica did not answer searches. It has that before it does (rule 6), and with
+	// it every older one.
+	owed string
 }
 
 // restart drops the shard and takes it again, after h has stopped answering for it.
@@ -146,6 +151,41 @@ func (r *Replica) Writes(s int) bool {
 	return r.serves(s) && r.holders(s).Primary == r.lease.ID()
 }
 
+// Begin starts a write of shard s and returns what to call at its end, or false when
+// this replica is not the primary or is about to hand the shard over. A planned
+// hand-over waits for the writes that have begun.
+func (r *Replica) Begin(s int) (end func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.held[s]
+	if !r.serves(s) || r.holders(s).Primary != r.lease.ID() || h.leaving {
+		return nil, false
+	}
+	h.writes++
+	return func() {
+		r.mu.Lock()
+		h.writes--
+		r.mu.Unlock()
+	}, true
+}
+
+// finish lets no new write of the shards hs begin, and waits a while for the ones
+// that have.
+func (r *Replica) finish(ctx context.Context, hs ...*held) {
+	for end := time.Now().Add(stallAfter); ; sleep(ctx, lookEvery) {
+		n := 0
+		r.mu.Lock()
+		for _, h := range hs {
+			h.leaving = true
+			n += h.writes
+		}
+		r.mu.Unlock()
+		if n == 0 || ctx.Err() != nil || time.Now().After(end) {
+			return
+		}
+	}
+}
+
 // Holders returns who holds shard s, as this replica last saw it.
 func (r *Replica) Holders(s int) Holders {
 	r.mu.Lock()
@@ -178,12 +218,22 @@ func (r *Replica) Run(ctx context.Context) {
 			sleep(ctx, RenewEvery)
 			continue
 		}
-		life, end := context.WithCancel(ctx)
+		life, end := context.WithCancel(context.WithoutCancel(ctx))
 		r.mu.Lock()
 		r.lease, r.held, r.giveUp = l, map[int]*held{}, end
 		r.mu.Unlock()
 		r.Logger.Info().Str("replica", l.ID()).Msg("shards: joined")
+		// When the process is to end, this life goes on until its writes are done: they
+		// need its lease and its answers.
+		ending := context.AfterFunc(ctx, func() {
+			r.mu.Lock()
+			all := slices.Collect(maps.Values(r.held))
+			r.mu.Unlock()
+			r.finish(life, all...)
+			end()
+		})
 		r.live(life, end, l)
+		ending()
 		end()
 		r.dropAll()
 		if ctx.Err() == nil {
@@ -359,10 +409,10 @@ func (r *Replica) open(ctx context.Context, s int, h *held) (over bool) {
 	if ctx.Err() != nil {
 		return true
 	}
-	h.owed = slices.DeleteFunc(h.owed, func(v string) bool { return r.Shards.Has(s, v) })
-	if len(h.owed) > 0 {
+	if h.owed != "" && !r.Shards.Has(s, h.owed) {
 		return false
 	}
+	h.owed = ""
 	h.serving = true
 	return true
 }
@@ -472,7 +522,7 @@ func (r *Replica) have(ctx context.Context, s int, version string) bool {
 				r.Logger.Warn().Int("shard", s).Msg("shards: a change did not arrive; the shard is loaded again")
 				h.restart()
 			}
-			h.owed = append(h.owed, version)
+			h.owed = newest(h.owed, version)
 			r.mu.Unlock()
 			return true
 		}
@@ -481,6 +531,16 @@ func (r *Replica) have(ctx context.Context, s int, version string) bool {
 			return false
 		}
 	}
+}
+
+func newest(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if c, err := resourceversion.CompareResourceVersion(a, b); err == nil && c > 0 {
+		return a
+	}
+	return b
 }
 
 // Confirm returns nil when every replica that answers searches for shard s has the
@@ -607,7 +667,10 @@ func (r *Replica) leave(ctx context.Context, l *Lease, m Map) {
 		next := ""
 		if m[s].Primary == l.ID() && r.Peers != nil {
 			for _, id := range m[s].Readers {
-				if a, err := r.Peers.Ask(ctx, Question{Kind: AskServes, From: l.ID(), To: id, Shard: s}); err == nil && a.Yes {
+				call, done := context.WithTimeout(ctx, callTimeout/5) // one that is silent must not use up the time of the others
+				a, err := r.Peers.Ask(call, Question{Kind: AskServes, From: l.ID(), To: id, Shard: s})
+				done()
+				if err == nil && a.Yes {
 					next = id
 					break
 				}
@@ -615,6 +678,11 @@ func (r *Replica) leave(ctx context.Context, l *Lease, m Map) {
 		}
 		r.mu.Lock()
 		h := r.held[s]
+		r.mu.Unlock()
+		if h != nil {
+			r.finish(ctx, h)
+		}
+		r.mu.Lock()
 		delete(r.held, s) // it answers and confirms nothing from here
 		r.mu.Unlock()
 		if h != nil {

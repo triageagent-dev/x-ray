@@ -1,9 +1,9 @@
 # ADR-073: Shards, Primaries and Read Replicas
 
-**Status:** Phase 1 and the first part of phase 2 implemented, not in use yet: leases, shard map, leader and replicas
-(`internal/shard`), and notes that are followed and written with confirmation (`internal/codegraph/cellstore`). No flag turns it on:
-a replica cannot pass on a request for a shard it does not hold. That, the limits of section 6, and phases 3 and 4 are
-not built. The protocol is modelled in `docs/tla/Shard.tla`.
+**Status:** Phases 1 and 2 implemented, behind `serve-snapshots -shards`: leases, shard map, leader and replicas (`internal/shard`),
+notes followed and written with confirmation (`internal/codegraph/cellstore`), requests passed on (`cmd/xray/graph_shards.go`)
+and limits (`internal/codegraph/limits`). The chart does not offer it. Phases 3 and 4 and section 8 are not built. The protocol is
+modelled in `docs/tla/Shard.tla`.
 
 ## Context
 
@@ -122,7 +122,7 @@ without that, a save sent earlier could still land after the confirmed "forget".
 
 | Event | Searches | Writes |
 |---|---|---|
-| A replica stops in order (update, scale down) | go on | wait for the hand-over |
+| A shard moves, or a replica stops in order (update, scale down) | go on | the ones under way are finished first, the next ones wait for the hand-over |
 | A reader dies or does not answer | go on, on the other holders | its shards wait until its lease is ended and waited out, 20 to 25 s |
 | A reader's watch stalls | go on, on the other holders | its shards wait 4 s; the reader then loads them again |
 | A primary dies | go on, on the readers | its shards wait until a reader has taken over, 15 to 20 s |
@@ -139,7 +139,8 @@ second one.
 
 ### 6. One tenant and the others
 
-Limits are counted per tenant where the tenant lives: searches at once, writes a minute, notes, bytes. In the
+Limits are counted per tenant on the replica that answers: requests at once, writes a minute, notes, bytes. Only the primary
+writes, so the last three are exact; with one reader a tenant can have twice the requests at once. In the
 embedder a search goes before a write, and a write before background work; tenants take turns. Each replica
 has its own embedder, so its load is split as the shards are. Private data is in the memory of the holders only.
 
