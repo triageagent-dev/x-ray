@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- First part of ADR-073, not in use yet: `internal/shard` has the replica leases that can be ended, the shard map, and the leader's step that spreads 64 shards over the replicas (`TestReplicas_NeverTwoPrimariesUnderRandomFaults`, `TestLeader_*`, `TestLease_*`, `TestPlan_*`).
+- `-store cells`: every note's cell carries the number of its shard in a label. Notes stored earlier get it at start (`TestLabelShards_GivesOlderNotesTheirShard`).
+
+### Changed
+- `-store cells`: a forgotten note leaves an empty cell for ten minutes, so a write that was delayed on its way cannot bring the note back (`TestForget_ADelayedCreateDoesNotBringTheNoteBack`, `TestSweepMarks_RemovesAMarkOnlyAfterItsTime`). Nothing of the note stays in it. Forgetting now needs the right to update cells, which saving a note already needs.
+
 ## [2.24.0] - 2026-12-27
 
 ### Added
