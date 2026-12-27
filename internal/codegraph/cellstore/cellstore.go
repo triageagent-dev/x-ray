@@ -277,26 +277,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 			})
 			continue
 		}
-		ann := map[string]string{annHash: h, annMap: label, annRel: rel}
-		if fp != "" {
-			ann[annVecFP] = fp
-		}
-		cell := &mcell.MemoryCell{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name, Namespace: n.ns,
-				Labels:      noteLabels(label),
-				Annotations: ann,
-			},
-			Spec: mcell.MemoryCellSpec{
-				ID: name, Kind: kindNote, Scope: "private", Subject: label,
-				Title: titleOf(res, rel), Content: previewOf(res), Confidence: "1.0", Status: "active",
-				CreatedAt: now(), UpdatedAt: now(),
-				Data: map[string]mcell.DataEntry{"result": {Bytes: b64(blob), Mime: "application/json"}},
-			},
-		}
-		if len(vec) > 0 {
-			cell.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
-		}
+		cell := n.noteCell(label, rel, res, blob, vec, fp)
 		held[name] = seenCell{} // a write can land and still report an error: the next call writes it as is again
 		if err := n.upsert(ctx, cell); err != nil {
 			return err
@@ -324,6 +305,28 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 		return fmt.Errorf("%w: %w", engine.ErrVectorsLeft, left)
 	}
 	return nil
+}
+
+// noteCell is the cell of a note; blob is res as JSON.
+func (n *Notes) noteCell(label, rel string, res parser.Result, blob []byte, vec []float32, fp string) *mcell.MemoryCell {
+	name := noteCellName(label, rel)
+	ann := map[string]string{annHash: cellHash(blob, encodeVec(vec)), annMap: label, annRel: rel}
+	if fp != "" {
+		ann[annVecFP] = fp
+	}
+	cell := &mcell.MemoryCell{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: n.ns, Labels: noteLabels(label), Annotations: ann},
+		Spec: mcell.MemoryCellSpec{
+			ID: name, Kind: kindNote, Scope: "private", Subject: label,
+			Title: titleOf(res, rel), Content: previewOf(res), Confidence: "1.0", Status: "active",
+			CreatedAt: now(), UpdatedAt: now(),
+			Data: map[string]mcell.DataEntry{"result": {Bytes: b64(blob), Mime: "application/json"}},
+		},
+	}
+	if len(vec) > 0 {
+		cell.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
+	}
+	return cell
 }
 
 func (n *Notes) Delete(ctx context.Context, label string) error {
@@ -411,14 +414,19 @@ func upsertCell(ctx context.Context, c client.Client, cell *mcell.MemoryCell) er
 	if err != nil {
 		return err
 	}
-	cur.Labels, cur.Annotations = cell.Labels, cell.Annotations
-	created, was := cur.Spec.CreatedAt, cell.Spec.CreatedAt
-	if forgottenSpec(&cur.Spec) {
-		created = was // a note under the name of a forgotten one is a new note
+	replaceCell(&cur, cell)
+	return c.Update(ctx, &cur)
+}
+
+// replaceCell gives cur the content of cell.
+func replaceCell(cur, cell *mcell.MemoryCell) {
+	created := cur.Spec.CreatedAt
+	if forgotten(cur) {
+		created = cell.Spec.CreatedAt // a note under the name of a forgotten one is a new note
 	}
+	cur.Labels, cur.Annotations = cell.Labels, cell.Annotations
 	cur.Spec = cell.Spec
 	cur.Spec.CreatedAt = created
-	return c.Update(ctx, &cur)
 }
 
 func titleOf(r parser.Result, rel string) string {

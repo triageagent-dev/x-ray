@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	coordv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
@@ -47,6 +50,34 @@ type Stored struct {
 	cell *mcell.MemoryCell // nil: there is none yet
 }
 
+// older reports whether st was read before o was written. The version of the cell
+// says so, whatever the order in which two reads came back.
+func (st *Stored) older(o *Stored) bool {
+	if o == nil || o.cell == nil {
+		return false
+	}
+	if st.cell == nil {
+		return true
+	}
+	c, err := resourceversion.CompareResourceVersion(st.cell.ResourceVersion, o.cell.ResourceVersion)
+	return err != nil || c < 0
+}
+
+// End ends the lease of the replica id, whose owner may still trust it (rule 8). It
+// is over for good; the leader waits it out and gives its shards away.
+func (s Store) End(ctx context.Context, id string) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error { // its owner renews it all the time
+		var cur coordv1.Lease
+		if err := s.c.Get(ctx, client.ObjectKey{Namespace: s.ns, Name: id}, &cur); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if ended(&cur) {
+			return nil
+		}
+		return client.IgnoreNotFound(end(ctx, s.c, &cur, false))
+	})
+}
+
 // Read returns the map, an empty one when there is none.
 func (s Store) Read(ctx context.Context) (*Stored, error) {
 	var c mcell.MemoryCell
@@ -73,28 +104,52 @@ func (s Store) Read(ctx context.Context) (*Stored, error) {
 	return out, nil
 }
 
-// Write stores m if the map is still the one in from. A conflict means that
-// somebody else changed it: read it and decide again.
-func (s Store) Write(ctx context.Context, from *Stored, m *Map) error {
+// Write stores m if the map is still the one in from, and returns it as stored. A
+// conflict means that somebody else changed it: read it and decide again.
+func (s Store) Write(ctx context.Context, from *Stored, m *Map) (*Stored, error) {
 	raw, err := json.Marshal(m[:])
 	if err != nil {
-		return err
+		return nil, err
 	}
 	data := map[string]mcell.DataEntry{"map": {Bytes: base64.StdEncoding.EncodeToString(raw), Mime: "application/json"}}
 	if from.cell != nil {
 		c := from.cell.DeepCopy()
 		c.Spec.Data = data
 		c.Spec.UpdatedAt = metav1.Now()
-		return s.c.Update(ctx, c)
+		if err := s.c.Update(ctx, c); err != nil {
+			return nil, err
+		}
+		return &Stored{Map: *m, cell: c}, nil
 	}
-	return s.c.Create(ctx, &mcell.MemoryCell{
+	c := &mcell.MemoryCell{
 		ObjectMeta: metav1.ObjectMeta{Name: MapName, Namespace: s.ns, Labels: map[string]string{labelPrefix + "store": "shard-map"}},
 		Spec: mcell.MemoryCellSpec{
 			ID: MapName, Kind: "x-ray-shard-map", Scope: "private", Subject: "shards", Title: "Shard map",
 			Content: "Which replica holds which shard (ADR-073).", Confidence: "1.0", Status: "active",
 			CreatedAt: metav1.Now(), UpdatedAt: metav1.Now(), Data: data,
 		},
-	})
+	}
+	if err := s.c.Create(ctx, c); err != nil {
+		return nil, err
+	}
+	return &Stored{Map: *m, cell: c}, nil
+}
+
+// Others reports whether another replica than one of pod seems to live: its lease
+// is not ended and was renewed lately, by the clock of its owner. Only whether to
+// join rests on it, and no rule.
+func (s Store) Others(ctx context.Context, pod string, at time.Time) (bool, error) {
+	var list coordv1.LeaseList
+	if err := s.c.List(ctx, &list, client.InNamespace(s.ns), client.MatchingLabels{LabelLease: "true"}); err != nil {
+		return false, fmt.Errorf("replica leases: %w", err)
+	}
+	for i := range list.Items {
+		o := &list.Items[i]
+		if PodOf(o.Name) != pod && !ended(o) && o.Spec.RenewTime != nil && at.Sub(o.Spec.RenewTime.Time) < WaitFor {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // GiveUp takes id out of shard s after it stopped answering for it, and hands a
@@ -111,7 +166,7 @@ func (s Store) GiveUp(ctx context.Context, sh int, id, next string) error {
 		}
 		m := st.Map.clone()
 		m[sh].Leave(id, next)
-		if err := s.Write(ctx, st, m); !apierrors.IsConflict(err) {
+		if _, err := s.Write(ctx, st, m); !apierrors.IsConflict(err) {
 			return err
 		}
 	}

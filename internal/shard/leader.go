@@ -150,5 +150,6 @@ func (l *Leader) Step(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
-	return l.Store.Write(ctx, st, m)
+	_, err = l.Store.Write(ctx, st, m)
+	return err
 }

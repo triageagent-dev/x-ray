@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ import (
 // the number of its shard, so another count means labelling every cell again.
 const Count = 64
 
-const (
+var ( // never changed outside of tests (SpeedUpForTest)
 	// RenewEvery is how often a replica renews its lease.
 	RenewEvery = 2 * time.Second
 	// TrustFor is how long a replica acts on its lease after it sent the last
@@ -31,6 +32,22 @@ const (
 	// clocks can drift apart in that time.
 	WaitFor = 15 * time.Second
 )
+
+// SpeedUpForTest divides every waiting time by n and returns what undoes it. Call it
+// before anything of this package runs.
+func SpeedUpForTest(n time.Duration) (undo func()) {
+	all := []*time.Duration{&RenewEvery, &TrustFor, &WaitFor, &readMapEvery, &callTimeout, &stallAfter, &askEvery}
+	was := make([]time.Duration, len(all))
+	for i, d := range all {
+		was[i] = *d
+		*d /= n
+	}
+	return func() {
+		for i, d := range all {
+			*d = was[i]
+		}
+	}
+}
 
 // Of returns the shard of a tenant.
 func Of(tenant string) int {
@@ -47,12 +64,25 @@ func NewID(pod string) string {
 	return pod + "-" + hex.EncodeToString(b)
 }
 
+// PodOf returns the pod an id is a life of.
+func PodOf(id string) string {
+	if i := strings.LastIndexByte(id, '-'); i > 0 {
+		return id[:i]
+	}
+	return id
+}
+
 // Holders are the replicas of one shard.
 type Holders struct {
 	// Primary makes the writes of the shard, and answers its searches.
 	Primary string `json:"p,omitempty"`
-	// Readers follow the store and answer searches.
+	// Readers follow the store and answer searches. The primary waits for each of
+	// them before it confirms a write.
 	Readers []string `json:"r,omitempty"`
+	// Joining are replicas the leader has given the shard to and the primary has not
+	// counted in yet. They answer nothing, and no write waits for them. The primary
+	// makes one a reader (AskFirst); the leader never does.
+	Joining []string `json:"j,omitempty"`
 	// Leaving are holders the leader asks to give the shard up. Each stops
 	// answering first and then takes itself out (AskLeave).
 	Leaving []string `json:"l,omitempty"`
@@ -60,18 +90,19 @@ type Holders struct {
 
 // Holds reports whether id is a holder.
 func (h Holders) Holds(id string) bool {
-	return id != "" && (h.Primary == id || slices.Contains(h.Readers, id))
+	return id != "" && (h.Primary == id || slices.Contains(h.Readers, id) || slices.Contains(h.Joining, id))
 }
 
 func (h Holders) all() []string {
-	if h.Primary == "" {
-		return h.Readers
+	out := slices.Concat(h.Readers, h.Joining)
+	if h.Primary != "" {
+		out = append(out, h.Primary)
 	}
-	return append([]string{h.Primary}, h.Readers...)
+	return out
 }
 
 func (h Holders) clone() Holders {
-	return Holders{Primary: h.Primary, Readers: slices.Clone(h.Readers), Leaving: slices.Clone(h.Leaving)}
+	return Holders{Primary: h.Primary, Readers: slices.Clone(h.Readers), Joining: slices.Clone(h.Joining), Leaving: slices.Clone(h.Leaving)}
 }
 
 // Map says who holds each shard.
@@ -91,7 +122,7 @@ func (m *Map) clone() *Map {
 func (h *Holders) Leave(id, next string) {
 	h.Leaving = without(h.Leaving, id)
 	if h.Primary != id {
-		h.Readers = without(h.Readers, id)
+		h.Readers, h.Joining = without(h.Readers, id), without(h.Joining, id)
 		return
 	}
 	h.Primary = ""

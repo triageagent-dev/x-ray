@@ -268,6 +268,7 @@ func TestPlan_SpreadsEveryShardAndSettles(t *testing.T) {
 				t.Fatalf("%d replicas: never settles", n)
 			}
 			m = next
+			countAll(m)
 			leave(m, v.Answers)
 		}
 		load := map[string]int{}
@@ -284,6 +285,14 @@ func TestPlan_SpreadsEveryShardAndSettles(t *testing.T) {
 				t.Errorf("%d replicas: %s holds %d shards, want about %d", n, id, l, want)
 			}
 		}
+	}
+}
+
+// countAll does what the primaries do for replicas that join.
+func countAll(m *Map) {
+	for s := range m {
+		m[s].Readers = append(m[s].Readers, m[s].Joining...)
+		m[s].Joining = nil
 	}
 }
 
@@ -326,6 +335,7 @@ func TestPlan_ANewReplicaGetsItsShareWithoutAGapInService(t *testing.T) {
 				t.Fatalf("shard %d has nobody left that answers: %+v", s, m[s])
 			}
 		}
+		countAll(m)
 		load()
 		leave(m, nil)
 	}
@@ -359,13 +369,14 @@ func TestPlan_AMoveKeepsEveryHolderUntilTheNewOneAnswers(t *testing.T) {
 			if len(m[s].Leaving) > 0 {
 				t.Fatalf("readers %d, shard %d: %v asked to leave before the new holder answers", readers, s, m[s].Leaving)
 			}
-			if len(m[s].Readers) > readers {
+			if m[s].spare() > readers {
 				moving++
 			}
 		}
 		if moving != v.MaxMoves {
 			t.Fatalf("readers %d: %d shards on the move, want %d", readers, moving, v.MaxMoves)
 		}
+		countAll(m)
 		ready[fmt.Sprint("r", n)] = true
 		m = Plan(m, v)
 		left := 0
@@ -374,6 +385,17 @@ func TestPlan_AMoveKeepsEveryHolderUntilTheNewOneAnswers(t *testing.T) {
 		}
 		if left != v.MaxMoves {
 			t.Fatalf("readers %d: %d holders asked to leave, want %d", readers, left, v.MaxMoves)
+		}
+	}
+}
+
+// Only the primary makes a replica a reader: the leader's plan has it join, and one
+// that never gets further holds nothing up.
+func TestPlan_ANewHolderJoinsAndIsNotAReaderYet(t *testing.T) {
+	m := Plan(new(Map), View{Live: ids(2), Readers: 1})
+	for s := range m {
+		if len(m[s].Readers) != 0 || len(m[s].Joining) != 1 || m[s].Primary == "" {
+			t.Fatalf("%+v", m[s])
 		}
 	}
 }
@@ -499,6 +521,17 @@ func TestReplicas_NeverTwoPrimariesUnderRandomFaults(t *testing.T) {
 					continue // it reads the map later than it renews
 				}
 				r.view = read(t, c)
+				if st, err := (Store{c: c, ns: ns}).Read(ctx); err == nil && rnd.Intn(3) > 0 { // it counts in who joins
+					m, any := st.Map.clone(), false
+					for s := range m {
+						if m[s].Primary == r.l.ID() && len(m[s].Joining) > 0 {
+							m[s].Readers, m[s].Joining, any = append(m[s].Readers, m[s].Joining...), nil, true
+						}
+					}
+					if any {
+						_, _ = Store{c: c, ns: ns}.Write(ctx, st, m)
+					}
+				}
 				var ans []int
 				for s := range r.view {
 					h := &r.view[s]
