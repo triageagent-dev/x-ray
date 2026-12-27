@@ -90,6 +90,12 @@ func waiting(q *Queue) (n int) {
 	return n
 }
 
+func taken(q *Queue) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.free == 0
+}
+
 // A search goes before a write and a write before background work, whenever they
 // came; tenants of one kind take turns.
 func TestQueue_SearchesFirstAndTenantsInTurn(t *testing.T) {
@@ -100,7 +106,7 @@ func TestQueue_SearchesFirstAndTenantsInTurn(t *testing.T) {
 	add := func(f func()) {
 		wg.Add(1)
 		go func() { defer wg.Done(); f() }()
-		for waiting(q) != n {
+		for waiting(q) != n || !taken(q) { // the first one has the embedder, each other one waits
 			time.Sleep(time.Millisecond)
 		}
 		n++
