@@ -14,6 +14,7 @@
 - `-store cells`: a forgotten note leaves an empty cell for ten minutes, so a write that was delayed on its way cannot bring the note back (`TestForget_ADelayedCreateDoesNotBringTheNoteBack`, `TestSweepMarks_RemovesAMarkOnlyAfterItsTime`). Nothing of the note stays in it. Forgetting now needs the right to update cells, which saving a note already needs.
 
 ### Fixed
+- Two free notes (saved without project and name) within the same millisecond got the same name, and the second replaced the first. The name of a free note now ends in a random part (`TestRemember_FreeNotesOfOneMomentHaveNamesOfTheirOwn`). Notes saved before keep their names.
 - Mesh: a request to one replica by name failed in the moment between the connection and that replica saying its name. It waits up to two seconds for the name (`TestRequest_WaitsForAPeerThatHasNotSaidItsName`). A sign-in completed on another replica right after the two connected could be refused by this.
 
 ## [2.24.0] - 2026-12-27
