@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.23.0] - 2026-12-27
+
 ### Added
 - **A tenant can have maps of its own (ADR-072, `serve-snapshots`).** Until now only a tenant's memory was private and every other map was shared with all tenants.
   - `xray graph push -tenant acme -name docs <folder>` adds the documentation of a repository, a book or a project to a running server, with the agent's token. `-list` and `-delete` manage them; the route is `/mcp/t/<tenant>/maps`.
