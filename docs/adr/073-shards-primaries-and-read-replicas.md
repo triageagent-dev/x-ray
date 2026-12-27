@@ -1,9 +1,9 @@
 # ADR-073: Shards, Primaries and Read Replicas
 
-**Status:** Phases 1 and 2 implemented, behind `serve-snapshots -shards`: leases, shard map, leader and replicas (`internal/shard`),
-notes followed and written with confirmation (`internal/codegraph/cellstore`), requests passed on (`cmd/xray/graph_shards.go`)
-and limits (`internal/codegraph/limits`). The chart does not offer it. Phases 3 and 4 and section 8 are not built. The protocol is
-modelled in `docs/tla/Shard.tla`.
+**Status:** Phases 1 to 3 implemented, behind `serve-snapshots -shards` and the chart's `shards.enabled`: leases, shard map, leader and
+replicas (`internal/shard`), notes followed and written with confirmation (`internal/codegraph/cellstore`), requests and pages
+passed on (`cmd/xray/graph_shards.go`, `graph_shardpages.go`) and limits (`internal/codegraph/limits`). Phase 4, the test on a cluster,
+and section 8 are not built. The protocol is modelled in `docs/tla/Shard.tla`.
 
 ## Context
 
@@ -64,9 +64,11 @@ this change". It has its own port and its own certificate authority. The server 
 - **Who.** The holder checks the credential and the tenant again, as if the caller had come to it. It believes nothing
   the first replica says about the caller. The mesh certificate is the same for all pods, so it proves a pod of the release and no
   more. A message passed on is not passed on again.
-- **Browsers.** A session holds no token, so none can be passed on. Sessions become known to every replica over the
-  mesh, stored under a hash of their id and sealed, as the memory server does (ADR-068), and a sign-out removes them everywhere.
-  The holder looks the session up itself and checks its subject's access again.
+- **Browsers.** A session holds no token, so none can be passed on. Every replica knows every session, over the mesh, under
+  the hash of its id; the id itself is only in the browser. It is not sealed: all pods share the mesh certificate, so a key derived
+  from anything they share would protect it from nobody who can speak on the mesh. A sign-out is kept as long as the session would have
+  lasted, so a replica that missed it does not bring the session back. The holder of a page looks the session up itself and
+  checks its agent's access again.
 
 ### 4. The rules
 
@@ -176,7 +178,7 @@ maps load where its shard lives.
    id per start.
 2. **Share the work.** Primaries, readers, the mesh calls of section 3, confirmation, the limits of section 6.
 3. **What is still per pod.** Browser sessions, the live feed, the race for the first admin token. Only now does the chart
-   allow more than one replica.
+   allow more than one replica. `/status` and `/metrics` stay per pod.
 4. **Prove it.** On a cluster: 3 replicas under load, killed, cut off and stalled at random, every confirmed note searched
    for on every holder; search speed with 1, 2 and 3 replicas.
 

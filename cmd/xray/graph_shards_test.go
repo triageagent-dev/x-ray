@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +27,8 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/cellstore"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/limits"
 	"github.com/triageagent-dev/x-ray/v2/internal/kubetest"
 	"github.com/triageagent-dev/x-ray/v2/internal/shard"
@@ -114,10 +120,22 @@ func newShardCluster(t *testing.T, n int, l limits.Limits) *shardCluster {
 		watch, cancel := context.WithCancel(ctx)
 		go svc.Watch(watch, 50*time.Millisecond, func() {})
 		router := newTenantRouter(svc, reg, nil, "", zerolog.Nop())
-		cfg := shardConfig{namespace: "xray", pod: fmt.Sprint("r", i), readers: 1, mesh: m, limits: l}
+		sessions := httpguard.NewSessions(httpguard.SessionTTL)
+		cfg := shardConfig{sessions: sessions, namespace: "xray", pod: fmt.Sprint("r", i), readers: 1, mesh: m, limits: l}
 		stop := shareTenants(ctx, cfg, shard.ForTest(api, "xray"), cellstore.FollowerForTest(api, "xray", reg, zerolog.Nop()),
 			func() bool { return true }, func(context.Context) error { return nil }, reg, svc, cellstore.NewNotes(api, "xray"), router, zerolog.Nop())
-		srv := httptest.NewServer(router)
+		// The routes the UI reads, as buildServeSnapshots has them.
+		mux := http.NewServeMux()
+		mux.Handle("/mcp/t/", router)
+		mux.HandleFunc("/graph", func(w http.ResponseWriter, r *http.Request) {
+			res, err := reg.ResolveMap(visibleCtx(r.Context(), pageVisibility(r, nil)), r.URL.Query().Get("project"))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			writeJSON(w, res.Graph.Dump())
+		})
+		srv := httptest.NewServer(authOnly(svc, sessions, router.pages.wrap(mux)))
 		var once atomic.Bool
 		v := &shardServer{url: srv.URL, router: router, reg: reg, mesh: m, stop: func() {
 			if once.CompareAndSwap(false, true) {
@@ -436,5 +454,142 @@ func TestShards_TheServerOnARealAPIServer(t *testing.T) {
 				t.Fatalf("the lease %s was not given back", l.Name)
 			}
 		}
+	}
+}
+
+// browser keeps its cookie and may be sent to any replica: here each has an address
+// of its own, so the cookie is carried over by hand, as one address would.
+type browser struct {
+	t      *testing.T
+	client http.Client
+	cookie *http.Cookie
+}
+
+func newBrowser(t *testing.T) *browser {
+	jar, _ := cookiejar.New(nil)
+	return &browser{t: t, client: http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+func (b *browser) do(method, u string, form url.Values) (int, string) {
+	b.t.Helper()
+	req, _ := http.NewRequest(method, u, strings.NewReader(form.Encode()))
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if b.cookie != nil {
+		req.AddCookie(b.cookie)
+	}
+	b.client.Jar = nil
+	resp, err := b.client.Do(req)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	for _, c := range resp.Cookies() {
+		if c.Name == httpguard.SessionCookie && c.Value != "" {
+			b.cookie = c
+		}
+	}
+	var sb strings.Builder
+	_, _ = io.Copy(&sb, resp.Body)
+	return resp.StatusCode, sb.String()
+}
+
+// A person signs in on one replica and is signed in on all; every replica shows the
+// memories they may see, whichever holds them, and no other; signing out counts
+// everywhere, also on a replica that was told of the session again.
+func TestShards_TheUIIsTheSameOnEveryReplica(t *testing.T) {
+	c := newShardCluster(t, 3, limits.Limits{})
+	toks := map[string]string{}
+	for _, k := range []string{"acme", "beta", "gamma"} {
+		toks[k] = c.tenant(t, k)
+		if out, bad := save(c.client(t, 0, k, toks[k]), "n", "text of "+k); bad {
+			t.Fatal(out)
+		}
+	}
+	all, err := c.svc.CreateAgent(context.Background(), "ops", []string{"*"}, false, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	b := newBrowser(t)
+	if code, _ := b.do("POST", c.servers[0].url+"/login", url.Values{"token": {toks["acme"]}}); code != http.StatusSeeOther {
+		t.Fatalf("sign in: %d", code)
+	}
+	for i, v := range c.servers {
+		code, body := b.do("GET", v.url+"/graph?project=mem.acme", nil)
+		if code != 200 || !strings.Contains(body, "acme") {
+			t.Fatalf("replica %d: %d %.200s", i, code, body)
+		}
+		if code, body := b.do("GET", v.url+"/graph?project=mem.beta", nil); code != 404 || strings.Contains(body, "text of beta") {
+			t.Fatalf("replica %d shows another tenant's memory: %d %s", i, code, body)
+		}
+		if code, body := b.do("GET", v.url+"/projects", nil); code != 200 || strings.Count(body, "mem.") != 1 || !strings.Contains(body, "mem.acme") {
+			t.Fatalf("replica %d: projects %d %s", i, code, body)
+		}
+		req, _ := http.NewRequest("GET", v.url+"/projects", nil)
+		req.Header.Set("Authorization", "Bearer "+all)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if strings.Count(string(raw), "mem.") != 3 {
+			t.Fatalf("replica %d: an agent of every tenant sees %s", i, raw)
+		}
+	}
+	// A page passed on is checked where it arrives.
+	to := c.servers[1].router.shards.rep.ID()
+	for name, q := range map[string]passedPage{
+		"no credential":        {To: to, Path: "/graph", Query: "project=mem.beta"},
+		"a made-up session":    {To: to, Path: "/graph", Query: "project=mem.beta", Credential: "00", Session: true},
+		"another tenant's":     {To: to, Path: "/graph", Query: "project=mem.beta", Credential: toks["acme"]},
+		"a route of the agent": {To: to, Path: "/mcp/t/acme", Query: "", Credential: toks["acme"]},
+	} {
+		var out reply
+		if err := c.servers[0].mesh.Request(context.Background(), "r1", frameShardPage, q, &out); err != nil || !out.Refused {
+			t.Errorf("%s: %v %+v", name, err, out)
+		}
+	}
+	known := c.servers[0].router.pages.sessions.Records()
+	if code, _ := b.do("POST", c.servers[1].url+"/logout", url.Values{}); code != http.StatusSeeOther {
+		t.Fatalf("sign out: %d", code)
+	}
+	for _, r := range known { // as when a replica that missed the sign-out connects
+		c.servers[2].router.pages.sessions.Merge(r)
+	}
+	for i, v := range c.servers {
+		if code, _ := b.do("GET", v.url+"/graph?project=mem.acme", nil); code != http.StatusUnauthorized {
+			t.Fatalf("replica %d after the sign-out: %d", i, code)
+		}
+	}
+}
+
+// What happens on one replica is seen on the others' live feed, by those who may.
+// All replicas of this test share one feed, so an event comes once from here and
+// once from each other replica.
+func TestShards_TheLiveFeedShowsTheOtherReplicas(t *testing.T) {
+	newShardCluster(t, 3, limits.Limits{})
+	mine, stopMine := hub.SubscribeVisible(engine.TenantVisibility("acme"))
+	defer stopMine()
+	other, stopOther := hub.SubscribeVisible(engine.TenantVisibility("beta"))
+	defer stopOther()
+	hub.PublishHit(hub.HitEvent{QNs: []string{"mem.acme//memory/p/a.md::a"}, Query: "secret words"})
+	for i := range 3 {
+		select {
+		case f := <-mine:
+			if !strings.Contains(string(f.Data), "mem.acme") || strings.Contains(string(f.Data), "secret words") {
+				t.Fatalf("%s", f.Data)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%d events, want 3", i)
+		}
+	}
+	select {
+	case f := <-other:
+		t.Fatalf("another tenant sees %s", f.Data)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

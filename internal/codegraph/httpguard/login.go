@@ -8,12 +8,14 @@ package httpguard
 //     not kept in history, a proxy log or a Referer), and on success the server
 //     sets a cookie holding a random session id, not the token.
 //   - The session lives in process memory only and ends at its expiry, at
-//     POST /logout, or when the server restarts. The token is checked again
+//     POST /logout, or when the server restarts (with several replicas, when the
+//     last one that knows it does: see Share). The token is checked again
 //     for every request through the session's subject (see Sessions.Get), so
 //     a revoked or rotated token ends its sessions at once.
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"html/template"
 	"net/http"
@@ -34,17 +36,71 @@ type Session struct {
 	Expires time.Time
 }
 
-// Sessions keeps browser sessions in memory, keyed by a random id.
+// Record is a session as replicas tell each other of it. It does not hold the id a
+// browser shows, only its hash.
+type Record struct {
+	Key     string    `json:"key"`
+	Subject string    `json:"subject,omitempty"`
+	Expires time.Time `json:"expires"`
+	Ended   bool      `json:"ended,omitempty"` // signed out; kept until Expires, so that nobody brings it back
+}
+
+// Sessions keeps browser sessions in memory, keyed by the hash of a random id.
 type Sessions struct {
-	mu  sync.Mutex
-	m   map[string]Session
-	ttl time.Duration
-	now func() time.Time
+	mu    sync.Mutex
+	m     map[string]Record
+	share func(Record)
+	ttl   time.Duration
+	now   func() time.Time
 }
 
 // NewSessions returns an empty store whose sessions last ttl.
 func NewSessions(ttl time.Duration) *Sessions {
-	return &Sessions{m: map[string]Session{}, ttl: ttl, now: time.Now}
+	return &Sessions{m: map[string]Record{}, ttl: ttl, now: time.Now}
+}
+
+func sessionKey(id string) string {
+	h := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(h[:])
+}
+
+// Share has tell called with every session that begins or ends here, before the
+// browser gets its answer. Call it before the first request.
+func (s *Sessions) Share(tell func(Record)) { s.share = tell }
+
+// Merge takes in what another replica tells. A session that has ended stays ended.
+func (s *Sessions) Merge(r Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(r.Key) != 64 || !s.now().Before(r.Expires) || r.Expires.After(s.now().Add(s.ttl+time.Minute)) {
+		return
+	}
+	if cur, ok := s.m[r.Key]; ok && cur.Ended {
+		return
+	}
+	if r.Ended {
+		r.Subject = ""
+	}
+	s.m[r.Key] = r
+}
+
+// Records returns every session known here, for a replica that has just connected.
+func (s *Sessions) Records() []Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Record, 0, len(s.m))
+	for _, r := range s.m {
+		if s.now().Before(r.Expires) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (s *Sessions) tell(r Record) {
+	if s.share != nil {
+		s.share(r)
+	}
 }
 
 // New starts a session for subject, ending no later than notAfter when that is
@@ -59,7 +115,8 @@ func (s *Sessions) New(subject string, notAfter time.Time) (string, Session, err
 	if !notAfter.IsZero() && notAfter.Before(exp) {
 		exp = notAfter
 	}
-	ses := Session{Subject: subject, Expires: exp}
+	ses, rec := Session{Subject: subject, Expires: exp}, Record{Key: sessionKey(id), Subject: subject, Expires: exp}
+	defer s.tell(rec) // after the lock is free
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -68,7 +125,7 @@ func (s *Sessions) New(subject string, notAfter time.Time) (string, Session, err
 			delete(s.m, k)
 		}
 	}
-	s.m[id] = ses
+	s.m[rec.Key] = rec
 	return id, ses, nil
 }
 
@@ -78,25 +135,41 @@ func (s *Sessions) Get(r *http.Request) (Session, bool) {
 	if err != nil || c.Value == "" {
 		return Session{}, false
 	}
+	return s.Find(c.Value)
+}
+
+// Find returns the live session of an id.
+func (s *Sessions) Find(id string) (Session, bool) {
+	key := sessionKey(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ses, ok := s.m[c.Value]
-	if !ok {
+	r, ok := s.m[key]
+	if !ok || r.Ended {
 		return Session{}, false
 	}
-	if !s.now().Before(ses.Expires) {
-		delete(s.m, c.Value)
+	if !s.now().Before(r.Expires) {
+		delete(s.m, key)
 		return Session{}, false
 	}
-	return ses, true
+	return Session{Subject: r.Subject, Expires: r.Expires}, true
 }
 
 // End removes the request's session, if any.
 func (s *Sessions) End(r *http.Request) {
-	if c, err := r.Cookie(SessionCookie); err == nil {
-		s.mu.Lock()
-		delete(s.m, c.Value)
-		s.mu.Unlock()
+	c, err := r.Cookie(SessionCookie)
+	if err != nil {
+		return
+	}
+	key := sessionKey(c.Value)
+	s.mu.Lock()
+	rec, ok := s.m[key]
+	if ok {
+		rec = Record{Key: key, Expires: rec.Expires, Ended: true}
+		s.m[key] = rec
+	}
+	s.mu.Unlock()
+	if ok {
+		s.tell(rec)
 	}
 }
 

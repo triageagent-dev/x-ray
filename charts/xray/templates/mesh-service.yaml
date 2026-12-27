@@ -1,7 +1,6 @@
 {{- /* Headless Service for the replica mesh (ADR-068): it resolves to the individual
 pod IPs, which is the peer set. Rendered whenever the mesh is on. */}}
 {{- if include "xray.mesh" . }}
-{{- $mesh := .Values.mesh | default dict }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -18,7 +17,7 @@ spec:
     app: {{ .Release.Name }}
   ports:
     - name: mesh
-      port: {{ $mesh.port | default 8085 }}
+      port: {{ include "xray.meshPort" . }}
       targetPort: mesh
       protocol: TCP
 {{- end }}
