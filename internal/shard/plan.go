@@ -111,27 +111,25 @@ func Plan(m *Map, v View) *Map {
 			h.Readers = append(h.Readers, id)
 			load[id] += weight(s)
 		}
-		if len(h.Leaving) > 0 {
+		if len(h.Leaving) > 0 || len(h.Readers) > v.Readers {
 			moving++
 		}
 	}
 
-	// Balance: a holder that is spare is asked to leave; without one, the heaviest
-	// replica is asked to give a shard to the lightest, whose place the loop
-	// above fills in the next plan. Only a shard that every holder of
-	// answers for is touched, so searches always have somewhere to go.
+	// Balance, in two plans. First the lightest replica gets a shard of a heavier
+	// one as well. When every holder answers searches for it, the new one too, the
+	// heaviest is asked to leave. So a move never costs a shard a holder that answers.
 	for s := range out {
 		h := &out[s]
-		if moving >= v.MaxMoves {
-			break
-		}
 		if h.Primary == "" || len(h.Leaving) > 0 || slices.ContainsFunc(h.all(), func(id string) bool { return !live[id] || !answers(id, s) }) {
 			continue
 		}
 		heavy := slices.MaxFunc(h.all(), func(a, b string) int { return load[a] - load[b] })
 		w := weight(s)
-		spare := len(h.Readers) > v.Readers
-		if !spare {
+		if len(h.Readers) <= v.Readers {
+			if moving >= v.MaxMoves {
+				continue
+			}
 			to := lightest(func(id string) bool { return !h.Holds(id) })
 			// The gain must be real, or two replicas would pass a shard back and forth.
 			if to == "" || load[heavy]-load[to] <= w {
@@ -139,10 +137,11 @@ func Plan(m *Map, v View) *Map {
 			}
 			h.Readers = append(h.Readers, to)
 			load[to] += w
+			moving++
+			continue
 		}
 		h.Leaving = append(h.Leaving, heavy)
 		load[heavy] -= w
-		moving++
 	}
 	if equal(m, out) {
 		return nil

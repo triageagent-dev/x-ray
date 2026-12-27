@@ -681,21 +681,18 @@ func loopbackHost(h string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// tendNoteCells gives notes stored by an older version their shard and removes
-// the marks of forgotten notes when their time is over (ADR-073). Every replica
-// may do it at once: each write is conditional.
+// tendNoteCells gives notes without a shard label theirs and removes the marks of
+// forgotten notes when their time is over (ADR-073), once a minute for as long as
+// the server runs: a replica of an older version can still write notes without the
+// label. Every replica may do it at once: each write is conditional.
 func tendNoteCells(ctx context.Context, notes *cellstore.Notes, logger zerolog.Logger) {
-	labelled := false
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	for {
-		if !labelled {
-			n, err := notes.LabelShards(ctx)
-			if labelled = err == nil; !labelled {
-				logger.Warn().Err(err).Msg("notes: shard labels not written yet, tried again in a minute")
-			} else if n > 0 {
-				logger.Info().Int("notes", n).Msg("notes: shard labels added")
-			}
+		if n, err := notes.LabelShards(ctx); err != nil {
+			logger.Warn().Err(err).Msg("notes: shard labels not written yet, tried again in a minute")
+		} else if n > 0 {
+			logger.Info().Int("notes", n).Msg("notes: shard labels added")
 		}
 		if _, err := notes.SweepMarks(ctx, time.Now()); err != nil {
 			logger.Warn().Err(err).Msg("notes: marks of forgotten notes not removed yet, tried again in a minute")

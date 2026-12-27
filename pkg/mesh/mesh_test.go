@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"encoding/pem"
 	"math/big"
 	"net"
@@ -345,4 +346,28 @@ func TestMesh_APeerThatGoesAwayIsLogged(t *testing.T) {
 
 	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"message":"mesh: peer disconnected"`) }, 5*time.Second, 10*time.Millisecond,
 		"a lost peer is logged, so a broken mesh can be seen")
+}
+
+// A peer counts as connected before its name is known. A request made in that
+// moment waits for the name instead of failing.
+func TestRequest_WaitsForAPeerThatHasNotSaidItsName(t *testing.T) {
+	m := New(Config{Self: "a"})
+	pc := newPeerConn(nil)
+	m.peers["addr"] = pc
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		pc.origin.Store("b")
+	}()
+	go func() { // b answers what it is sent
+		f := <-pc.out
+		ch, _ := m.replies.Load(f.ID)
+		ch.(chan json.RawMessage) <- json.RawMessage(`"yes"`)
+	}()
+	var got string
+	if err := m.Request(context.Background(), "b", "ask", nil, &got); err != nil || got != "yes" {
+		t.Fatalf("%q %v", got, err)
+	}
+	if err := m.Request(context.Background(), "c", "ask", nil, nil); !errors.Is(err, ErrNoPeer) {
+		t.Fatalf("a replica that is not there: %v", err)
+	}
 }

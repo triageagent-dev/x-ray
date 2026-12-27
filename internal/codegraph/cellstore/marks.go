@@ -7,6 +7,8 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -99,19 +101,21 @@ func (n *Notes) SweepMarks(ctx context.Context, at time.Time) (int, error) {
 	return gone, nil
 }
 
-// LabelShards gives the notes stored before shards their shard's label and
-// returns how many it changed.
+// LabelShards gives the notes that have no shard label theirs, and returns how many
+// it changed. It is to be run again and again: a replica of an older version, during
+// an update, writes notes without one and takes it off the notes it changes.
 func (n *Notes) LabelShards(ctx context.Context) (int, error) {
-	cells, err := n.list(ctx, client.MatchingLabels{labelKind: "notes"})
+	none, err := labels.NewRequirement(LabelShard, selection.DoesNotExist, nil)
+	if err != nil {
+		return 0, err
+	}
+	cells, err := n.list(ctx, client.MatchingLabelsSelector{Selector: labels.SelectorFromSet(labels.Set{labelKind: "notes"}).Add(*none)})
 	if err != nil {
 		return 0, err
 	}
 	done := 0
 	for i := range cells {
 		want := strconv.Itoa(ShardOf(cells[i].Annotations[annMap]))
-		if cells[i].Labels[LabelShard] == want {
-			continue
-		}
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			var cur mcell.MemoryCell
 			if err := n.c.Get(ctx, client.ObjectKeyFromObject(&cells[i]), &cur); err != nil {

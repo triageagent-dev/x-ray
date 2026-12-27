@@ -60,12 +60,12 @@ func lease(t *testing.T, c client.Client, id string, k *clock) *Lease {
 }
 
 func leader(c client.Client, k *clock) *Leader {
-	return &Leader{Maps: MapStore{C: c, NS: ns}, Readers: 1, MaxMoves: 4, Now: k.now}
+	return &Leader{Store: Store{c: c, ns: ns}, Readers: 1, MaxMoves: 4, Now: k.now}
 }
 
 func read(t *testing.T, c client.Client) *Map {
 	t.Helper()
-	st, err := MapStore{C: c, NS: ns}.Read(context.Background())
+	st, err := Store{c: c, ns: ns}.Read(context.Background())
 	must(t, err)
 	return &st.Map
 }
@@ -210,6 +210,31 @@ func TestLeader_AReplicaThatStopsInOrderIsReplacedAtOnce(t *testing.T) {
 	}
 }
 
+// A write that comes between the two steps of a stop does not cost the wait.
+func TestLease_StopTriesAgainAfterAConflict(t *testing.T) {
+	ctx, k := context.Background(), newClock()
+	var before func()
+	c := cluster(t, &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+		if f := before; f != nil {
+			before = nil
+			f()
+		}
+		return c.Update(ctx, o, opts...)
+	}})
+	a := lease(t, c, "a", k)
+	before = func() { // the leader ends it without knowing that it stopped
+		var cur coordv1.Lease
+		must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "a"}, &cur))
+		must(t, end(ctx, c, &cur, false))
+	}
+	must(t, a.Stop(ctx))
+	var cur coordv1.Lease
+	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "a"}, &cur))
+	if !stopped(&cur) {
+		t.Fatal("the leader would wait although the replica has stopped")
+	}
+}
+
 // A replica that joins between the leader's two reads is not taken for gone.
 func TestLeader_ReadsTheMapBeforeTheLeases(t *testing.T) {
 	ctx, k := context.Background(), newClock()
@@ -312,6 +337,44 @@ func TestPlan_ANewReplicaGetsItsShareWithoutAGapInService(t *testing.T) {
 	}
 	if n < 40 || n > 45 {
 		t.Fatalf("the new replica holds %d shards, want about 42", n)
+	}
+}
+
+// A move adds the new holder first. The old one is asked to leave only when the
+// new one answers, so a shard never has fewer holders that answer than it had.
+func TestPlan_AMoveKeepsEveryHolderUntilTheNewOneAnswers(t *testing.T) {
+	for _, readers := range []int{0, 1} {
+		n := readers + 1
+		ready := map[string]bool{}
+		v := View{Live: ids(n), Readers: readers, MaxMoves: 3, Answers: func(id string, s int) bool { return id != fmt.Sprint("r", n) || ready[id] }}
+		m := Plan(new(Map), v)
+		v.Live = ids(n + 1)
+		for range 3 { // the new replica is still loading, however often the leader looks
+			if next := Plan(m, v); next != nil {
+				m = next
+			}
+		}
+		moving := 0
+		for s := range m {
+			if len(m[s].Leaving) > 0 {
+				t.Fatalf("readers %d, shard %d: %v asked to leave before the new holder answers", readers, s, m[s].Leaving)
+			}
+			if len(m[s].Readers) > readers {
+				moving++
+			}
+		}
+		if moving != v.MaxMoves {
+			t.Fatalf("readers %d: %d shards on the move, want %d", readers, moving, v.MaxMoves)
+		}
+		ready[fmt.Sprint("r", n)] = true
+		m = Plan(m, v)
+		left := 0
+		for s := range m {
+			left += len(m[s].Leaving)
+		}
+		if left != v.MaxMoves {
+			t.Fatalf("readers %d: %d holders asked to leave, want %d", readers, left, v.MaxMoves)
+		}
 	}
 }
 
@@ -441,7 +504,7 @@ func TestReplicas_NeverTwoPrimariesUnderRandomFaults(t *testing.T) {
 					h := &r.view[s]
 					if slices.Contains(h.Leaving, r.l.ID()) && len(h.all()) > 1 {
 						h.Leave(r.l.ID(), "") // it stops first,
-						_ = MapStore{C: c, NS: ns}.GiveUp(ctx, s, r.l.ID(), "")
+						_ = Store{c: c, ns: ns}.GiveUp(ctx, s, r.l.ID(), "")
 						continue
 					}
 					if h.Holds(r.l.ID()) {

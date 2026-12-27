@@ -14,9 +14,9 @@ import (
 // Leader ends the leases of replicas that are gone and spreads the shards over
 // the others. Every write it makes is conditional, and what it remembers only
 // makes it wait longer when it is lost, so a second leader does no harm and a
-// new one needs nothing from the last. Its client must not read from a cache.
+// new one needs nothing from the last.
 type Leader struct {
-	Maps     MapStore
+	Store    Store
 	Readers  int
 	MaxMoves int
 	Weight   func(s int) int
@@ -51,12 +51,12 @@ func (l *Leader) Step(ctx context.Context) error {
 	// The map is read before the leases. A replica has its lease before it is in
 	// the map, so an id in this map with no lease in the later list has lost it.
 	// Read the other way round, a replica that has just joined would look gone.
-	st, err := l.Maps.Read(ctx)
+	st, err := l.Store.Read(ctx)
 	if err != nil {
 		return err
 	}
 	var list coordv1.LeaseList
-	if err := l.Maps.C.List(ctx, &list, client.InNamespace(l.Maps.NS), client.MatchingLabels{LabelLease: "true"}); err != nil {
+	if err := l.Store.c.List(ctx, &list, client.InNamespace(l.Store.ns), client.MatchingLabels{LabelLease: "true"}); err != nil {
 		return fmt.Errorf("replica leases: %w", err)
 	}
 	at := now()
@@ -85,7 +85,7 @@ func (l *Leader) Step(ctx context.Context) error {
 		case stopped(o) || (ended(o) && quiet):
 			v.Gone[id] = true
 			if !held[id] && quiet { // nothing refers to it any more
-				if err := l.Maps.C.Delete(ctx, o, client.Preconditions{UID: &o.UID, ResourceVersion: &o.ResourceVersion}); err == nil {
+				if err := l.Store.c.Delete(ctx, o, client.Preconditions{UID: &o.UID, ResourceVersion: &o.ResourceVersion}); err == nil {
 					delete(seen, id)
 				}
 			}
@@ -94,14 +94,14 @@ func (l *Leader) Step(ctx context.Context) error {
 			// Not renewed for so long: its owner has stopped by its own clock. Ending
 			// it comes first (EvictFirst). If a late renewal wins, this is a conflict
 			// and the replica lives; if this wins, no renewal can succeed any more.
-			if err := end(ctx, l.Maps.C, o, true); err == nil {
+			if err := end(ctx, l.Store.c, o, true); err == nil {
 				v.Gone[id] = true
 			} else if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("end the lease of %s: %w", id, err)
 			}
 		case l.stalled[id]:
 			// It still trusts its lease, so this only starts the wait.
-			if err := end(ctx, l.Maps.C, o, false); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			if err := end(ctx, l.Store.c, o, false); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("end the lease of %s: %w", id, err)
 			}
 		default:
@@ -125,5 +125,5 @@ func (l *Leader) Step(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
-	return l.Maps.Write(ctx, st, m)
+	return l.Store.Write(ctx, st, m)
 }

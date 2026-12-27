@@ -12,6 +12,7 @@ import (
 	coordv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -45,10 +46,10 @@ type Lease struct {
 	holds string
 }
 
-// NewLease creates the lease of the replica id in namespace ns. It is stored
+// NewLease creates the lease of the replica id. It is stored
 // before the replica can be given a shard.
-func NewLease(ctx context.Context, c client.Client, ns, id string) (*Lease, error) {
-	return newLease(ctx, c, ns, id, time.Now)
+func (s Store) NewLease(ctx context.Context, id string) (*Lease, error) {
+	return newLease(ctx, s.c, s.ns, id, time.Now)
 }
 
 func newLease(ctx context.Context, c client.Client, ns, id string, now func() time.Time) (*Lease, error) {
@@ -155,11 +156,14 @@ func (l *Lease) Stop(ctx context.Context) error {
 	l.lost = true
 	key := client.ObjectKeyFromObject(l.cur)
 	l.mu.Unlock()
-	var cur coordv1.Lease
-	if err := l.c.Get(ctx, key, &cur); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	return client.IgnoreNotFound(end(ctx, l.c, &cur, true))
+	// A renewal still on its way, or the leader, may write in between.
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur coordv1.Lease
+		if err := l.c.Get(ctx, key, &cur); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		return client.IgnoreNotFound(end(ctx, l.c, &cur, true))
+	})
 }
 
 func ended(l *coordv1.Lease) bool   { return l.Annotations[annEnded] != "" }
