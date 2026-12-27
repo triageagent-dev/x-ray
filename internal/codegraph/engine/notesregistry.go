@@ -285,7 +285,7 @@ func (r *Registry) EmbedStoredNotes(ctx context.Context) {
 // map.
 func (r *Registry) embedStoredNotes(ctx context.Context, e *projectEntry) {
 	e.mu.Lock()
-	if !e.storeBacked || !e.unembedded || e.embedding {
+	if !e.storeBacked || e.followed || !e.unembedded || e.embedding {
 		e.mu.Unlock()
 		return
 	}

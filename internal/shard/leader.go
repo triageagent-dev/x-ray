@@ -3,9 +3,12 @@ package shard
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
+	"sync"
 	"time"
 
+	"github.com/rs/zerolog"
 	coordv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -22,7 +25,9 @@ type Leader struct {
 	Weight   func(s int) int
 	Now      func() time.Time // time.Now when nil
 
-	seen    map[string]seenLease
+	seen map[string]seenLease
+
+	mu      sync.Mutex
 	stalled map[string]bool
 }
 
@@ -32,13 +37,28 @@ type seenLease struct {
 }
 
 // Report says that the replica id did not answer another one. Its lease is ended
-// at the next Step although it is renewed (EndStuck). Not safe for use at the
-// same time as Step.
+// at the next Step although it is renewed (EndStuck).
 func (l *Leader) Report(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.stalled == nil {
 		l.stalled = map[string]bool{}
 	}
 	l.stalled[id] = true
+}
+
+// Run calls Step every two seconds while leads says that this replica is the leader.
+func (l *Leader) Run(ctx context.Context, leads func() bool, logger zerolog.Logger) {
+	for ctx.Err() == nil {
+		if leads() {
+			call, done := context.WithTimeout(ctx, callTimeout)
+			if err := l.Step(call); err != nil && ctx.Err() == nil && !apierrors.IsConflict(err) {
+				logger.Warn().Err(err).Msg("shards: the leader's step failed, tried again")
+			}
+			done()
+		}
+		sleep(ctx, RenewEvery)
+	}
 }
 
 // Step looks at the leases once and changes the map if it must. An error, a
@@ -59,6 +79,9 @@ func (l *Leader) Step(ctx context.Context) error {
 	if err := l.Store.c.List(ctx, &list, client.InNamespace(l.Store.ns), client.MatchingLabels{LabelLease: "true"}); err != nil {
 		return fmt.Errorf("replica leases: %w", err)
 	}
+	l.mu.Lock()
+	stalled := maps.Clone(l.stalled)
+	l.mu.Unlock()
 	at := now()
 	held := map[string]bool{}
 	for s := range st.Map {
@@ -99,7 +122,7 @@ func (l *Leader) Step(ctx context.Context) error {
 			} else if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("end the lease of %s: %w", id, err)
 			}
-		case l.stalled[id]:
+		case stalled[id]:
 			// It still trusts its lease, so this only starts the wait.
 			if err := end(ctx, l.Store.c, o, false); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("end the lease of %s: %w", id, err)
@@ -110,11 +133,13 @@ func (l *Leader) Step(ctx context.Context) error {
 		}
 	}
 	l.seen = seen
-	for id := range l.stalled {
+	l.mu.Lock()
+	for id := range stalled {
 		if _, ok := seen[id]; !ok || v.Gone[id] {
 			delete(l.stalled, id)
 		}
 	}
+	l.mu.Unlock()
 	for id := range held {
 		if _, ok := seen[id]; !ok {
 			v.Gone[id] = true

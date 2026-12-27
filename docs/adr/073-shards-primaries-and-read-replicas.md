@@ -1,8 +1,9 @@
 # ADR-073: Shards, Primaries and Read Replicas
 
-**Status:** Phase 1 in progress. Built: the leases, the shard map, the leader's step (`internal/shard`, not in use yet), the shard
-label and the mark of a forgotten note (`internal/codegraph/cellstore`). Not built: a replica that follows and holds only its
-shards, and phases 2 to 4. The protocol is modelled in `docs/tla/Shard.tla`.
+**Status:** Phase 1 implemented, not in use yet: the leases, the shard map and the leader's step (`internal/shard`), the shard label,
+the mark of a forgotten note, and a replica that follows and holds only its shards (`internal/codegraph/cellstore`,
+`internal/codegraph/engine/follow.go`). No flag turns it on: without phase 2 a replica cannot pass on a request for a shard
+it does not hold. Phases 2 to 4 are not built. The protocol is modelled in `docs/tla/Shard.tla`.
 
 ## Context
 

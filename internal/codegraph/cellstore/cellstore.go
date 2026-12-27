@@ -145,34 +145,18 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 	d := &engine.NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
 	known := map[string]seenCell{}
 	for _, c := range cells {
-		raw, ok := c.Spec.Data["result"]
-		if !ok {
+		sn, blob, vb, err := decodeNote(&c)
+		if err != nil {
+			return nil, err
+		}
+		if len(blob) == 0 {
 			continue
 		}
-		b, err := base64.StdEncoding.DecodeString(raw.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-		}
-		var res parser.Result
-		if err := json.Unmarshal(b, &res); err != nil {
-			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-		}
-		rel := c.Annotations[annRel]
-		d.Files[rel] = res
-		blob, err := json.Marshal(res)
-		if err != nil {
-			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-		}
-		seen := seenCell{hash: c.Annotations[annHash], fp: c.Annotations[annVecFP], note: sum(string(blob))}
-		var vb []byte
-		if v, ok := c.Spec.Data["vec"]; ok {
-			if vb, err = base64.StdEncoding.DecodeString(v.Bytes); err != nil {
-				return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-			}
-			if text := noteText(res); text != "" {
-				d.Cache[text] = decodeVec(vb)
-				d.Fingerprints[text] = c.Annotations[annVecFP]
-			}
+		d.Files[sn.Rel] = sn.Result
+		seen := seenCell{hash: c.Annotations[annHash], fp: sn.Fingerprint, note: sum(string(blob))}
+		if text := noteText(sn.Result); text != "" && vb != nil {
+			d.Cache[text] = sn.Vec
+			d.Fingerprints[text] = sn.Fingerprint
 		}
 		// 2.22.0 and 2.22.1 had the fingerprint in the hash. Such a cell is up to
 		// date; without this the first write of the map would update every one.
@@ -188,6 +172,33 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		return nil, nil
 	}
 	return d, nil
+}
+
+// decodeNote reads the note of a cell. A cell without one, the mark of a forgotten
+// note, gives no blob. blob is the note as Sync writes it, vb its vector's bytes.
+func decodeNote(c *mcell.MemoryCell) (n engine.StoredNote, blob, vb []byte, err error) {
+	n.Rel, n.Fingerprint = c.Annotations[annRel], c.Annotations[annVecFP]
+	raw, ok := c.Spec.Data["result"]
+	if !ok {
+		return n, nil, nil, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(raw.Bytes)
+	if err != nil {
+		return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+	}
+	if err := json.Unmarshal(b, &n.Result); err != nil {
+		return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+	}
+	if blob, err = json.Marshal(n.Result); err != nil {
+		return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+	}
+	if v, ok := c.Spec.Data["vec"]; ok {
+		if vb, err = base64.StdEncoding.DecodeString(v.Bytes); err != nil {
+			return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+		}
+		n.Vec = decodeVec(vb)
+	}
+	return n, blob, vb, nil
 }
 
 // noteText is the text a note is embedded by: the node's Content, as the index
