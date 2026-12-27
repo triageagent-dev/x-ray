@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -37,13 +38,30 @@ func docMap(t *testing.T, texts ...string) *bytes.Buffer {
 	return &b
 }
 
-// countEmbedder counts the texts it embeds.
+// countEmbedder counts the texts it embeds, and fails or hangs on request.
 type countEmbedder struct {
 	*stubEmbedder
-	texts []string
+	texts, queries  []string
+	down, batchDown bool // every call fails; only the nodes' calls fail
+	hang            bool // a query answers only when its context ends
+}
+
+func (c *countEmbedder) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
+	c.queries = append(c.queries, text)
+	if c.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if c.down {
+		return nil, errors.New("embedder is down")
+	}
+	return c.stubEmbedder.EmbedQuery(ctx, text)
 }
 
 func (c *countEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if c.down || c.batchDown {
+		return nil, errors.New("embedder is down")
+	}
 	c.texts = append(c.texts, texts...)
 	return c.stubEmbedder.EmbedBatch(ctx, texts)
 }
@@ -107,8 +125,8 @@ func TestOwnedMap_FoundAtOnceEmbeddedInTheBackgroundKeptOverARestart(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Label != "map.acme/docs" || m.Nodes == 0 || len(emb.texts) != 0 {
-		t.Fatalf("put: %+v, embedded in the request: %v", m, emb.texts)
+	if m.Label != "map.acme/docs" || m.Nodes == 0 || len(emb.texts) != 0 || len(emb.queries) != 1 {
+		t.Fatalf("put: %+v, embedded in the request: %v and %v, want its summary alone", m, emb.texts, emb.queries)
 	}
 	if got := hits(t, r, "map.acme/docs", "zebra"); len(got) == 0 || got[0] != "map.acme/docs//docs/0.md::s0" {
 		t.Fatalf("not found by its words before it is embedded: %v", got)
@@ -273,5 +291,115 @@ func TestMapUpload_HostileInputIsRefusedAndBounded(t *testing.T) {
 	cut := docMap(t, "one", "two")
 	if _, err := decodeMapUpload(bytes.NewReader(cut.Bytes()[:cut.Len()-9]), roomy); err == nil {
 		t.Error("an upload cut off on the way was taken for a whole one")
+	}
+}
+
+// routedTo is the map a search that names none goes to, or "" when none is reached.
+func routedTo(r *Registry, query string) string {
+	res, err := r.Resolve(context.Background(), "", query)
+	if err != nil || len(res) == 0 {
+		return ""
+	}
+	return res[0].Label
+}
+
+// aboutMap is docMap with a summary of its own, for routing between maps.
+func aboutMap(t *testing.T, summary, text string) *bytes.Buffer {
+	t.Helper()
+	var b bytes.Buffer
+	if err := EncodeMapUpload(&b, &Snapshot{Header: SnapshotHeader{Summary: summary}, Body: SnapshotBody{Files: map[string]parser.Result{
+		"a.md": {Nodes: []parser.NodeInfo{{Kind: "Section", Name: "s", FilePath: "a.md", Content: text, Body: text}}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	return &b
+}
+
+func TestOwnedMap_ANewMapIsPickedAmongOthersBeforeItIsEmbedded(t *testing.T) {
+	ctx := context.Background()
+	r, emb := ownedRegistry(t, filepath.Join(t.TempDir(), "x.db"), "m")
+	emb.batchDown = true // no node gets a vector: only the summaries route
+	for name, summary := range map[string]string{"one": "alpha handbook", "two": "beta handbook"} {
+		if _, err := r.PutOwnedMap(ctx, "acme", name, aboutMap(t, summary, "text"), roomy, always); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]string{"about alpha": "map.acme/one", "about beta": "map.acme/two"} {
+		if got := routedTo(r, query); got != want {
+			t.Errorf("%q went to %q, want %q", query, got, want)
+		}
+	}
+}
+
+func TestOwnedMap_AnUploadWhileTheEmbedderIsDownIsKept(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "x.db")
+	r, emb := ownedRegistry(t, db, "m")
+	emb.down = true
+	if _, err := r.PutOwnedMap(ctx, "acme", "docs", docMap(t, "zebra crossing"), roomy, always); err != nil {
+		t.Fatalf("an embedder that is down refused the map: %v", err)
+	}
+	r.EmbedOwnedMaps(ctx)
+	// It answers again, but no node has a vector yet. A search embeds its own
+	// text, so it needs the embedder on any map.
+	emb.down, emb.batchDown = false, true
+	if len(hits(t, r, "map.acme/docs", "zebra")) == 0 {
+		t.Fatal("not found by its name")
+	}
+	if got := routedTo(r, "zebra"); got != "" {
+		t.Fatalf("setup: reached without a summary vector: %q", got)
+	}
+	r.EmbedOwnedMaps(ctx)
+	if got := routedTo(r, "zebra"); got != "map.acme/docs" {
+		t.Fatalf("the embedder answers again and the map is not reached without its name: %q", got)
+	}
+
+	// Started again before the nodes have vectors: the summary comes first.
+	r2, emb2 := ownedRegistry(t, db, "m")
+	emb2.batchDown = true
+	r2.EmbedOwnedMaps(ctx)
+	if got := routedTo(r2, "zebra"); got != "map.acme/docs" {
+		t.Fatalf("after a restart: %q", got)
+	}
+
+	// A new version while the embedder is down keeps the vector of its summary.
+	emb2.down = true
+	if _, err := r2.PutOwnedMap(ctx, "acme", "docs", docMap(t, "zebra crossing", "more"), roomy, always); err != nil {
+		t.Fatal(err)
+	}
+	emb2.down = false // the search embeds its own text
+	if got := routedTo(r2, "zebra"); got != "map.acme/docs" {
+		t.Fatalf("the new version lost the old one's route: %q", got)
+	}
+}
+
+func TestOwnedMap_ARefusedUploadCostsNoEmbedding(t *testing.T) {
+	ctx := context.Background()
+	r, emb := ownedRegistry(t, filepath.Join(t.TempDir(), "x.db"), "m")
+	one := roomy
+	one.MaxMaps = 1
+	if _, err := r.PutOwnedMap(ctx, "acme", "a", docMap(t, "x"), one, always); err != nil {
+		t.Fatal(err)
+	}
+	emb.queries = nil
+	if _, err := r.PutOwnedMap(ctx, "acme", "b", docMap(t, "x"), one, always); !errors.Is(err, ErrTooManyMaps) {
+		t.Fatal(err)
+	}
+	if _, err := r.PutOwnedMap(ctx, "late", "a", docMap(t, "x"), one, func() bool { return false }); !errors.Is(err, ErrTenantGone) {
+		t.Fatal(err)
+	}
+	if len(emb.queries) != 0 {
+		t.Fatalf("refused uploads were embedded: %v", emb.queries)
+	}
+}
+
+func TestOwnedMap_AHangingEmbedderHoldsAnUploadOnlyBriefly(t *testing.T) {
+	r, emb := ownedRegistry(t, filepath.Join(t.TempDir(), "x.db"), "m")
+	emb.hang = true
+	start := time.Now()
+	if _, err := r.PutOwnedMap(context.Background(), "acme", "docs", docMap(t, "x"), roomy, always); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > routeWait+2*time.Second {
+		t.Fatalf("the upload took %s", took)
 	}
 }

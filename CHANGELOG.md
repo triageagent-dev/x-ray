@@ -9,7 +9,7 @@
 - Chart: `serverTLS.secretName` and `serverTLS.requireClientCert` turn it on, and `embedding.sidecar.podOnly` keeps the embedder on the pod's own loopback. The defaults render as before.
 
 ### Fixed
-- A tenant's new map is reached at once by a search that names no map. Until its nodes were embedded only a search that named the map found it (`TestOwnedMap_FoundAtOnceEmbeddedInTheBackgroundKeptOverARestart`).
+- A tenant's new map is reached at once by a search that names no map. Until its nodes were embedded only a search that named the map found it (`TestOwnedMap_ANewMapIsPickedAmongOthersBeforeItIsEmbedded`). An upload while the embedder is down is kept, and reached this way once it answers again (`TestOwnedMap_AnUploadWhileTheEmbedderIsDownIsKept`).
 - The embedding client reuses its connections. It opened a new one for nearly every text, so embedding a large map could use up the machine's ports (`TestClient_ReusesConnectionsOfABatch`).
 
 ## [2.23.0] - 2026-12-27
