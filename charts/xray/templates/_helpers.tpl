@@ -22,8 +22,24 @@ voice.contextTargetTokens), each appending one flag.
 {{- if or $mesh.enabled (include "xray.replicated" .) }}true{{- end -}}
 {{- end -}}
 
+{{/* HTTPS on the main port of `xray graph serve-snapshots`, the only server with -tls-dir. */}}
+{{- define "xray.serverTLS" -}}
+{{- $tls := .Values.serverTLS | default dict -}}
+{{- if $tls.secretName -}}
+{{- if not (has "serve-snapshots" .Values.args) }}{{ fail "serverTLS.secretName is for `xray graph serve-snapshots`; put TLS in front of `xray serve` with the ingress or a gateway" }}{{ end -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "xray.containerArgs" -}}
 {{- toYaml .Values.args }}
+{{- if include "xray.serverTLS" . }}
+- -tls-dir=/etc/xray/tls
+- -health-addr=:{{ .Values.serverTLS.healthPort | default 8086 }}
+{{- if .Values.serverTLS.requireClientCert }}
+- -tls-require-client-cert
+{{- end }}
+{{- end }}
 {{- if .Values.dev }}
 - --dev
 {{- end }}
@@ -133,6 +149,10 @@ Container ports for the xray container, generated from values.
 {{- define "xray.containerPorts" -}}
 - name: http
   containerPort: {{ .Values.service.targetPort }}
+{{- if include "xray.serverTLS" . }}
+- name: health
+  containerPort: {{ .Values.serverTLS.healthPort | default 8086 }}
+{{- end }}
 {{- if and .Values.mcp.enabled (not .Values.mcp.oauth.enabled) }}
 - name: mcp
   containerPort: 8083
@@ -153,4 +173,20 @@ llama.cpp embedder args — a plain list driven entirely from
 */}}
 {{- define "xray.embedderArgs" -}}
 {{- toYaml .Values.embedding.sidecar.args }}
+{{- if .Values.embedding.sidecar.podOnly }}
+- --host
+- 127.0.0.1
+{{- end }}
+{{- end -}}
+
+{{/* The embedder's probe. With podOnly it does not answer the kubelet, so the probe runs inside the container. */}}
+{{- define "xray.embedderProbe" -}}
+{{- if .Values.embedding.sidecar.podOnly -}}
+exec:
+  command: ["curl", "-sf", "-o", "/dev/null", "http://127.0.0.1:{{ .Values.embedding.sidecar.port }}/health"]
+{{- else -}}
+httpGet:
+  path: /health
+  port: embed
+{{- end -}}
 {{- end -}}

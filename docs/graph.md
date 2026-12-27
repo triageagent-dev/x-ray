@@ -87,6 +87,7 @@ Node names are qualified by map: `repo//path::Symbol`.
 Both servers listen on loopback unless told otherwise (`127.0.0.1:8084` for `serve`, `127.0.0.1:8085` for `serve-snapshots`), and every request but `/healthz` passes three checks.
 
 - **Host.** On a loopback address only `localhost`, `127.0.0.1` and `::1` are accepted; `-allowed-hosts` adds names. This stops a web page from rebinding its own hostname to the loopback address and driving the server from the browser.
+- **TLS.** `serve-snapshots -tls-dir <folder>` serves HTTPS with the folder's `tls.crt` and `tls.key` and follows a renewal without a restart; `-tls-require-client-cert` also asks every caller for a certificate signed by its `ca.crt`. A probe that has none uses `-health-addr`, which answers `/healthz` only. In the chart: `serverTLS`.
 - **Origin.** A browser request from another origin is refused unless it is in `-allowed-origins`. MCP clients, curl and the hook send no Origin and pass.
 - **Token.** `-auth-token-file` (or `$XRAY_AUTH_TOKEN_FILE`) requires `Authorization: Bearer <token>`. A browser signs in at `/login` with the token in a form (a POST body, never a URL) and gets a session cookie that holds a random id, not the token. Without it nobody is asked for a credential, so a server given a wider `-addr` logs a warning.
 

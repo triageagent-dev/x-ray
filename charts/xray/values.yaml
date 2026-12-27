@@ -28,6 +28,16 @@ mesh:
   enabled: false
   port: 8085
 
+# HTTPS on the main port of `xray graph serve-snapshots`, from a Secret with
+# tls.crt, tls.key and ca.crt (cert-manager writes one). A renewed certificate is
+# picked up without a restart. With requireClientCert a caller must show a
+# certificate signed by ca.crt (mutual TLS). The probes then use healthPort, plain
+# HTTP, which answers /healthz and nothing else. Set service.port to match.
+serverTLS:
+  secretName: ""
+  requireClientCert: false
+  healthPort: 8086
+
 # GKE Application CR (GKE-specific, off by default)
 application:
   create: false
@@ -201,6 +211,9 @@ embedding:
     enabled: true
     image: ghcr.io/triageagent-dev/nomic-embed:v1.18.1-4ccc0ff
     port: 8090
+    # Listen on the pod's own loopback only, so no other pod reaches the embedder.
+    # The probes then run inside the container and need curl in the image.
+    podOnly: false
     # llama.cpp embedder args — a plain, ordered list passed verbatim to the
     # initContainer (no per-flag template conditionals). Edit here to change the
     # embedder's flags. See the annotated knobs below for what each value means:
