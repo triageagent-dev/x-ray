@@ -31,10 +31,49 @@ Not modelled: a write that fails and is tried again, a removed map, expiry, and 
 copy. Until 2.20.2 the model took for granted that every replica had loaded the map and wrote it one flush at a
 time; the code did neither, and lost notes. An assumption of a model has to be checked against the code.
 
-Run it with Java and `tla2tools.jar` from <https://github.com/tlaplus/tlaplus/releases>, a few seconds:
+## Shard
+
+The protocol of [ADR-073](../adr/073-shards-primaries-and-read-replicas.md), before any code: one shard, its primary, its
+readers and the leader, with replicas that crash, lose their lease, come back late, join and leave, and writes that reach
+the store long after their sender is gone.
+
+| Checked | Meaning |
+|---|---|
+| `SearchFindsConfirmed` | Every replica that answers a search has every confirmed change |
+| `NothingUndone` | A write lands only on the state it was based on, so nothing confirmed is undone and nothing forgotten comes back |
+| `OnePrimary` | Two replicas never act as primary at once |
+| `Recovers`, `Answers` | When faults stop, a primary serves again and every write gets an answer (`ShardLive.cfg`) |
+
+They hold with all seven rules on. With any one of them off TLC finds a violation (3 replicas, 3 writes, 2 faults):
+
+| Rule off | Violated |
+|---|---|
+| `SelfStop`, `EvictFirst` | `OnePrimary` |
+| `WaitReaders`, `AskFirst`, `FreshList`, `AskLeave` | `SearchFindsConfirmed` |
+| `Tombstone` | `NothingUndone` |
+
+`NoTakeover` and `NoLateWrite` check the model itself: TLC must find them violated, which shows that a takeover and a late
+write do occur in it.
+
+| Checked to the end, all rules on | Replicas | Notes | Writes | Faults |
+|---|---|---|---|---|
+| The three invariants (`Shard.cfg`) | 2 | 1 | 3 | 2 |
+| The three invariants | 2 | 2 | 3 | 2 |
+| `Recovers`, `Answers` (`ShardLive.cfg`) | 2 | 1 | 2 | 1 |
+| `Recovers`, `Answers` | 3 | 1 | 1 | 1 |
+
+Taken for granted: the leader sees a lease as expired only after its owner stopped trusting it, and a request does not
+live longer than the mark of a forgotten note. Not modelled: a search marked as possibly out of date, passing a request on,
+the embedder, limits, and how shards are spread.
+
+## Running
+
+Run them with Java and `tla2tools.jar` from <https://github.com/tlaplus/tlaplus/releases>, a few seconds each:
 
 ```
 java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/NotesStore.cfg docs/tla/NotesStore.tla
+java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/Shard.cfg docs/tla/Shard.tla
+java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/ShardLive.cfg docs/tla/Shard.tla
 ```
 
-Change the constants in `NotesStore.cfg` to check another variant or size.
+Change the constants in a `.cfg` to check another variant or size.
