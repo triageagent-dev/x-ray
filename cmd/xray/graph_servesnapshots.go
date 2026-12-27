@@ -47,6 +47,7 @@ type snapshotServer struct {
 	addr    string
 	tls     *tls.Config // nil: plain HTTP
 	health  string      // address of a listener with /healthz alone; "" for none
+	ready   func() bool
 	reg     *engine.Registry
 	logger  zerolog.Logger
 	close   func()
@@ -70,7 +71,7 @@ func runServeSnapshots(argv []string) error {
 		if err != nil {
 			return fmt.Errorf("-health-addr: %w", err)
 		}
-		hs := &http.Server{Handler: healthOnly(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+		hs := &http.Server{Handler: healthOnly(s.ready), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
 		go func() { _ = hs.Serve(hl) }()
 		defer hs.Close()
 	}
@@ -98,8 +99,19 @@ func runServeSnapshots(argv []string) error {
 	return nil
 }
 
-func healthOnly() http.Handler {
+func readyHandler(ready func() bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if !ready() {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}
+}
+
+func healthOnly(ready func() bool) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", readyHandler(ready))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	return mux
 }
@@ -154,8 +166,8 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	shards := fs.Bool("shards", false, "share the tenants among several replicas (ADR-073): each holds a part of them and passes on requests for the others. Needs -store cells, -require-token, the -mesh flags and POD_NAME. Do not turn it on while a replica of 2.24.0 or older runs on the same cells")
 	shardReaders := fs.Int("shard-readers", 1, "with -shards: how many replicas besides the one that writes answer a tenant's searches")
 	meshTLS := fs.String("mesh-tls-dir", "", "with -shards: folder with ca.crt, tls.crt and tls.key of the replica mesh, an authority of its own that no agent has a certificate of")
-	meshAddr := fs.String("mesh-address", ":8086", "with -shards: listen address of the replica mesh")
-	meshPort := fs.Int("mesh-port", 8086, "with -shards: the port the other replicas listen on")
+	meshAddr := fs.String("mesh-address", ":8087", "with -shards: listen address of the replica mesh")
+	meshPort := fs.Int("mesh-port", 8087, "with -shards: the port the other replicas listen on")
 	meshSvc := fs.String("mesh-service", "", "with -shards: DNS name of the headless Service over the replicas")
 	limAtOnce := fs.Int("tenant-requests", 8, "with -shards: how many requests of one tenant a replica serves at once; 0 = no limit")
 	limWrites := fs.Int("tenant-writes-per-minute", 120, "with -shards: how often one tenant may save or forget a note; 0 = no limit")
@@ -494,6 +506,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		go mc.run(ctx, *mapCellEvery)
 	}
 
+	sessions := httpguard.NewSessions(httpguard.SessionTTL)
+	ready := func() bool { return true }
+	var pages *shardPages
 	mux := http.NewServeMux()
 	// With tenancy on, the plain endpoint sees no tenant's memory.
 	var plain mcpserver.Resolver = reg
@@ -521,13 +536,15 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 			pod := os.Getenv("POD_NAME")
 			stop, err := joinShards(ctx, shardConfig{
 				rest: cfg, namespace: cellNS, pod: pod, readers: *shardReaders,
-				mesh:   mesh.New(mesh.Config{Self: pod, Address: *meshAddr, Port: *meshPort, ServiceDNS: *meshSvc, TLS: tc, Logger: logger}),
-				limits: limits.Limits{AtOnce: *limAtOnce, WritesPerMinute: *limWrites, Notes: *limNotes, Bytes: int64(*limMB) << 20},
+				mesh:     mesh.New(mesh.Config{Self: pod, Address: *meshAddr, Port: *meshPort, ServiceDNS: *meshSvc, TLS: tc, Logger: logger}),
+				sessions: sessions,
+				limits:   limits.Limits{AtOnce: *limAtOnce, WritesPerMinute: *limWrites, Notes: *limNotes, Bytes: int64(*limMB) << 20},
 			}, reg, accessSvc, cellNotes, router, logger)
 			if err != nil {
 				return nil, fmt.Errorf("-shards: %w", err)
 			}
 			closers = append(closers, stop)
+			ready, pages = router.shards.rep.Ready, router.pages
 			logger.Info().Str("pod", pod).Msg("shards: tenants are shared among the replicas")
 		}
 		router.maps = engine.MapLimits{MaxMaps: *tenantMaps, MaxBytes: int64(*tenantMapMB) << 20, MaxNodes: *tenantMapNodes}
@@ -577,6 +594,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	// /readyz is for a probe that decides whether to send requests here: a replica that
+	// does not know yet who holds what would make them wait (-shards).
+	mux.HandleFunc("/readyz", readyHandler(ready))
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, reg.StatusWhere(pageVisibility(r, hideTenants)))
 	})
@@ -699,11 +719,14 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		Msg("serving from snapshots; embedder used for queries only")
 
 	var root http.Handler = mux
+	if pages != nil {
+		root = pages.wrap(mux)
+	}
 	if *requireToken {
-		root = authOnly(accessSvc, mux)
+		root = authOnly(accessSvc, sessions, root)
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
-	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, tls: tlsCfg, health: *healthAddr, reg: reg, logger: logger, close: closeAll}, nil
+	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, tls: tlsCfg, health: *healthAddr, ready: ready, reg: reg, logger: logger, close: closeAll}, nil
 }
 
 // maxRequestBytes caps a request body. An MCP call carries one tool call; the

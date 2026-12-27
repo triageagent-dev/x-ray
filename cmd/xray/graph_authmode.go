@@ -18,7 +18,8 @@ package main
 //     in a URL. The cookie holds a random session id. The server keeps the
 //     session in memory with the token's hash, never the token, and looks the
 //     agent up by that hash on every request, so a rotated, deleted or expired
-//     token ends its sessions at once. A restart ends every session.
+//     token ends its sessions at once. A restart ends every session, unless other
+//     replicas know them (-shards).
 
 import (
 	"context"
@@ -69,8 +70,7 @@ func pageVisibility(r *http.Request, fallback func(string) bool) func(string) bo
 	return engine.TenantVisibility(a.Tenants...)
 }
 
-func authOnly(svc *access.Service, next http.Handler) http.Handler {
-	sessions := httpguard.NewSessions(httpguard.SessionTTL)
+func authOnly(svc *access.Service, sessions *httpguard.Sessions, next http.Handler) http.Handler {
 	checkLogin := func(r *http.Request, tok string) (string, time.Time, bool) {
 		a, ok := svc.Authenticate(r.Context(), tok)
 		if !ok {
@@ -88,7 +88,7 @@ func authOnly(svc *access.Service, next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if path == "/healthz" {
+		if path == "/healthz" || path == "/readyz" {
 			next.ServeHTTP(w, r)
 			return
 		}

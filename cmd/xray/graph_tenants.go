@@ -195,6 +195,7 @@ type tenantRouter struct {
 	maps engine.MapLimits // what a tenant may keep of its own maps
 
 	shards *shardRouter // set when several replicas share the tenants (ADR-073)
+	pages  *shardPages  // the UI's part of that
 
 	mu        sync.Mutex
 	handlers  map[string]cachedHandler

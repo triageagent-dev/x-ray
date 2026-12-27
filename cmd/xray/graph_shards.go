@@ -21,6 +21,7 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/cellstore"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/limits"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/shard"
@@ -310,7 +311,7 @@ func (s *shardRouter) here(ctx context.Context, tenant access.Tenant, body []byt
 		return toolError(parseCall(body).id, "the answer is too large; ask for less")
 	}
 	if !fresh {
-		out.Body = markStale(out.Body)
+		out.Body, out.Type = markStale(out.Body), "application/json"
 	}
 	return out
 }
@@ -426,6 +427,7 @@ type shardConfig struct {
 	readers   int
 	mesh      *mesh.Mesh
 	limits    limits.Limits
+	sessions  *httpguard.Sessions
 }
 
 // joinShards makes this process a replica: it holds a part of the tenants, writes
@@ -452,6 +454,7 @@ func shareTenants(ctx context.Context, cfg shardConfig, st shard.Store, f *cells
 	router.memory = shardMemory{Rememberer: w, reg: reg, limits: l}
 	router.shards = newShardRouter(rep, cfg.mesh, svc, router.handlerFor, l, logger)
 	answerShardQuestions(cfg.mesh, rep)
+	router.pages = newShardPages(router.shards, cfg.sessions, reg)
 
 	ctx, cancel := context.WithCancel(ctx)
 	meshCtx, meshStop := context.WithCancel(context.WithoutCancel(ctx))
@@ -507,6 +510,9 @@ func tendShards(ctx context.Context, rep *shard.Replica, w *cellstore.Writer, re
 			if _, live := svc.Tenant(ctx, key); live {
 				continue
 			}
+			// Not through the Writer: nobody waits for a confirmation, and the tenant is
+			// gone, so no replica takes a write for it any more. The marks it leaves stop
+			// one that is still on its way.
 			if err := notes.Delete(ctx, label); err != nil {
 				logger.Warn().Err(err).Msg("shards: the memory of a deleted tenant is not removed yet")
 			}

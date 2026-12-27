@@ -1,0 +1,16 @@
+{{- /* A shard has a primary and at least one reader. Draining one node at a time leaves
+one of them to answer. */}}
+{{- if and (include "xray.sharded" .) (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: {{ .Release.Name }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+{{- end }}
