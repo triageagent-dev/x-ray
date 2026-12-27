@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,6 +42,8 @@ import (
 type snapshotServer struct {
 	handler http.Handler
 	addr    string
+	tls     *tls.Config // nil: plain HTTP
+	health  string      // address of a listener with /healthz alone; "" for none
 	reg     *engine.Registry
 	logger  zerolog.Logger
 	close   func()
@@ -56,7 +59,18 @@ func runServeSnapshots(argv []string) error {
 	// A slow client cannot hold a connection open by trickling its headers, and
 	// idle keep-alives are closed (audit T9). No ReadTimeout or WriteTimeout:
 	// the MCP event stream and the /ws feed are long-lived by design.
-	srv := &http.Server{Addr: s.addr, Handler: s.handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	srv := &http.Server{Addr: s.addr, Handler: s.handler, TLSConfig: s.tls, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	if s.health != "" {
+		// The kubelet shows no client certificate, so its probe has a port of its
+		// own, which answers this one path and tells nothing.
+		hl, err := net.Listen("tcp", s.health)
+		if err != nil {
+			return fmt.Errorf("-health-addr: %w", err)
+		}
+		hs := &http.Server{Handler: healthOnly(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+		go func() { _ = hs.Serve(hl) }()
+		defer hs.Close()
+	}
 
 	// Graceful shutdown: on SIGINT/SIGTERM, flush every dirty worked copy back to
 	// its snapshot so edits made since the last eviction survive the restart.
@@ -71,10 +85,20 @@ func runServeSnapshots(argv []string) error {
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	listen := srv.ListenAndServe
+	if s.tls != nil {
+		listen = func() error { return srv.ListenAndServeTLS("", "") }
+	}
+	if err := listen(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+func healthOnly() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	return mux
 }
 
 // buildServeSnapshots parses the flags and assembles the server without
@@ -94,6 +118,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	fs := flag.NewFlagSet("serve-snapshots", flag.ExitOnError)
 	snapDir := fs.String("snapshot-dir", "", "directory of <label>.graph.gob.gz snapshots to serve (required)")
 	addr := fs.String("addr", "127.0.0.1:8085", "MCP HTTP listen address; loopback by default — give a host (\":8085\" for every interface, as the container does) to expose it, and set -auth-token-file when you do")
+	tlsDir := fs.String("tls-dir", "", "serve HTTPS with tls.crt and tls.key of this folder (a mounted cert-manager Secret); a renewed certificate is picked up without a restart. Empty = plain HTTP")
+	tlsClient := fs.Bool("tls-require-client-cert", false, "with -tls-dir: refuse a caller without a certificate signed by ca.crt of that folder (mutual TLS). Agent tokens are checked as before")
+	healthAddr := fs.String("health-addr", "", "a second listener, plain HTTP, that answers /healthz and nothing else, for a probe that cannot use the main one")
 	graphTTLMin := fs.Int("graph-ttl-min", 0, "evict a project's in-memory graph after this many idle MINUTES (0 = never; reloads from snapshot on next use)")
 	fanout := fs.Int("route-fanout", 1, "number of projects a semantic (no explicit project) search consults")
 	writable := fs.Bool("writable", false, "treat -snapshot-dir as READ-WRITE: update_code_graph edits the worked copy and flushes back to the .gob.gz on eviction/shutdown. Default false (read-only): the dir is assumed immutable (e.g. an OCI image volume), update_code_graph is refused, and no flush is attempted")
@@ -132,6 +159,18 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	}
 
 	logger := newLogger(*logLevel)
+
+	var tlsCfg *tls.Config
+	if *tlsDir != "" {
+		if tlsCfg, err = httpguard.ServerTLS(*tlsDir, *tlsClient, func(err error) {
+			logger.Error().Err(err).Msg("tls: the renewed certificate cannot be used; the old one is still served")
+		}); err != nil {
+			return nil, fmt.Errorf("-tls-dir: %w", err)
+		}
+		logger.Info().Str("dir", *tlsDir).Bool("clientCert", *tlsClient).Msg("tls: serving HTTPS")
+	} else if *tlsClient {
+		return nil, fmt.Errorf("-tls-require-client-cert needs -tls-dir")
+	}
 
 	keys, err := loadSnapshotKeys(*keyPath, *recipient)
 	if err != nil {
@@ -609,7 +648,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		root = authOnly(accessSvc, mux)
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
-	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, reg: reg, logger: logger, close: closeAll}, nil
+	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, tls: tlsCfg, health: *healthAddr, reg: reg, logger: logger, close: closeAll}, nil
 }
 
 // maxRequestBytes caps a request body. An MCP call carries one tool call; the

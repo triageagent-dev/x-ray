@@ -35,8 +35,13 @@ spec:
       # delivered in-band via MemoryCells (Data["graph"] → CellSyncer.AddSnapshotBytes),
       # so no /snapshots mount is needed. The server still builds the map registry
       # from --mental-maps-dir (empty dir is fine) and populates it from cells.
-      {{- if or (include "xray.mesh" .) .Values.extraVolumes }}
+      {{- if or (include "xray.mesh" .) (include "xray.serverTLS" .) .Values.extraVolumes }}
       volumes:
+        {{- if include "xray.serverTLS" . }}
+        - name: server-tls
+          secret:
+            secretName: {{ .Values.serverTLS.secretName }}
+        {{- end }}
         {{- if include "xray.mesh" . }}
         - name: mesh-tls
           secret:
@@ -57,8 +62,13 @@ spec:
           ports:
             {{- include "xray.containerPorts" . | nindent 12 }}
           # volumeMounts for OCI map image-volumes removed — see note above.
-          {{- if or (include "xray.mesh" .) .Values.extraVolumeMounts }}
+          {{- if or (include "xray.mesh" .) (include "xray.serverTLS" .) .Values.extraVolumeMounts }}
           volumeMounts:
+            {{- if include "xray.serverTLS" . }}
+            - name: server-tls
+              mountPath: /etc/xray/tls
+              readOnly: true
+            {{- end }}
             {{- if include "xray.mesh" . }}
             - name: mesh-tls
               mountPath: /etc/xray/mesh-tls
@@ -71,13 +81,13 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: {{ if include "xray.serverTLS" . }}health{{ else }}http{{ end }}
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds | default 5 }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds | default 15 }}
           readinessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: {{ if include "xray.serverTLS" . }}health{{ else }}http{{ end }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds | default 5 }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds | default 10 }}
           resources:
@@ -102,15 +112,11 @@ spec:
           # (period * failureThreshold) covers image pull + load. Raise the
           # threshold via sidecar.startupFailureThreshold for the hf-pull fallback.
           startupProbe:
-            httpGet:
-              path: /health
-              port: embed
+            {{- include "xray.embedderProbe" . | nindent 12 }}
             periodSeconds: {{ .Values.embedding.sidecar.startupPeriodSeconds | default 5 }}
             failureThreshold: {{ .Values.embedding.sidecar.startupFailureThreshold | default 12 }}
           readinessProbe:
-            httpGet:
-              path: /health
-              port: embed
+            {{- include "xray.embedderProbe" . | nindent 12 }}
             periodSeconds: 10
           resources:
             {{- toYaml .Values.embedding.sidecar.resources | nindent 12 }}

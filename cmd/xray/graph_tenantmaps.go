@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 )
 
 const (
@@ -155,6 +157,7 @@ func runPush(argv []string) error {
 	name := fs.String("name", "", "the map's name in the tenant: lowercase letters, digits, '.', '_' and '-' (default: the folder's or file's name)")
 	summary := fs.String("summary", "", "one or two sentences saying what questions the map answers; a search with no map named is routed by it (default: the README)")
 	tokenFile := fs.String("auth-token-file", "", "file with the agent's token (default: $"+envAuthToken+"). Not needed on a local open server")
+	tlsDir := fs.String("tls-dir", "", "for a server with a private authority: a folder with its ca.crt and, for one that asks for a client certificate, tls.crt and tls.key")
 	list := fs.Bool("list", false, "list the tenant's maps and stop")
 	remove := fs.Bool("delete", false, "delete the map -name and stop")
 	followSymlinks := fs.Bool("follow-symlinks", false, "descend into symlinked directories")
@@ -182,9 +185,15 @@ func runPush(argv []string) error {
 	if token != "" && base.Scheme != "https" && !loopbackHost(base.Host) {
 		return fmt.Errorf("-server %s is not https: the token and the map would cross the network readable", *server)
 	}
+	pushTLS := (*tls.Config)(nil)
+	if *tlsDir != "" {
+		if pushTLS, err = httpguard.ClientTLS(*tlsDir); err != nil {
+			return fmt.Errorf("-tls-dir: %w", err)
+		}
+	}
 	maps := base.String() + "/mcp/t/" + *tenant + "/maps"
 	if *list {
-		return pushRequest(http.MethodGet, maps, token, nil)
+		return pushRequest(http.MethodGet, maps, token, nil, pushTLS)
 	}
 
 	target := fs.Arg(0)
@@ -199,7 +208,7 @@ func runPush(argv []string) error {
 		return fmt.Errorf("give the map a -name: lowercase letters, digits, '.', '_' and '-', starting with a letter or digit (got %q)", *name)
 	}
 	if *remove {
-		return pushRequest(http.MethodDelete, maps+"/"+*name, token, nil)
+		return pushRequest(http.MethodDelete, maps+"/"+*name, token, nil, pushTLS)
 	}
 	if target == "" || fs.NArg() > 1 {
 		fs.Usage()
@@ -229,10 +238,10 @@ func runPush(argv []string) error {
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(engine.EncodeMapUpload(pw, snap)) }()
 	defer pr.Close()
-	return pushRequest(http.MethodPut, maps+"/"+*name, token, pr)
+	return pushRequest(http.MethodPut, maps+"/"+*name, token, pr, pushTLS)
 }
 
-func pushRequest(method, u, token string, body io.Reader) error {
+func pushRequest(method, u, token string, body io.Reader, tlsCfg *tls.Config) error {
 	req, err := http.NewRequest(method, u, body)
 	if err != nil {
 		return err
@@ -243,7 +252,11 @@ func pushRequest(method, u, token string, body io.Reader) error {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/x-ndjson+gzip")
 	}
-	c := &http.Client{Timeout: uploadTime, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if tlsCfg != nil {
+		tr.TLSClientConfig = tlsCfg
+	}
+	c := &http.Client{Transport: tr, Timeout: uploadTime, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := c.Do(req)
 	if err != nil {
 		var op *net.OpError
