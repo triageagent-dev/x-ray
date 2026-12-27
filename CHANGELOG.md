@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.24.0] - 2026-12-27
+
 ### Added
 - **`serve-snapshots` can serve HTTPS itself, with mutual TLS.** `-tls-dir` takes a folder with `tls.crt`, `tls.key` and `ca.crt`, as cert-manager writes them, and follows a renewal without a restart. `-tls-require-client-cert` refuses a caller without a certificate of that authority. `-health-addr` answers `/healthz` alone, for the kubelet (`TestServerTLS_OnlyACallerOfItsAuthorityAndRenewedWithoutARestart`). `xray graph push -tls-dir` is the client side.
 - Chart: `serverTLS.secretName` and `serverTLS.requireClientCert` turn it on, and `embedding.sidecar.podOnly` keeps the embedder on the pod's own loopback. The defaults render as before.
