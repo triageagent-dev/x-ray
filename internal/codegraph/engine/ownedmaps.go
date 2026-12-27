@@ -132,6 +132,15 @@ func (r *Registry) PutOwnedMap(ctx context.Context, tenant, name string, upload 
 		return nil, err
 	}
 
+	snap.Header.Summary = capSummary(name + ": " + strings.TrimSpace(snap.Header.Summary))
+	// The one text embedded in the request: with its summary's vector the map is
+	// also reached by a search that names no map, before its nodes have theirs.
+	route, err := r.embedder.EmbedQuery(ctx, snap.Header.Summary)
+	if err != nil {
+		r.logger.Warn().Err(err).Str("map", label).Msg("tenant map: its summary has no vector yet, so only a search that names the map finds it")
+		route = nil
+	}
+
 	r.ownedMu.Lock()
 	defer r.ownedMu.Unlock()
 	stored, err := st.Maps(ctx)
@@ -151,7 +160,6 @@ func (r *Registry) PutOwnedMap(ctx context.Context, tenant, name string, upload 
 	}
 
 	snap.Header.Label, snap.Header.Fingerprint, snap.Header.BuiltAt = label, r.fingerprint, time.Now()
-	snap.Header.Summary = capSummary(name + ": " + strings.TrimSpace(snap.Header.Summary))
 	if replaces {
 		// A vector that cannot be read back is only embedded again.
 		if old, err := r.readOwned(ctx, st, label); err == nil && old.Header.Fingerprint == r.fingerprint {
@@ -179,7 +187,7 @@ func (r *Registry) PutOwnedMap(ctx context.Context, tenant, name string, upload 
 	if err := st.PutMap(ctx, label, b); err != nil {
 		return nil, fmt.Errorf("store the map: %w", err)
 	}
-	r.registerOwned(snap.Header, b)
+	r.registerOwned(snap.Header, b, route)
 	r.pokeOwned()
 	r.logger.Info().Str("map", label).Int("nodes", snap.Header.Nodes).Int("toEmbed", pending).Msg("tenant map stored")
 	return &OwnedMap{Name: name, Label: label, Nodes: snap.Header.Nodes, Edges: snap.Header.Edges, Bytes: len(b), UpdatedAt: snap.Header.BuiltAt.UTC(), Embedding: true}, nil
@@ -223,14 +231,19 @@ func (r *Registry) readOwned(ctx context.Context, st MapStore, label string) (*S
 }
 
 // registerOwned serves the stored snapshot b. A header with no summary vector is
-// that of a map whose nodes wait for theirs.
-func (r *Registry) registerOwned(h SnapshotHeader, b []byte) {
+// that of a map whose nodes wait for theirs; route is then what a search with no
+// map named finds it by, nil for nothing yet.
+func (r *Registry) registerOwned(h SnapshotHeader, b []byte, route []float32) {
+	unembedded := len(h.SummaryVec) == 0
+	if !unembedded {
+		route = h.SummaryVec
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.entries[h.Label] = &projectEntry{
-		label: h.Label, snapshotBytes: b, summary: h.Summary, summarySource: h.SummarySource, summaryVec: h.SummaryVec,
+		label: h.Label, snapshotBytes: b, summary: h.Summary, summarySource: h.SummarySource, summaryVec: route,
 		nodes: h.Nodes, edges: h.Edges, encrypted: IsEncryptedSnapshotBytes(b),
-		owned: true, unembedded: len(h.SummaryVec) == 0,
+		owned: true, unembedded: unembedded,
 	}
 }
 
@@ -286,7 +299,7 @@ func (r *Registry) loadOwned(ctx context.Context, st MapStore, label string) err
 		}
 		h = &snap.Header
 	}
-	r.registerOwned(*h, b)
+	r.registerOwned(*h, b, nil)
 	return nil
 }
 

@@ -8,6 +8,10 @@
 - **`serve-snapshots` can serve HTTPS itself, with mutual TLS.** `-tls-dir` takes a folder with `tls.crt`, `tls.key` and `ca.crt`, as cert-manager writes them, and follows a renewal without a restart. `-tls-require-client-cert` refuses a caller without a certificate of that authority. `-health-addr` answers `/healthz` alone, for the kubelet (`TestServerTLS_OnlyACallerOfItsAuthorityAndRenewedWithoutARestart`). `xray graph push -tls-dir` is the client side.
 - Chart: `serverTLS.secretName` and `serverTLS.requireClientCert` turn it on, and `embedding.sidecar.podOnly` keeps the embedder on the pod's own loopback. The defaults render as before.
 
+### Fixed
+- A tenant's new map is reached at once by a search that names no map. Until its nodes were embedded only a search that named the map found it (`TestOwnedMap_FoundAtOnceEmbeddedInTheBackgroundKeptOverARestart`).
+- The embedding client reuses its connections. It opened a new one for nearly every text, so embedding a large map could use up the machine's ports (`TestClient_ReusesConnectionsOfABatch`).
+
 ## [2.23.0] - 2026-12-27
 
 ### Added

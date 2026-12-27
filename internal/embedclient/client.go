@@ -50,6 +50,15 @@ const minMasked = 8
 // Content-Encoding, Accept-Encoding, Expect) or its framing and proxying.
 var reserved = []string{"Host", "Content-Length", "Content-Type", "Accept-Encoding", "Transfer-Encoding", "Connection", "Content-Encoding", "Expect", "Keep-Alive", "Proxy-Connection", "Proxy-Authorization", "Upgrade", "Te", "Trailer"}
 
+// transport keeps the connections of a batch for the next one. The default keeps
+// two a host, so embedding a large map opened a connection for nearly every text
+// and could use up the machine's ports.
+var transport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 32
+	return t
+}()
+
 // New returns a client with the given timeout for endpoint, and the names (not
 // the values) of the headers it adds, for the startup log. The headers come
 // from APIKeyEnv and HeadersEnv and go only to requests for endpoint's scheme,
@@ -58,7 +67,7 @@ var reserved = []string{"Host", "Content-Length", "Content-Type", "Accept-Encodi
 // them. A malformed value, a reserved header, or an Authorization header set by
 // both variables is an error: the endpoint would answer 401 to every request.
 func New(endpoint string, timeout time.Duration) (*http.Client, []string, error) {
-	c := &http.Client{Timeout: timeout}
+	c := &http.Client{Timeout: timeout, Transport: transport}
 	h, err := headersFromEnv()
 	if err != nil || len(h) == 0 {
 		return c, nil, err
@@ -67,7 +76,7 @@ func New(endpoint string, timeout time.Duration) (*http.Client, []string, error)
 	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
 		return nil, nil, fmt.Errorf("embedding endpoint %q is not an http:// or https:// URL with a host to send %s/%s to", Display(endpoint), APIKeyEnv, HeadersEnv)
 	}
-	c.Transport = withHeaders{h: h, origin: origin(u), next: http.DefaultTransport}
+	c.Transport = withHeaders{h: h, origin: origin(u), next: transport}
 	names := make([]string, 0, len(h))
 	for n := range h {
 		names = append(names, n)

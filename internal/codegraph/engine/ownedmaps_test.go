@@ -113,6 +113,9 @@ func TestOwnedMap_FoundAtOnceEmbeddedInTheBackgroundKeptOverARestart(t *testing.
 	if got := hits(t, r, "map.acme/docs", "zebra"); len(got) == 0 || got[0] != "map.acme/docs//docs/0.md::s0" {
 		t.Fatalf("not found by its words before it is embedded: %v", got)
 	}
+	if res, err := r.Resolve(ctx, "", "zebra crossing"); err != nil || len(res) != 1 || res[0].Label != "map.acme/docs" {
+		t.Fatalf("a search that names no map does not reach it before it is embedded: %v %v", res, err)
+	}
 	r.EmbedOwnedMaps(ctx)
 	if len(emb.texts) != 2 {
 		t.Fatalf("embedded %v", emb.texts)
