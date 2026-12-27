@@ -116,3 +116,7 @@ func (s Store) GiveUp(ctx context.Context, sh int, id, next string) error {
 		}
 	}
 }
+
+// ForTest returns a store on a client of a test, which must answer as the API
+// server does (internal/kubetest).
+func ForTest(c client.Client, ns string) Store { return Store{c: c, ns: ns} }
