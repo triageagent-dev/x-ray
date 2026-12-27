@@ -9,6 +9,7 @@ import (
 
 	"github.com/rs/zerolog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 )
 
 var (
@@ -97,9 +98,10 @@ type held struct {
 	again   context.CancelFunc // drop it and start again
 	done    chan struct{}
 	serving bool
-	// owed are the versions the primary was told to go on without while this
-	// replica did not answer searches. It has them all before it does (rule 6).
-	owed []string
+	// owed is the newest version the primary was told to go on without while this
+	// replica did not answer searches. It has that before it does (rule 6), and with
+	// it every older one.
+	owed string
 }
 
 // restart drops the shard and takes it again, after h has stopped answering for it.
@@ -359,10 +361,10 @@ func (r *Replica) open(ctx context.Context, s int, h *held) (over bool) {
 	if ctx.Err() != nil {
 		return true
 	}
-	h.owed = slices.DeleteFunc(h.owed, func(v string) bool { return r.Shards.Has(s, v) })
-	if len(h.owed) > 0 {
+	if h.owed != "" && !r.Shards.Has(s, h.owed) {
 		return false
 	}
+	h.owed = ""
 	h.serving = true
 	return true
 }
@@ -472,7 +474,7 @@ func (r *Replica) have(ctx context.Context, s int, version string) bool {
 				r.Logger.Warn().Int("shard", s).Msg("shards: a change did not arrive; the shard is loaded again")
 				h.restart()
 			}
-			h.owed = append(h.owed, version)
+			h.owed = newest(h.owed, version)
 			r.mu.Unlock()
 			return true
 		}
@@ -481,6 +483,16 @@ func (r *Replica) have(ctx context.Context, s int, version string) bool {
 			return false
 		}
 	}
+}
+
+func newest(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if c, err := resourceversion.CompareResourceVersion(a, b); err == nil && c > 0 {
+		return a
+	}
+	return b
 }
 
 // Confirm returns nil when every replica that answers searches for shard s has the
@@ -607,7 +619,10 @@ func (r *Replica) leave(ctx context.Context, l *Lease, m Map) {
 		next := ""
 		if m[s].Primary == l.ID() && r.Peers != nil {
 			for _, id := range m[s].Readers {
-				if a, err := r.Peers.Ask(ctx, Question{Kind: AskServes, From: l.ID(), To: id, Shard: s}); err == nil && a.Yes {
+				call, done := context.WithTimeout(ctx, callTimeout/5) // one that is silent must not use up the time of the others
+				a, err := r.Peers.Ask(call, Question{Kind: AskServes, From: l.ID(), To: id, Shard: s})
+				done()
+				if err == nil && a.Yes {
 					next = id
 					break
 				}

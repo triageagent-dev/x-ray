@@ -254,6 +254,7 @@ func (w *Writer) Tend(ctx context.Context, s int, at time.Time) error {
 		return err
 	}
 	own := w.reg.FingerprintDigest()
+	var left error
 	type pending struct{ cell, note, text string }
 	var embed []pending
 	var texts []string
@@ -265,7 +266,7 @@ func (w *Writer) Tend(ctx context.Context, s int, at time.Time) error {
 		if engine.NoteExpired(n.Result, at) {
 			// A note saved again meanwhile, with a new time, stays.
 			if err := w.remove(ctx, s, cells[i].Name, func(n engine.StoredNote) bool { return engine.NoteExpired(n.Result, at) }); err != nil {
-				return err
+				left = err // the others are not held up by one
 			}
 			continue
 		}
@@ -275,7 +276,7 @@ func (w *Writer) Tend(ctx context.Context, s int, at time.Time) error {
 		}
 	}
 	if len(texts) == 0 {
-		return nil
+		return left
 	}
 	vecs, fp, failed := w.reg.EmbedStored(ctx, texts)
 	for _, p := range embed {
@@ -284,10 +285,10 @@ func (w *Writer) Tend(ctx context.Context, s int, at time.Time) error {
 			continue
 		}
 		if err := w.vector(ctx, s, p.cell, p.note, vec, fp); err != nil {
-			return err
+			left = err
 		}
 	}
-	return failed
+	return errors.Join(left, failed)
 }
 
 // vector gives a note its vector while the cell still holds that note.

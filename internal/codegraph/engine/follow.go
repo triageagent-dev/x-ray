@@ -171,6 +171,27 @@ func (r *Registry) FollowedNotes(label string) int {
 	return 0
 }
 
+// FollowedSize is how many notes a followed map holds, the size of their texts, and
+// the size of the one saved under key, -1 when there is none.
+func (r *Registry) FollowedSize(label, key string) (notes int, size, of int64) {
+	of = -1
+	ixr := r.followed(label)
+	if ixr == nil {
+		return 0, 0, of
+	}
+	for _, n := range ixr.Graph().Nodes() {
+		if n.Kind != memoryKind {
+			continue
+		}
+		notes++
+		size += int64(len(n.Body))
+		if key != "" && n.FilePath == "memory/"+key+".md" {
+			of = int64(len(n.Body))
+		}
+	}
+	return notes, size, of
+}
+
 func (r *Registry) followed(label string) *Indexer {
 	r.mu.RLock()
 	e := r.entries[label]

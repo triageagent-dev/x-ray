@@ -293,3 +293,11 @@ func (f *Follower) change(t watch.EventType, c *mcell.MemoryCell, held *holding)
 	held.cells[c.Name] = noteRef{label, n.Rel}
 	return label, n, true
 }
+
+// FollowerForTest returns a follower on a client of a test, which must answer as the
+// API server does (internal/kubetest).
+func FollowerForTest(c client.WithWatch, ns string, reg *engine.Registry, logger zerolog.Logger) *Follower {
+	f := newFollower(c, ns, reg, logger)
+	f.retry = 50 * time.Millisecond
+	return f
+}
