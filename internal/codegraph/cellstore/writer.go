@@ -35,6 +35,8 @@ const (
 // Primary tells a Writer whether it may write, and waits until a write is seen
 // (shard.Replica).
 type Primary interface {
+	// Begin starts a write; a planned hand-over of the shard waits until end is called.
+	Begin(s int) (end func(), ok bool)
 	Writes(s int) bool
 	Confirm(ctx context.Context, s int, version string) error
 }
@@ -162,6 +164,11 @@ func (w *Writer) Remember(ctx context.Context, label string, n mcpserver.Note) (
 		return mcpserver.Remembered{}, fmt.Errorf("%w: %w", ErrNotSaved, err)
 	}
 	defer unlock()
+	end, ok := w.p.Begin(s)
+	if !ok {
+		return mcpserver.Remembered{}, fmt.Errorf("%w: %w", ErrNotSaved, shard.ErrNotPrimary)
+	}
+	defer end()
 	version, err := w.change(ctx, s, name, func(cur *mcell.MemoryCell) (*mcell.MemoryCell, error) {
 		cell := w.n.noteCell(label, note.Rel, note.Result, blob, note.Vec, note.Fingerprint)
 		if cur == nil {
@@ -222,6 +229,11 @@ func (w *Writer) remove(ctx context.Context, s int, name string, only func(engin
 		return fmt.Errorf("%w: %w", ErrNotSaved, err)
 	}
 	defer unlock()
+	end, ok := w.p.Begin(s)
+	if !ok {
+		return fmt.Errorf("%w: %w", ErrNotSaved, shard.ErrNotPrimary)
+	}
+	defer end()
 	version, err := w.change(ctx, s, name, func(cur *mcell.MemoryCell) (*mcell.MemoryCell, error) {
 		if cur == nil {
 			return nil, nil

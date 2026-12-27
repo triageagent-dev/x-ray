@@ -122,7 +122,7 @@ without that, a save sent earlier could still land after the confirmed "forget".
 
 | Event | Searches | Writes |
 |---|---|---|
-| A replica stops in order (update, scale down) | go on | wait for the hand-over |
+| A shard moves, or a replica stops in order (update, scale down) | go on | the ones under way are finished first, the next ones wait for the hand-over |
 | A reader dies or does not answer | go on, on the other holders | its shards wait until its lease is ended and waited out, 20 to 25 s |
 | A reader's watch stalls | go on, on the other holders | its shards wait 4 s; the reader then loads them again |
 | A primary dies | go on, on the readers | its shards wait until a reader has taken over, 15 to 20 s |

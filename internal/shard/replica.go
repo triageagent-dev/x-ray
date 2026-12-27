@@ -3,6 +3,7 @@ package shard
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -98,6 +99,8 @@ type held struct {
 	again   context.CancelFunc // drop it and start again
 	done    chan struct{}
 	serving bool
+	writes  int  // under way (Begin)
+	leaving bool // no new write begins: the shard is about to be given up
 	// owed is the newest version the primary was told to go on without while this
 	// replica did not answer searches. It has that before it does (rule 6), and with
 	// it every older one.
@@ -148,6 +151,41 @@ func (r *Replica) Writes(s int) bool {
 	return r.serves(s) && r.holders(s).Primary == r.lease.ID()
 }
 
+// Begin starts a write of shard s and returns what to call at its end, or false when
+// this replica is not the primary or is about to hand the shard over. A planned
+// hand-over waits for the writes that have begun.
+func (r *Replica) Begin(s int) (end func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.held[s]
+	if !r.serves(s) || r.holders(s).Primary != r.lease.ID() || h.leaving {
+		return nil, false
+	}
+	h.writes++
+	return func() {
+		r.mu.Lock()
+		h.writes--
+		r.mu.Unlock()
+	}, true
+}
+
+// finish lets no new write of the shards hs begin, and waits a while for the ones
+// that have.
+func (r *Replica) finish(ctx context.Context, hs ...*held) {
+	for end := time.Now().Add(stallAfter); ; sleep(ctx, lookEvery) {
+		n := 0
+		r.mu.Lock()
+		for _, h := range hs {
+			h.leaving = true
+			n += h.writes
+		}
+		r.mu.Unlock()
+		if n == 0 || ctx.Err() != nil || time.Now().After(end) {
+			return
+		}
+	}
+}
+
 // Holders returns who holds shard s, as this replica last saw it.
 func (r *Replica) Holders(s int) Holders {
 	r.mu.Lock()
@@ -180,12 +218,22 @@ func (r *Replica) Run(ctx context.Context) {
 			sleep(ctx, RenewEvery)
 			continue
 		}
-		life, end := context.WithCancel(ctx)
+		life, end := context.WithCancel(context.WithoutCancel(ctx))
 		r.mu.Lock()
 		r.lease, r.held, r.giveUp = l, map[int]*held{}, end
 		r.mu.Unlock()
 		r.Logger.Info().Str("replica", l.ID()).Msg("shards: joined")
+		// When the process is to end, this life goes on until its writes are done: they
+		// need its lease and its answers.
+		ending := context.AfterFunc(ctx, func() {
+			r.mu.Lock()
+			all := slices.Collect(maps.Values(r.held))
+			r.mu.Unlock()
+			r.finish(life, all...)
+			end()
+		})
 		r.live(life, end, l)
+		ending()
 		end()
 		r.dropAll()
 		if ctx.Err() == nil {
@@ -630,6 +678,11 @@ func (r *Replica) leave(ctx context.Context, l *Lease, m Map) {
 		}
 		r.mu.Lock()
 		h := r.held[s]
+		r.mu.Unlock()
+		if h != nil {
+			r.finish(ctx, h)
+		}
+		r.mu.Lock()
 		delete(r.held, s) // it answers and confirms nothing from here
 		r.mu.Unlock()
 		if h != nil {
