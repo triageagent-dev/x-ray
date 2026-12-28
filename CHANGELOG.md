@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- A search no longer waits while the server embeds a tenant's map. The map sent 24 texts at once to the embedder and a search stood in line behind them; now it sends one at a time, and searches go first (`TestBackground_ASearchDoesNotWaitForAMap`).
 - Replicas that started together on an empty `-store cells` each showed a first admin token, and only one of them worked. One replica makes it and shows it (`TestAccess_ReplicasThatStartTogetherMakeOneAdmin`).
 - Chart: the embedder gets as many threads as its CPU limit, unless `--threads` is in its args. Without that llama.cpp took one for every second core of the node and was throttled.
 - Two free notes (saved without project and name) within the same millisecond got the same name, and the second replaced the first. The name of a free note now ends in a random part (`TestRemember_FreeNotesOfOneMomentHaveNamesOfTheirOwn`). Notes saved before keep their names.
