@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- `search_graph` and `search_graph_docs` without a `map` went to the maps of notes for many questions, which touch every subject, and missed the map with the answer. Notes kept in a store are searched with `recall`; these two tools take them only by name, or when there is no other map (`TestResolve_NotesDoNotTakeThePlaceOfAMap`).
+
 ### Removed
 - Code that no program used, and tests that repeated others. Nothing changes for a user.
 

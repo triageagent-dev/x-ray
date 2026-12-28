@@ -24,7 +24,8 @@ repository, a book, a project. It must be theirs alone, and they must be able to
 3. **The sender needs no embedder.** An upload carries the parsed graph and no vectors. The server serves it at
    once, found by its words, and embeds it in the background with its own model. A new version keeps the
    vector of every text that did not change, and a server that starts with another model embeds the map again.
-   The maps take turns, 256 texts each, apart from the notes' embedder.
+   The maps take turns, 256 texts each, apart from the notes' embedder. Their texts go to the
+   embedder one at a time and let a search go first (since 2.24.1, `TestBackground_ASearchDoesNotWaitForAMap`).
 4. **An upload is not a snapshot file.** A snapshot is gob, which is not made for hostile input. An upload is
    gzip over one JSON record a line, a node or an edge each, counted as it is read. A line holds at most 1 MiB and
    the whole unpacks to at most 16 times `-tenant-map-mb`. The sender's path is not in it, so no uploaded map

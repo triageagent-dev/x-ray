@@ -902,3 +902,28 @@ func TestRemember_FreeNotesOfOneMomentHaveNamesOfTheirOwn(t *testing.T) {
 		seen[rel] = true
 	}
 }
+
+// Notes are about everything, so their map is close to any question. A search that names
+// no map goes to the one that is about it; the notes are taken by name, or when they are
+// all there is.
+func TestResolve_NotesDoNotTakeThePlaceOfAMap(t *testing.T) {
+	ctx := context.Background()
+	// The test embedder puts a text with "alpha" in it near the summary of mem.alpha.
+	r, _ := ownedRegistry(t, filepath.Join(t.TempDir(), "x.db"), "m")
+	if _, err := r.Remember(ctx, "mem.alpha", Note{Text: "a note"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := routedTo(r, "about alpha"); got != "mem.alpha" {
+		t.Fatalf("with nothing else: %q", got)
+	}
+	if _, err := r.PutOwnedMap(ctx, "alpha", "docs", aboutMap(t, "beta handbook", "text"), roomy, always); err != nil {
+		t.Fatal(err)
+	}
+	r.EmbedOwnedMaps(ctx)
+	if got := routedTo(r, "about alpha"); got != "map.alpha/docs" {
+		t.Errorf("went to %q", got)
+	}
+	if got := routedTo(r, "look in mem.alpha"); got != "mem.alpha" {
+		t.Errorf("named, but went to %q", got)
+	}
+}
