@@ -39,7 +39,7 @@ func authFixtureSvc(t *testing.T) (http.Handler, map[string]string, *access.Serv
 	for _, p := range []string{"/healthz", "/mcp", "/mcp/t/den", "/mcp/t/den/x", "/mcp/admin", "/ui", "/graph", "/projects", "/ws", "/status", "/metrics", "/search", "/node", "/version"} {
 		mux.Handle(p, ok)
 	}
-	return authOnly(svc, httpguard.NewSessions(httpguard.SessionTTL), mux), tok, svc
+	return authOnly(svc, mux), tok, svc
 }
 
 func do(h http.Handler, path, bearer string, cookie *http.Cookie) *httptest.ResponseRecorder {
@@ -190,7 +190,7 @@ func TestAuthMode_TheUIShowsWhatTheGrantsAllow(t *testing.T) {
 	capture := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen, got = pageVisibility(r, func(string) bool { return false }), true
 	})
-	h := authOnly(svc, httpguard.NewSessions(httpguard.SessionTTL), capture)
+	h := authOnly(svc, capture)
 	check := func(token string) func(string) bool {
 		got = false
 		r := httptest.NewRequest("GET", "/projects", nil)

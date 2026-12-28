@@ -25,15 +25,10 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/limits"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantadmin"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantmaps"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
-	"github.com/triageagent-dev/x-ray/v2/internal/mapregistry"
 	buildinfo "github.com/triageagent-dev/x-ray/v2/internal/version"
-	"github.com/triageagent-dev/x-ray/v2/pkg/mesh"
-	ctrl "sigs.k8s.io/controller-runtime"
 )
 
 // runServeSnapshots is the read-only Mode B server: it serves the
@@ -49,7 +44,6 @@ type snapshotServer struct {
 	addr    string
 	tls     *tls.Config // nil: plain HTTP
 	health  string      // address of a listener with /healthz alone; "" for none
-	ready   func() bool
 	reg     *engine.Registry
 	logger  zerolog.Logger
 	close   func()
@@ -73,7 +67,7 @@ func runServeSnapshots(argv []string) error {
 		if err != nil {
 			return fmt.Errorf("-health-addr: %w", err)
 		}
-		hs := &http.Server{Handler: healthOnly(s.ready), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+		hs := &http.Server{Handler: healthOnly(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
 		go func() { _ = hs.Serve(hl) }()
 		defer hs.Close()
 	}
@@ -101,19 +95,8 @@ func runServeSnapshots(argv []string) error {
 	return nil
 }
 
-func readyHandler(ready func() bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		if !ready() {
-			http.Error(w, "starting", http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = w.Write([]byte("ok"))
-	}
-}
-
-func healthOnly(ready func() bool) http.Handler {
+func healthOnly() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /readyz", readyHandler(ready))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	return mux
 }
@@ -162,22 +145,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
 	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
 	flushDirs := fs.String("memory-flush-dir", "", "tenant=dir[,tenant=dir]: set where a tenant's memories are written as Claude Code's Markdown files, creating the tenant if missing (needs a store: -store-path or -store cells). The same can be set with the admin endpoint (ADR-070)")
-	tenantMaps := fs.Int("tenant-maps", 10, "how many maps of its own a tenant may have, added with `xray graph push` (needs a store); 0 takes none. With -store cells they come from a registry (ADR-074), otherwise they are uploaded (ADR-072)")
-	mapLogins := fs.String("map-credentials-dir", "", "with -store cells: folder with the registry logins for tenants' maps, one docker config a file, <name>.json; a tenant's map source names one")
-	mapKeys := fs.String("map-keys-dir", "", "with -store cells: folder with the tenants' private age keys, <tenant>.key (xray graph keygen); a tenant's encrypted maps open with its own key only")
-	tenantMapMB := fs.Int("tenant-map-mb", 16, "the largest map of a tenant, in MiB as sent (compressed), without its vectors")
-	tenantMapNodes := fs.Int("tenant-map-nodes", 20000, "the most nodes in one map of a tenant; of an uploaded map each is embedded here, with -embedding-endpoint")
-	shards := fs.Bool("shards", false, "share the tenants among several replicas (ADR-073): each holds a part of them and passes on requests for the others. Needs -store cells, -require-token, the -mesh flags and POD_NAME. Do not turn it on while a replica of 2.24.0 or older runs on the same cells")
-	shardReaders := fs.Int("shard-readers", 1, "with -shards: how many replicas besides the one that writes answer a tenant's searches")
-	meshTLS := fs.String("mesh-tls-dir", "", "with -shards: folder with ca.crt, tls.crt and tls.key of the replica mesh, an authority of its own that no agent has a certificate of")
-	meshAddr := fs.String("mesh-address", ":8087", "with -shards: listen address of the replica mesh")
-	meshPort := fs.Int("mesh-port", 8087, "with -shards: the port the other replicas listen on")
-	meshSvc := fs.String("mesh-service", "", "with -shards: DNS name of the headless Service over the replicas")
-	limAtOnce := fs.Int("tenant-requests", 8, "with -shards: how many requests of one tenant a replica serves at once; 0 = no limit")
-	limWrites := fs.Int("tenant-writes-per-minute", 120, "with -shards: how often one tenant may save or forget a note; 0 = no limit")
-	limNotes := fs.Int("tenant-notes", 10000, "with -shards: how many notes one tenant may keep; 0 = no limit")
-	limMB := fs.Int("tenant-notes-mb", 32, "with -shards: how much text the notes of one tenant may hold, in MiB; 0 = no limit")
-	embedAtOnce := fs.Int("embed-at-once", 2, "with -shards: how many requests go to the embedder at a time; a search goes before a write")
+	tenantMaps := fs.Int("tenant-maps", 10, "how many maps of its own a tenant may add with `xray graph push` (needs a store); 0 takes none (ADR-072)")
+	tenantMapMB := fs.Int("tenant-map-mb", 16, "the largest map upload of a tenant, in MiB as sent (compressed)")
+	tenantMapNodes := fs.Int("tenant-map-nodes", 20000, "the most nodes in one map of a tenant; each is embedded here, with -embedding-endpoint")
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
 	keyPath := snapshotKeyFlag(fs)
 	recipient := snapshotRecipientFlag(fs)
@@ -238,11 +208,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	}
 
 	graphTTL := time.Duration(*graphTTLMin) * time.Minute
-	var emb index.Embedder = embedder
-	if *shards {
-		emb = limits.NewQueue(embedder, *embedAtOnce)
-	}
-	reg := engine.NewRegistry(emb, fp, *fanout, graphTTL, *writable, logger)
+	reg := engine.NewRegistry(embedder, fp, *fanout, graphTTL, *writable, logger)
 	reg.SetSnapshotDir(*snapDir) // where a memory map created by remember is written
 	reg.SetMemoryTTL(noteTTL)
 	reg.SetSnapshotKeys(keys)
@@ -283,21 +249,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	if kind == "cells" && *storePath != "" {
 		return nil, fmt.Errorf("-store cells keeps everything in the cluster: do not give -store-path")
 	}
-	if *shards {
-		switch {
-		case kind != "cells" || !*requireToken:
-			return nil, fmt.Errorf("-shards needs -store cells and -require-token")
-		case *meshTLS == "" || *meshSvc == "" || os.Getenv("POD_NAME") == "":
-			return nil, fmt.Errorf("-shards needs -mesh-tls-dir, -mesh-service and the environment variable POD_NAME")
-		case *tenantMaps != 0:
-			return nil, fmt.Errorf("-shards needs -tenant-maps 0: tenants' maps are not shared among replicas yet")
-		case *flushDirs != "" || *writable || *storeImport != "":
-			return nil, fmt.Errorf("-shards does not go with -memory-flush-dir, -writable or -store-import: they keep state on one replica")
-		}
-		*memoryMap, *noImport = "", true
-	}
 	var store engine.NotesStore
-	var cellNotes *cellstore.Notes
 	var accessBackend tenantacc.Store
 	var cellClient client.Client
 	var cellNS string
@@ -322,9 +274,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 			return nil, fmt.Errorf("-store cells: %w", err)
 		}
 		cellClient, cellNS = kc, ns
-		notes := cellstore.NewNotes(kc, ns)
-		store, cellNotes = notes, notes
-		go tendNoteCells(ctx, notes, logger)
+		store = cellstore.NewNotes(kc, ns)
 		accessBackend = cellstore.NewAccess(kc, ns)
 		logger.Info().Str("namespace", ns).Msg("store: MemoryCells in Kubernetes; notes and access records live in etcd")
 	}
@@ -427,16 +377,14 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		}
 		registered++
 	}
-	if store != nil && !*shards {
+	if store != nil {
 		// The store's maps replace any file of the same label; then the files
 		// named for import are copied in once, if the store does not hold them.
 		if err := reg.LoadStoredNotes(ctx); err != nil {
 			return nil, err
 		}
-		if kind != "cells" { // there they come from a registry
-			if err := reg.LoadOwnedMaps(ctx); err != nil {
-				return nil, err
-			}
+		if err := reg.LoadOwnedMaps(ctx); err != nil {
+			return nil, err
 		}
 		imports := splitList(*storeImport)
 		if len(imports) == 0 && *memoryMap != "" {
@@ -492,14 +440,12 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	// Expired notes are also swept on every load of a notes map (so no reader
 	// sees one); the timer is for a map nobody reads, so its file still shrinks.
 	reg.StartMemorySweeper(ctx, time.Hour)
-	if store != nil && !*shards {
+	if store != nil {
 		// Stored notes without a vector of this embedder (another model, or
 		// stored before vectors carried a fingerprint) are embedded in the
 		// background; a failed attempt is tried again a minute later.
 		reg.StartNotesEmbedder(ctx, time.Minute)
-		if kind != "cells" {
-			reg.StartOwnedMapEmbedder(ctx, time.Minute)
-		}
+		reg.StartOwnedMapEmbedder(ctx, time.Minute)
 	}
 
 	// Watch the snapshot dir so snapshots added/refreshed/removed at runtime (e.g.
@@ -514,9 +460,6 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		go mc.run(ctx, *mapCellEvery)
 	}
 
-	sessions := httpguard.NewSessions(httpguard.SessionTTL)
-	ready := func() bool { return true }
-	var pages *shardPages
 	mux := http.NewServeMux()
 	// With tenancy on, the plain endpoint sees no tenant's memory.
 	var plain mcpserver.Resolver = reg
@@ -532,44 +475,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		// Local and open: no auth mode on a loopback address, so a client picks
 		// its tenant by path and needs no token. Anywhere else a token is checked.
 		router.open = localOpen
-		if *shards {
-			tc, err := mesh.LoadTLS(*meshTLS)
-			if err != nil {
-				return nil, fmt.Errorf("-mesh-tls-dir: %w", err)
-			}
-			cfg, err := ctrl.GetConfig()
-			if err != nil {
-				return nil, fmt.Errorf("-shards: %w", err)
-			}
-			pod := os.Getenv("POD_NAME")
-			stop, err := joinShards(ctx, shardConfig{
-				rest: cfg, namespace: cellNS, pod: pod, readers: *shardReaders,
-				mesh:     mesh.New(mesh.Config{Self: pod, Address: *meshAddr, Port: *meshPort, ServiceDNS: *meshSvc, TLS: tc, Logger: logger}),
-				sessions: sessions,
-				limits:   limits.Limits{AtOnce: *limAtOnce, WritesPerMinute: *limWrites, Notes: *limNotes, Bytes: int64(*limMB) << 20},
-			}, reg, accessSvc, cellNotes, router, logger)
-			if err != nil {
-				return nil, fmt.Errorf("-shards: %w", err)
-			}
-			closers = append(closers, stop)
-			ready, pages = router.shards.rep.Ready, router.pages
-			logger.Info().Str("pod", pod).Msg("shards: tenants are shared among the replicas")
-		}
 		router.maps = engine.MapLimits{MaxMaps: *tenantMaps, MaxBytes: int64(*tenantMapMB) << 20, MaxNodes: *tenantMapNodes}
-		if kind == "cells" && !*shards {
-			router.refs = tenantmaps.New(tenantmaps.Config{
-				Registry: reg, Tenants: accessSvc, Store: cellNotes, Uploads: cellNotes, Fetch: mapregistry.NewClient(*mapLogins),
-				Key: tenantKeys(*mapKeys), Limits: router.maps, Fingerprint: fp, Changed: router.forget, Logger: logger,
-			})
-			if err := router.refs.Sweep(ctx); err != nil {
-				logger.Warn().Err(err).Msg("tenant maps: what deleted tenants left was not removed; tried again at the next start")
-			}
-			if *tenantMaps > 0 {
-				go router.refs.Run(ctx, *mapCellEvery)
-			}
-		} else if *mapLogins != "" || *mapKeys != "" {
-			return nil, fmt.Errorf("-map-credentials-dir and -map-keys-dir are for -store cells without -shards")
-		}
 		if router.open {
 			logger.Info().Msg("tenancy: local and open, a tenant is chosen by its path with no token (loopback, no -require-token)")
 		}
@@ -582,31 +488,22 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		if err != nil {
 			return nil, fmt.Errorf("-agent-token-ttl: %w", err)
 		}
-		hooks := tenantadmin.Hooks{
+		admin := tenantadmin.Handler(accessSvc, tenantadmin.Hooks{
 			DefaultTokenTTL: defTTL,
 			DeleteMemory: func(ctx context.Context, tenant string) error {
 				router.forget(tenant)
-				if router.refs != nil {
-					if err := router.refs.DeleteTenant(ctx, tenant); err != nil {
-						return err
-					}
-				}
 				return reg.RemoveTenantMaps(ctx, tenant)
 			},
 			Changed: func() {
-				router.tenantsChanged()
+				router.forgetAll()
 				if syncs != nil {
 					syncs.poke()
 				}
 			},
-		}
-		if router.refs != nil {
-			hooks.CheckMapSources, hooks.MapKey = checkMapSources, router.refs.PublicKey
-		}
-		admin := tenantadmin.Handler(accessSvc, hooks)
+		})
 		// Checks are served from memory; this notices a change another process made to the store.
 		go accessSvc.Watch(ctx, 3*time.Second, func() {
-			router.tenantsChanged()
+			router.forgetAll()
 			if syncs != nil {
 				syncs.poke()
 			}
@@ -625,9 +522,6 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	// /readyz is for a probe that decides whether to send requests here: a replica that
-	// does not know yet who holds what would make them wait (-shards).
-	mux.HandleFunc("/readyz", readyHandler(ready))
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, reg.StatusWhere(pageVisibility(r, hideTenants)))
 	})
@@ -750,14 +644,11 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		Msg("serving from snapshots; embedder used for queries only")
 
 	var root http.Handler = mux
-	if pages != nil {
-		root = pages.wrap(mux)
-	}
 	if *requireToken {
-		root = authOnly(accessSvc, sessions, root)
+		root = authOnly(accessSvc, mux)
 		logger.Info().Msg("auth mode: every route needs an agent token except /healthz")
 	}
-	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, tls: tlsCfg, health: *healthAddr, ready: ready, reg: reg, logger: logger, close: closeAll}, nil
+	return &snapshotServer{handler: httpguard.Wrap(capBody(root), accessCfg), addr: *addr, tls: tlsCfg, health: *healthAddr, reg: reg, logger: logger, close: closeAll}, nil
 }
 
 // maxRequestBytes caps a request body. An MCP call carries one tool call; the
@@ -786,28 +677,4 @@ func loopbackHost(h string) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
-}
-
-// tendNoteCells gives notes without a shard label theirs and removes the marks of
-// forgotten notes when their time is over (ADR-073), once a minute for as long as
-// the server runs: a replica of an older version can still write notes without the
-// label. Every replica may do it at once: each write is conditional.
-func tendNoteCells(ctx context.Context, notes *cellstore.Notes, logger zerolog.Logger) {
-	tick := time.NewTicker(time.Minute)
-	defer tick.Stop()
-	for {
-		if n, err := notes.LabelShards(ctx); err != nil {
-			logger.Warn().Err(err).Msg("notes: shard labels not written yet, tried again in a minute")
-		} else if n > 0 {
-			logger.Info().Int("notes", n).Msg("notes: shard labels added")
-		}
-		if _, err := notes.SweepMarks(ctx, time.Now()); err != nil {
-			logger.Warn().Err(err).Msg("notes: marks of forgotten notes not removed yet, tried again in a minute")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
 }

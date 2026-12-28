@@ -581,7 +581,7 @@ func TestRegistryOnCells_AForgetDoesNotTryEveryVectorOfAStoreThatRefuses(t *test
 	var tried atomic.Int32
 	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
-			if m, ok := o.(*mcell.MemoryCell); refuse.Load() && ok && !forgotten(m) { // the mark of a forgotten note is no vector
+			if refuse.Load() {
 				tried.Add(1)
 				return errors.New("denied by an admission policy")
 			}

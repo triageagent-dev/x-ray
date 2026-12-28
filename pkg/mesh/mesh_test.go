@@ -10,7 +10,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"math/big"
 	"net"
 	"strings"
@@ -346,45 +345,4 @@ func TestMesh_APeerThatGoesAwayIsLogged(t *testing.T) {
 
 	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"message":"mesh: peer disconnected"`) }, 5*time.Second, 10*time.Millisecond,
 		"a lost peer is logged, so a broken mesh can be seen")
-}
-
-// A peer counts as connected before its name is known. A request made in that
-// moment waits for the name instead of failing.
-func TestRequest_WaitsForAPeerThatHasNotSaidItsName(t *testing.T) {
-	m := New(Config{Self: "a"})
-	pc := newPeerConn(nil)
-	m.peers["addr"] = pc
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		pc.origin.Store("b")
-	}()
-	go func() { // b answers what it is sent
-		f := <-pc.out
-		ch, _ := m.replies.Load(f.ID)
-		ch.(chan json.RawMessage) <- json.RawMessage(`"yes"`)
-	}()
-	var got string
-	if err := m.Request(context.Background(), "b", "ask", nil, &got); err != nil || got != "yes" {
-		t.Fatalf("%q %v", got, err)
-	}
-	if err := m.Request(context.Background(), "c", "ask", nil, nil); !errors.Is(err, ErrNoPeer) {
-		t.Fatalf("a replica that is not there: %v", err)
-	}
-}
-
-// A request ends with its connection, not with the time it was given.
-func TestRequest_EndsWhenTheConnectionIsLost(t *testing.T) {
-	m := New(Config{Self: "a"})
-	pc := newPeerConn(nil)
-	pc.origin.Store("b")
-	m.peers["addr"] = pc
-	go func() {
-		<-pc.out
-		close(pc.done)
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := m.Request(ctx, "b", "ask", nil, nil); !errors.Is(err, ErrLost) {
-		t.Fatal(err)
-	}
 }

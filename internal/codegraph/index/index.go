@@ -25,7 +25,6 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/embedder"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
 
 // Embedder is the subset of embedder.Embedder this package needs.
@@ -1087,10 +1086,6 @@ func nodeText(n *graph.Node) string {
 	}
 	return s
 }
-
-// NodeText is the text whose vector a node gets. It depends on the node alone, not
-// on the label its map is served under, so a vector made elsewhere fits.
-func NodeText(n parser.NodeInfo) string { return nodeText(&graph.Node{NodeInfo: n}) }
 
 func nodeTitle(n *graph.Node) string {
 	if n.Kind == "File" {

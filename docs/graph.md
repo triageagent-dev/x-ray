@@ -122,7 +122,7 @@ Tenants and agents are records, changed while the server runs through the admin 
 
 On a tenant path `remember` with `project` and `name` saves a Claude Code memory and replaces it on a second save; with neither it saves a free note, as on the plain `/mcp`. Agents that share a tenant share its memory; an agent in another tenant cannot see it.
 
-A tenant can have maps of its own beside its memory, seen by nobody else. On a server with a SQLite store the map is uploaded (ADR-072): the tenant's agent adds one while the server runs, and the sender needs no embedder. A server in a cluster takes them from a registry instead, see below.
+A tenant can have maps of its own beside its memory, seen by nobody else (ADR-072). Its agent's token adds one while the server runs, and the sender needs no embedder:
 
 ```bash
 export XRAY_AUTH_TOKEN=...   # the agent's token; not needed on a local open server
@@ -132,18 +132,6 @@ xray graph push -server https://xray.example.com -tenant acme -name docs -delete
 ```
 
 The map is `map.acme/docs`; the tenant's own session may call it `docs`. It is found by its words at once and by meaning when the server has embedded it (`"embedding": false` in the list). Push it again after a change; only changed texts are embedded. Limits: `-tenant-maps` 10, `-tenant-map-mb` 16, `-tenant-map-nodes` 20000. A map from `-snapshot-dir` or a `mental_map` cell is shared with every tenant.
-
-**In a cluster (`-store cells`) a tenant's maps come from an OCI registry (ADR-074).** The server embeds none and keeps only a reference by digest. By default admins prepare and add them:
-
-1. An admin says where the tenant's maps may come from, with `tenant_set_map_sources` at `/mcp/admin`: `{"tenant": "acme", "sources": [{"repository": "ghcr.io/acme/maps", "credential": "acme", "encrypted": true}]}`. `tenant_adds: true` lets the tenant's agents add maps from there as well. A tenant starts with no source.
-2. `xray graph push -server https://xray.example.com -tenant acme -name docs -to ghcr.io/acme/maps ~/code/project/docs` embeds the map on this machine, pushes it with your own `docker login` and gives the server the reference. It first checks that the local embedder makes the vectors the server's model makes. A map that is in a registry already is added with `-ref ghcr.io/acme/maps@sha256:...`.
-
-| Flag | Holds |
-|---|---|
-| `-map-credentials-dir` | Registry logins, one docker config a file: `credential: acme` is `acme.json`. `credential: workload` is the server's own cloud identity, which is used for nothing else. No credential: no login |
-| `-map-keys-dir` | A private age key for each tenant, `acme.key` (`xray graph keygen`). `push` encrypts with it by itself, and a tenant's maps open with its own key only. Where tenants share a repository, set `encrypted: true` |
-
-The server calls registries over HTTPS only, with a certificate the system trusts, directly and not through a proxy, and never a loopback or link-local address. Taking a source away stops its maps at once. The list (`-list`) says of each map whether it is `loading`, why it is not served (`error`), or that it was embedded for another model and is found by its words only until it is pushed again (`rebuild`). Maps uploaded to a cluster with 2.23 or 2.24 are listed as `uploaded` and not served: push them again.
 
 With tenants, a note saved on the plain `/mcp` goes to the shared notes map, which every tenant reads. The tools there say so, and `remember` refuses a `project` or a `name` once there is a tenant.
 
@@ -158,7 +146,7 @@ In a cluster, `charts/xray/examples/values-snapshots-cells.yaml` runs this serve
 | `update <file>...`, `status`, `build` | Thin HTTP clients onto a running server; `update` re-indexes changed files in roughly 10 to 70 ms |
 | `search <query>` | What `search_graph` does, straight over the snapshots with no server; needs the embedder. `-project`, `-kind code\|docs`, `-limit`, `-server URL` |
 | `impact <qn>...` | `get_graph_impact` over a snapshot, with no server and no embedder |
-| `push <folder>` | Add a private map to a tenant of a running `serve-snapshots`; also a built `.graph.gob.gz`. `-tenant`, `-name`, `-summary`, `-list`, `-delete`. With `-to <registry/repository>` it is embedded here and goes to an OCI registry (ADR-074), and with `-tenant` a server in a cluster gets the reference; `-ref` gives it one that is there already |
+| `push <folder>` | Add a private map to a tenant of a running `serve-snapshots`; also a built `.graph.gob.gz`. `-tenant`, `-name`, `-summary`, `-list`, `-delete` |
 | `dump <target>` | A repository directory is parsed; a snapshot is read. `-header`, `-vectors`, `-routing`, `-json` |
 | `keygen` | Make an age identity for encrypted snapshots |
 | `version` | Print the version |

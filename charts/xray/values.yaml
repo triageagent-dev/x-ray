@@ -1,6 +1,6 @@
 # More than one for the memory server, or for an `xray graph` server that takes no
-# notes: with -store, -store-path or -writable the chart refuses it (ADR-071), unless
-# shards.enabled is set. Without shards the sign-ins at /login stay on one pod.
+# notes: with -store, -store-path or -writable the chart refuses it (ADR-071).
+# The sign-ins at /login of an `xray graph` server stay on one pod in any case.
 replicaCount: 1
 
 # Extra volumes and mounts for the xray container, rendered as given. They carry
@@ -27,19 +27,6 @@ leaderElect: false
 mesh:
   enabled: false
   port: 8085
-
-# `xray graph serve-snapshots` on several replicas that share the tenants (ADR-073):
-# each holds a part of them and passes on requests for the others, over a mutual-TLS
-# mesh with a certificate the chart generates. Needs -store=cells and -require-token
-# in args, and one embedder per pod (embedding.sidecar). Set replicaCount to 2 or more;
-# 3 lets one be updated while a shard still has two holders.
-# The first time, set strategy.type to Recreate: 2.24.0 and older must not run on the
-# same cells at the same time. After that remove it, so that updates are rolling.
-shards:
-  enabled: false
-  # Replicas besides the one that writes that answer a tenant's searches.
-  readers: 1
-  meshPort: 8087
 
 # HTTPS on the main port of `xray graph serve-snapshots`, from a Secret with
 # tls.crt, tls.key and ca.crt (cert-manager writes one). A renewed certificate is
