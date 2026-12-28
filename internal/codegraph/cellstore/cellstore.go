@@ -555,19 +555,58 @@ func decode(c mcell.MemoryCell, v any) error {
 }
 
 func (a *Access) put(ctx context.Context, name, kind, title string, rec any) error {
-	b, err := json.Marshal(rec)
+	cell, err := a.cell(name, kind, title, rec)
 	if err != nil {
 		return err
 	}
-	cell := &mcell.MemoryCell{
+	return upsertCell(ctx, a.c, cell)
+}
+
+func (a *Access) cell(name, kind, title string, rec any) (*mcell.MemoryCell, error) {
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return nil, err
+	}
+	return &mcell.MemoryCell{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: a.ns, Labels: map[string]string{labelKind: kind}},
 		Spec: mcell.MemoryCellSpec{
 			ID: name, Kind: "x-ray-" + kind, Scope: "private", Title: title, Content: title, Confidence: "1.0", Status: "active",
 			CreatedAt: now(), UpdatedAt: now(),
 			Data: map[string]mcell.DataEntry{"record": {Bytes: b64(b), Mime: "application/json"}},
 		},
+	}, nil
+}
+
+// PutAgentIf stores g when there is no agent of its name, or when replace accepts the
+// one there is. Of several replicas that try at once, one succeeds: the create, or
+// the update of the version that was read.
+func (a *Access) PutAgentIf(ctx context.Context, g access.Agent, replace func(access.Agent) bool) (bool, error) {
+	next, err := a.cell(agentCell(g.Name), "agent", g.Name, agentJSON(g))
+	if err != nil {
+		return false, err
 	}
-	return upsertCell(ctx, a.c, cell)
+	if err = a.c.Create(ctx, next); err == nil || !apierrors.IsAlreadyExists(err) {
+		return err == nil, err
+	}
+	var cur mcell.MemoryCell
+	if err := a.c.Get(ctx, client.ObjectKeyFromObject(next), &cur); err != nil {
+		return false, err
+	}
+	var j agentJSON
+	if err := decode(cur, &j); err != nil {
+		return false, err
+	}
+	if !replace(access.Agent(j)) {
+		return false, nil
+	}
+	cur.Labels, cur.Spec = next.Labels, next.Spec
+	if err := a.c.Update(ctx, &cur); err != nil {
+		if apierrors.IsConflict(err) {
+			return false, nil // another replica was first
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (a *Access) PutTenant(ctx context.Context, t access.Tenant) error {
