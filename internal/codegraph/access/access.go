@@ -88,6 +88,13 @@ type Store interface {
 	Close() error
 }
 
+// onceStore is a Store several processes write at once.
+type onceStore interface {
+	// PutAgentIf stores a when there is no agent of its name, or when replace accepts
+	// the one there is. It reports whether it did; of several calls at once one does.
+	PutAgentIf(ctx context.Context, a Agent, replace func(cur Agent) bool) (bool, error)
+}
+
 var (
 	tenantRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	agentRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
@@ -628,6 +635,9 @@ const FirstAdminName = "admin"
 // creates the agent "admin" (or issues it a new token if it exists), with
 // every tenant and the given token lifetime, and returns the token: the
 // caller shows it once. Only its hash is kept, here as everywhere.
+//
+// Replicas that start together on one store make one admin: the store decides which
+// of them (onceStore), and the others return "".
 func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, error) {
 	s.mu.Lock()
 	now := s.now()
@@ -639,6 +649,22 @@ func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, e
 	}
 	a, exists := s.agents[FirstAdminName]
 	s.mu.Unlock()
+	if once, ok := s.store.(onceStore); ok && (!exists || a.Admin) {
+		tok, h, err := newToken()
+		if err != nil {
+			return "", err
+		}
+		made, err := once.PutAgentIf(ctx, Agent{Name: FirstAdminName, Hash: h, Tenants: []string{"*"}, Admin: true, CreatedAt: s.now().UTC(), ExpiresAt: s.expiry(ttl)},
+			func(cur Agent) bool { return cur.Admin && cur.Expired(s.now()) })
+		if err != nil {
+			return "", err
+		}
+		err = s.Load(ctx)
+		if made { // it is shown this once, whatever else went wrong
+			return tok, nil
+		}
+		return "", err
+	}
 	if !exists {
 		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
 	}

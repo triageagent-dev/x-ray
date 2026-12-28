@@ -581,7 +581,7 @@ func TestRegistryOnCells_AForgetDoesNotTryEveryVectorOfAStoreThatRefuses(t *test
 	var tried atomic.Int32
 	c1 := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 		Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
-			if m, ok := o.(*mcell.MemoryCell); refuse.Load() && ok && !forgotten(m) { // the mark of a forgotten note is no vector
+			if refuse.Load() {
 				tried.Add(1)
 				return errors.New("denied by an admission policy")
 			}
@@ -1029,5 +1029,29 @@ func TestAccessOnCells_DeleteTenantKeepsAConcurrentRotation(t *testing.T) {
 	}
 	if a.Allows("beta") || !a.Allows("acme") {
 		t.Fatalf("grants after delete: %v", a.Tenants)
+	}
+}
+
+// Two replicas that start on an empty store both find no admin. One makes it and shows
+// its token, which works; the other shows none.
+func TestAccess_ReplicasThatStartTogetherMakeOneAdmin(t *testing.T) {
+	ctx := context.Background()
+	c, _ := fakeCluster(t)
+	a, b := access.NewService(NewAccess(c, "xray")), access.NewService(NewAccess(c, "xray"))
+	for _, s := range []*access.Service{a, b} {
+		if err := s.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := a.EnsureAdmin(ctx, time.Hour)
+	if err != nil || first == "" {
+		t.Fatal(first, err)
+	}
+	second, err := b.EnsureAdmin(ctx, time.Hour)
+	if err != nil || second != "" {
+		t.Errorf("the second replica shows a token too: %v", err)
+	}
+	if g, ok := b.Authenticate(ctx, first); !ok || !g.Admin {
+		t.Error("the token that was shown first does not work")
 	}
 }

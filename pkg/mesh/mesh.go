@@ -142,6 +142,14 @@ type RequestHandler func(origin string, data json.RawMessage) any
 // replica asked.
 var ErrNoPeer = errors.New("mesh: no connection to that replica")
 
+// ErrNotSent is a request that did not leave this replica: the connection is closing, or
+// its buffer is full.
+var ErrNotSent = errors.New("mesh: the request was not sent")
+
+// ErrLost is a request whose connection ended before the answer came: the other replica
+// may have done what was asked.
+var ErrLost = errors.New("mesh: the connection was lost before the answer came")
+
 // Mesh is one replica's side of the mesh. Safe for concurrent use.
 type Mesh struct {
 	cfg Config
@@ -217,7 +225,7 @@ func (m *Mesh) Request(ctx context.Context, origin, kind string, v, reply any) e
 	defer m.replies.Delete(id)
 	if !pc.enqueue(f) {
 		m.Dropped.Add(1)
-		return errors.New("mesh: request not sent, the peer's buffer is full")
+		return ErrNotSent
 	}
 	select {
 	case raw := <-ch:
@@ -225,6 +233,8 @@ func (m *Mesh) Request(ctx context.Context, origin, kind string, v, reply any) e
 			return nil
 		}
 		return json.Unmarshal(raw, reply)
+	case <-pc.done:
+		return ErrLost
 	case <-ctx.Done():
 		return ctx.Err()
 	}

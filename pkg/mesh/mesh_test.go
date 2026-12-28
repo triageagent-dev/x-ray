@@ -371,3 +371,20 @@ func TestRequest_WaitsForAPeerThatHasNotSaidItsName(t *testing.T) {
 		t.Fatalf("a replica that is not there: %v", err)
 	}
 }
+
+// A request ends with its connection, not with the time it was given.
+func TestRequest_EndsWhenTheConnectionIsLost(t *testing.T) {
+	m := New(Config{Self: "a"})
+	pc := newPeerConn(nil)
+	pc.origin.Store("b")
+	m.peers["addr"] = pc
+	go func() {
+		<-pc.out
+		close(pc.done)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Request(ctx, "b", "ask", nil, nil); !errors.Is(err, ErrLost) {
+		t.Fatal(err)
+	}
+}

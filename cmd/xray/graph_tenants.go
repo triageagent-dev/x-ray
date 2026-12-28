@@ -194,8 +194,6 @@ type tenantRouter struct {
 
 	maps engine.MapLimits // what a tenant may keep of its own maps
 
-	shards *shardRouter // set when several replicas share the tenants (ADR-073)
-
 	mu        sync.Mutex
 	handlers  map[string]cachedHandler
 	uploading map[string]bool // tenants with a map upload being read
@@ -278,10 +276,6 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, name, ok := tenantMapsPath(r.URL.Path); ok {
 		t.serveMaps(w, r, tenant, name)
-		return
-	}
-	if t.shards != nil {
-		t.shards.serve(w, r, tenant, httpguard.BearerToken(r))
 		return
 	}
 	t.handlerFor(tenant).ServeHTTP(w, r)
