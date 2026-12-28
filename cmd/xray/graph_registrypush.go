@@ -63,9 +63,6 @@ func askInfo(maps, token string, tlsCfg *tls.Config) (*serverInfo, error) {
 	if json.Unmarshal(b, &v) != nil || v.Maps == nil {
 		return nil, errNotServeSnapshots(maps)
 	}
-	if v.Model == nil {
-		return nil, fmt.Errorf("the server does not tell its embedding model: it is older than this command, or its embedder is down")
-	}
 	return &v, nil
 }
 
@@ -114,6 +111,9 @@ func (f registryPushFlags) prepare(ctx context.Context, mapName string, ask func
 		return p, nil
 	}
 	p.fp = engine.EmbedFingerprint{Model: *f.model, Dims: *f.dims, MaxInputChars: *f.maxInputChars, MaxInputTokens: *f.maxInputTok}
+	if ask != nil && server == nil {
+		return nil, fmt.Errorf("the server does not tell its embedding model: it is older than this command, or its embedder is down")
+	}
 	if server != nil {
 		p.fp = server.Fingerprint
 	}

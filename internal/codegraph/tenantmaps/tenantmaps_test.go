@@ -384,6 +384,9 @@ func TestLife_ANewTenantDoesNotGetAnEarlierOnesMap(t *testing.T) {
 	if l, _ := e.List(ctx, now); e.served("acme", "docs") || len(l) != 0 {
 		t.Fatalf("the new tenant has it: %+v", l)
 	}
+	if why := e.Missing("acme", "docs"); why != "" {
+		t.Errorf("the new tenant is told of it: %s", why)
+	}
 	if err := e.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -476,6 +479,96 @@ func TestPut_TwoAtOnce(t *testing.T) {
 	}
 	e.settle(t, "the other one's", func() bool { return e.served("acme", "docs") })
 	if l, _ := e.List(ctx, acme); l[0].Ref != other {
+		t.Fatalf("%+v", l)
+	}
+}
+
+// hooked is a store in which something happens after the references were read.
+type hooked struct {
+	tenantmaps.Store
+	listed func()
+}
+
+func (h *hooked) MapRefs(ctx context.Context) ([]tenantmaps.Ref, error) {
+	l, err := h.Store.MapRefs(ctx)
+	if f := h.listed; f != nil {
+		h.listed = nil
+		f()
+	}
+	return l, err
+}
+
+func TestDelete_NotAMapThatAnAdminAddsMeanwhile(t *testing.T) {
+	e := newEnv(t)
+	acme := e.tenant(t, "acme", access.MapSource{Repository: repo})
+	ref := tenantmaps.Ref{Tenant: "acme", Name: "docs", Ref: e.files.add(t, repo, "text", opts{}), Life: acme.LifeID(), At: time.Now()}
+	e.Store = &hooked{Store: e.notes, listed: func() {
+		if _, err := e.notes.PutMapRef(ctx, ref); err != nil {
+			t.Error(err)
+		}
+	}}
+	if ok, err := e.Delete(ctx, acme, "docs", false); ok || err != nil {
+		t.Errorf("%v %v", ok, err)
+	}
+	if l, _ := e.notes.MapRefs(ctx); len(l) != 1 {
+		t.Fatal("an agent removed an admin's map")
+	}
+}
+
+// What an earlier tenant of the key left does not stand in the way of the new one.
+func TestLife_AnEarlierTenantsReferenceBlocksNothing(t *testing.T) {
+	e := newEnv(t)
+	acme := e.tenant(t, "acme", open, access.MapSource{Repository: repo + "/official"})
+	for _, n := range []string{"one", "two"} {
+		if _, err := e.notes.PutMapRef(ctx, tenantmaps.Ref{Tenant: "acme", Name: n, Ref: e.files.add(t, repo+"/official", n, opts{}), Life: "earlier", At: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.Put(ctx, acme, "one", e.files.add(t, repo, "mine", opts{}), false); err != nil {
+		t.Errorf("put: %v", err)
+	}
+	if _, err := e.Delete(ctx, acme, "two", false); err != nil {
+		t.Errorf("delete: %v", err)
+	}
+}
+
+func TestPut_EncryptionAskedForDuringThePullLeavesTheOldVersion(t *testing.T) {
+	e := newEnv(t)
+	e.keys["acme"], _ = age.GenerateX25519Identity()
+	acme := e.tenant(t, "acme", open)
+	good := e.files.add(t, repo, "old", opts{key: e.keys["acme"]})
+	if _, err := e.Put(ctx, acme, "docs", good, false); err != nil {
+		t.Fatal(err)
+	}
+	strict := open
+	strict.Encrypted = true
+	var once sync.Once
+	e.files.during = func() { once.Do(func() { e.tenant(t, "acme", strict) }) }
+	if _, err := e.Put(ctx, acme, "docs", e.files.add(t, repo, "plain", opts{}), false); err == nil {
+		t.Error("a map that is not encrypted was taken")
+	}
+	if l, _ := e.List(ctx, acme); len(l) != 1 || l[0].Ref != good || !e.served("acme", "docs") {
+		t.Fatalf("the old version is gone: %+v", l)
+	}
+}
+
+func TestDeleteTenant_LeavesTheNextOnesMap(t *testing.T) {
+	e := newEnv(t)
+	e.tenant(t, "acme", open)
+	old, err := e.notes.PutMapRef(ctx, tenantmaps.Ref{Tenant: "acme", Name: "docs", Ref: e.files.add(t, repo, "old", opts{}), Life: "old", At: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Store = &hooked{Store: e.notes, listed: func() {
+		old.Life = "new"
+		if _, err := e.notes.PutMapRef(ctx, old); err != nil {
+			t.Error(err)
+		}
+	}}
+	if err := e.DeleteTenant(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := e.notes.MapRefs(ctx); len(l) != 1 || l[0].Life != "new" {
 		t.Fatalf("%+v", l)
 	}
 }

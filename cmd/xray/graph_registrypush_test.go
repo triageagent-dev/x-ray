@@ -200,6 +200,20 @@ func TestPushToARegistry_IsCheckedBeforeTheMapIsRead(t *testing.T) {
 	}
 }
 
+// Without vectors nothing is compared, so a server whose embedder is down is no hindrance.
+func TestPushToARegistry_NoVectorsNeedNoModel(t *testing.T) {
+	host, _ := testRegistry(t)
+	for references, want := range map[bool]bool{false: true, true: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"maps": []any{}, "references": references})
+		}))
+		t.Cleanup(srv.Close)
+		if _, err := pushTo(t, "-server", srv.URL, "-tenant", "aa", "-to", host+"/aa/maps", "-no-embed", mapFile(t)); (err == nil) != want {
+			t.Errorf("references %v: %v", references, err)
+		}
+	}
+}
+
 func TestPushTag(t *testing.T) {
 	for to, want := range map[string]string{
 		"ghcr.io/acme/maps": "ghcr.io/acme/maps:docs", "ghcr.io/acme/maps:v3": "ghcr.io/acme/maps:v3", "localhost:5000/m": "localhost:5000/m:docs",

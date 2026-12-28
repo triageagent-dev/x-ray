@@ -210,3 +210,23 @@ func TestFetch_RefusesOtherAddressesAndPlainHTTP(t *testing.T) {
 		t.Errorf("a token service over plain HTTP: %v, %d requests", Detail(err), hits)
 	}
 }
+
+// A registry's name has no case; the docker config may spell it another way.
+func TestLogin_AnySpellingOfTheRegistry(t *testing.T) {
+	dir := t.TempDir()
+	login(t, dir, "acme", "ghcr.io")
+	for _, ref := range []string{"ghcr.io/acme/maps", "GHCR.IO/acme/maps"} {
+		d, err := ParseReference(ref + digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys, err := NewClient(dir).login("acme", d.Context().RegistryStr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _ := keys.Resolve(d.Context())
+		if c, _ := a.Authorization(); c.Username != "user" {
+			t.Errorf("%s: no login", ref)
+		}
+	}
+}

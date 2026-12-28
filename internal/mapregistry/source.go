@@ -147,7 +147,7 @@ type oneLogin struct {
 }
 
 func (o oneLogin) Resolve(r authn.Resource) (authn.Authenticator, error) {
-	if r.RegistryStr() == o.registry {
+	if strings.EqualFold(r.RegistryStr(), o.registry) {
 		return o.auth, nil
 	}
 	return authn.Anonymous, nil
@@ -178,7 +178,7 @@ func (c *Client) login(credential, registry string) (authn.Keychain, error) {
 	for host, a := range cfg.Auths {
 		host = strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
 		host, _, _ = strings.Cut(host, "/")
-		if r, err := name.NewRegistry(host); err == nil && r.RegistryStr() == registry {
+		if r, err := name.NewRegistry(host); err == nil && strings.EqualFold(r.RegistryStr(), registry) {
 			return oneLogin{registry, authn.FromConfig(a)}, nil
 		}
 	}
@@ -214,6 +214,7 @@ func guarded(cfg *tls.Config, refuse func(netip.Addr) bool) http.RoundTripper {
 	if cfg == nil {
 		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
+	cfg = cfg.Clone() // the transport changes it
 	return httpsOnly{&http.Transport{
 		DialContext: d.DialContext, TLSClientConfig: cfg, ForceAttemptHTTP2: true,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second,

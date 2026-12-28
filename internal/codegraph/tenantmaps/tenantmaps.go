@@ -304,7 +304,13 @@ func (m *Manager) load(ctx context.Context, label string, r Ref) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
+		if cur, ok := m.refs[label]; !ok || !cur.same(r) {
+			return // of a version that nobody waits for any more
+		}
 		f := m.failed[label]
+		if !f.ref.same(r) {
+			f = failure{}
+		}
 		f.ref, f.err, f.tries = r, err, f.tries+1
 		wait := lastRetry
 		if f.tries < 7 {
@@ -435,6 +441,8 @@ func (m *Manager) Put(ctx context.Context, t access.Tenant, mapName, ref string,
 	}
 	if now, _, ok := m.allowed(next); !ok || (!admin && !now.TenantAdds) {
 		return nil, ErrGone
+	} else if now.Encrypted && !s.encrypted {
+		return nil, fmt.Errorf("%w: only encrypted maps are taken from %s now", ErrNotAllowed, now.Repository)
 	}
 	if next, err = m.Store.PutMapRef(ctx, next); errors.Is(err, ErrChanged) {
 		return nil, err
@@ -460,8 +468,12 @@ func (m *Manager) Put(ctx context.Context, t access.Tenant, mapName, ref string,
 	return &i, nil
 }
 
-// adminsOnly reports whether r comes from a source of t that its agents may not use.
+// adminsOnly reports whether r is a map of t from a source its agents may not use. What
+// an earlier tenant of the key left is nobody's.
 func adminsOnly(t access.Tenant, r Ref) bool {
+	if r.Life != t.LifeID() {
+		return false
+	}
 	d, err := mapregistry.ParseReference(r.Ref)
 	if err != nil {
 		return false
@@ -473,7 +485,7 @@ func adminsOnly(t access.Tenant, r Ref) bool {
 // Delete removes t's map, the reference or an old upload, and reports whether there
 // was one. An agent that is no admin removes only what it could have added.
 func (m *Manager) Delete(ctx context.Context, t access.Tenant, mapName string, admin bool) (bool, error) {
-	label, del := engine.OwnedMapLabel(t.Key, mapName), Ref{Tenant: t.Key, Name: mapName}
+	label, del, known := engine.OwnedMapLabel(t.Key, mapName), Ref{Tenant: t.Key, Name: mapName}, admin
 	if !admin {
 		list, err := m.Store.MapRefs(ctx)
 		if err != nil {
@@ -486,16 +498,19 @@ func (m *Manager) Delete(ctx context.Context, t access.Tenant, mapName string, a
 			if adminsOnly(t, r) {
 				return false, fmt.Errorf("%w: only an admin removes this map", ErrNotAllowed)
 			}
-			del.Version = r.Version // this one, and not one an admin puts there now
+			del.Version, known = r.Version, true // this one, and not one an admin puts there now
 		}
 	}
-	found, err := m.Store.DeleteMapRef(ctx, del)
-	if errors.Is(err, ErrChanged) {
-		return false, err
-	} else if err != nil {
-		return found, fmt.Errorf("%w: %w", ErrStore, err)
+	found := false
+	if known {
+		var err error
+		if found, err = m.Store.DeleteMapRef(ctx, del); errors.Is(err, ErrChanged) {
+			return false, err
+		} else if err != nil {
+			return found, fmt.Errorf("%w: %w", ErrStore, err)
+		}
+		m.forget(func(l string) bool { return l == label })
 	}
-	m.forget(func(l string) bool { return l == label })
 	old, err := m.deleteUploads(ctx, func(l string) bool { return l == label })
 	if err != nil {
 		return found, fmt.Errorf("%w: %w", ErrStore, err)
@@ -513,8 +528,9 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenant string) error {
 		if r.Tenant != tenant {
 			continue
 		}
-		r.Version = ""
-		if _, err := m.Store.DeleteMapRef(ctx, r); err != nil {
+		// At its version: one written since may be the next tenant's, and one of this
+		// tenant that lands late is served to nobody (Life) and swept.
+		if _, err := m.Store.DeleteMapRef(ctx, r); err != nil && !errors.Is(err, ErrChanged) {
 			return err
 		}
 	}
@@ -673,6 +689,9 @@ func (m *Manager) Missing(tenant, mapName string) string {
 	m.mu.Unlock()
 	if !known || ok {
 		return ""
+	}
+	if t, ok := m.Tenants.Tenant(context.Background(), tenant); !ok || r.Life != t.LifeID() {
+		return "" // an earlier tenant's, of which this one learns nothing
 	}
 	i := m.describe(label, r)
 	if i.Loading {
