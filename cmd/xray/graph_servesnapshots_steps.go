@@ -18,12 +18,13 @@ import (
 	tenantacc "github.com/triageagent-dev/x-ray/v2/internal/codegraph/access"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/cellstore"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/hub"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantadmin"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/viewer"
 	buildinfo "github.com/triageagent-dev/x-ray/v2/internal/version"
 )
 
@@ -98,12 +99,10 @@ func (m *mapServer) setGuard() error {
 
 // openRegistry makes the registry that serves the maps, still empty.
 func (m *mapServer) openRegistry(ctx context.Context) error {
-	embedder, err := index.NewEmbedder(ctx, m.endpoint, m.model, m.dims, m.maxInputChars, m.logger)
+	embedder, fp, err := m.embed.open(ctx, m.logger)
 	if err != nil {
-		return fmt.Errorf("embedder: %w", err)
+		return err
 	}
-	embedder.SetMaxInputTokens(m.maxInputTokens)
-	fp := engine.EmbedFingerprint{Model: m.model, Dims: m.dims, MaxInputChars: m.maxInputChars, MaxInputTokens: m.maxInputTokens}
 
 	if m.noteTTL, err = mcpserver.ParseTTL(m.memoryTTL); err != nil {
 		return fmt.Errorf("-memory-ttl: %w", err)
@@ -502,78 +501,18 @@ func (m *mapServer) mountPages(mux *http.ServeMux) {
 		writeJSON(w, m.reg.ProjectListWhere(pageVisibility(r, m.hideTenants)))
 	})
 
-	// GET /graph?project=… — the selected project's whole-graph dump for the UI.
-	mux.HandleFunc("/graph", func(w http.ResponseWriter, r *http.Request) {
-		res, err := m.reg.ResolveMap(visibleCtx(r.Context(), pageVisibility(r, m.hideTenants)), r.URL.Query().Get("project"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
+	// The graph page's reads, each limited to the maps this request may see.
+	seen := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			h(w, r.WithContext(visibleCtx(r.Context(), pageVisibility(r, m.hideTenants))))
 		}
-		writeJSON(w, res.Graph.Dump())
-	})
-
-	// GET /search?q=…&kind=all|code|docs&limit=…&project=…[&attr=k=v][&order=key[:desc]] — the same hybrid
-	// search (semantic channel + trigram lexical channel, fused by RRF —
-	// index.Index.Search) that backs search_graph/search_graph_docs, reachable
-	// over plain HTTP for the browser UI (which can't speak MCP directly outside
-	// an MCP-Apps host). project omitted lets the registry route the query
-	// semantically across every loaded map, exactly like /graph and /node do when
-	// theirs is omitted; kind mirrors the UI's All/Docs/Code segmented control
-	// onto the same codeKinds/docKinds split those MCP tools already use
-	// (KindsForFilter, so the mapping can't drift out of sync with them). This
-	// goes through mcpserver.SearchDirect — the identical Resolve + Index.Search
-	// + RecordSearch path search_graph/search_graph_docs use — so the
-	// search-quality counters on /metrics count UI searches exactly like MCP
-	// ones.
-	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query().Get("q")
-		if q == "" {
-			http.Error(w, "q query param required", http.StatusBadRequest)
-			return
-		}
-		attr, aerr := index.ParseAttrFilter(r.URL.Query().Get("attr"))
-		if aerr != nil {
-			http.Error(w, aerr.Error(), http.StatusBadRequest)
-			return
-		}
-		// order sorts a selection by an attribute (the MCP tools' order arg),
-		// so the UI can answer a superlative the same way the tools do.
-		order, oerr := index.ParseOrder(r.URL.Query().Get("order"))
-		if oerr != nil {
-			http.Error(w, oerr.Error(), http.StatusBadRequest)
-			return
-		}
-		out, err := mcpserver.SearchDirect(visibleCtx(r.Context(), pageVisibility(r, m.hideTenants)),
-			mcpserver.Deps{Resolver: m.reg, Logger: m.logger},
-			r.URL.Query().Get("project"), q, searchLimitParam(r),
-			mcpserver.KindsForFilter(r.URL.Query().Get("kind")), index.Select{Attr: attr, Order: order}, r.URL.Query().Get("cutoff") == "gap")
-		if err != nil {
-			m.logger.Error().Err(err).Str("q", q).Msg("search failed")
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(out))
-	})
-
-	// GET /node?qn=… — one node's content + relationships. The qn is repo-namespaced
-	// (label//…), so it routes to the owning project by prefix.
-	mux.HandleFunc("/node", func(w http.ResponseWriter, r *http.Request) {
-		qn := r.URL.Query().Get("qn")
-		if qn == "" {
-			http.Error(w, "qn query param required", http.StatusBadRequest)
-			return
-		}
-		res, err := m.reg.ResolveByQN(visibleCtx(r.Context(), pageVisibility(r, m.hideTenants)), qn)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		out, ok := mcpserver.NodeJSON(res.Graph, qn)
-		if !ok {
-			http.Error(w, "node not found", http.StatusNotFound)
-			return
-		}
-		writeJSON(w, out)
-	})
+	}
+	graphOf := func(r mcpserver.Resolved, err error) (*graph.Graph, error) { return r.Graph, err }
+	mux.HandleFunc("/graph", seen(viewer.GraphPage(func(ctx context.Context, project string) (*graph.Graph, error) {
+		return graphOf(m.reg.ResolveMap(ctx, project))
+	})))
+	mux.HandleFunc("/node", seen(viewer.NodePage(func(ctx context.Context, qn string) (*graph.Graph, error) {
+		return graphOf(m.reg.ResolveByQN(ctx, qn))
+	})))
+	mux.HandleFunc("/search", seen(viewer.SearchPage(viewer.MapSearch(mcpserver.Deps{Resolver: m.reg, Logger: m.logger}))))
 }

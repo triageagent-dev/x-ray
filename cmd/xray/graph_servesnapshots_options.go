@@ -17,11 +17,7 @@ type snapshotOptions struct {
 	graphTTLMin        int
 	fanout             int
 	writable           bool
-	endpoint           string
-	model              string
-	dims               int
-	maxInputChars      int
-	maxInputTokens     int
+	embed              embedFlags
 	skillsMap          string
 	memoryMap          string
 	memoryTTL          string
@@ -57,11 +53,7 @@ func parseSnapshotOptions(argv []string) *snapshotOptions {
 	fs.IntVar(&o.graphTTLMin, "graph-ttl-min", 0, "evict a project's in-memory graph after this many idle MINUTES (0 = never; reloads from snapshot on next use)")
 	fs.IntVar(&o.fanout, "route-fanout", 1, "number of projects a semantic (no explicit project) search consults")
 	fs.BoolVar(&o.writable, "writable", false, "treat -snapshot-dir as READ-WRITE: update_code_graph edits the worked copy and flushes back to the .gob.gz on eviction/shutdown. Default false (read-only): the dir is assumed immutable (e.g. an OCI image volume), update_code_graph is refused, and no flush is attempted")
-	fs.StringVar(&o.endpoint, "embedding-endpoint", "http://localhost:8090", "OpenAI-compatible /v1/embeddings endpoint (llama.cpp) — used for QUERY embedding only")
-	fs.StringVar(&o.model, "embedding-model", "nomic", "embedding model name (must match the snapshots' fingerprint)")
-	fs.IntVar(&o.dims, "embedding-dims", 256, "embedding output dimensions (must match the snapshots' fingerprint)")
-	fs.IntVar(&o.maxInputChars, "embedding-max-input-chars", 8192, "hard char cap on input before embedding (must match the snapshots' fingerprint)")
-	fs.IntVar(&o.maxInputTokens, "embedding-max-input-tokens", 0, "the model's input window in tokens (0 = unknown; must match the snapshots' fingerprint); an input over it is cut to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp POST /tokenize). nomic-embed-text-v2-moe reads 512.")
+	o.embed = registerEmbedFlags(fs)
 	fs.StringVar(&o.skillsMap, "skills-map", "skills", "map label backing list_skills/get_skill (one Doc node per SKILL.md); empty disables both tools")
 	fs.StringVar(&o.memoryMap, "memory-map", "session", "map label that remember writes into by default; created on first use; empty disables the tool (needs -writable)")
 	fs.StringVar(&o.memoryTTL, "memory-ttl", mcpserver.FormatTTL(mcpserver.DefaultMemoryTTL), "how long a note lives when remember names no ttl: a duration (7d, 24h, 90m) or never; expired notes are swept on read and hourly")

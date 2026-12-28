@@ -7,18 +7,20 @@ package main
 // ./...`).
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/rs/zerolog"
 
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/embedder"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 )
 
 // Snapshot key flags, shared by every subcommand that reads or writes a
@@ -54,6 +56,33 @@ const (
 	envAuthTokenFile = "XRAY_AUTH_TOKEN_FILE"
 	envAuthToken     = "XRAY_AUTH_TOKEN"
 )
+
+// embedFlags name the embedder. A map is searched with the one it was built with, so
+// every command takes the same flags with the same defaults.
+type embedFlags struct {
+	endpoint, model         *string
+	dims, maxChars, maxToks *int
+}
+
+func registerEmbedFlags(fs *flag.FlagSet) embedFlags {
+	return embedFlags{
+		endpoint: fs.String("embedding-endpoint", "http://localhost:8090", "OpenAI-compatible /v1/embeddings endpoint (llama.cpp)"),
+		model:    fs.String("embedding-model", "nomic", "embedding model name; a map must be served with the one it was built with"),
+		dims:     fs.Int("embedding-dims", 256, "embedding output dimensions (Matryoshka truncation); the same for building and serving"),
+		maxChars: fs.Int("embedding-max-input-chars", 8192, "hard cap in bytes on a text before embedding; the same for building and serving. Set it below the model's token window x ~3.5"),
+		maxToks:  fs.Int("embedding-max-input-tokens", 0, "the model's input window in tokens (0 = unknown); the same for building and serving. An input over it is cut to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp POST /tokenize). nomic-embed-text-v2-moe reads 512."),
+	}
+}
+
+func (f embedFlags) open(ctx context.Context, logger zerolog.Logger) (*embedder.Embedder, engine.EmbedFingerprint, error) {
+	fp := engine.EmbedFingerprint{Model: *f.model, Dims: *f.dims, MaxInputChars: *f.maxChars, MaxInputTokens: *f.maxToks}
+	e, err := index.NewEmbedder(ctx, *f.endpoint, *f.model, *f.dims, *f.maxChars, logger)
+	if err != nil {
+		return nil, fp, fmt.Errorf("embedder: %w", err)
+	}
+	e.SetMaxInputTokens(*f.maxToks)
+	return e, fp, nil
+}
 
 type accessFlags struct {
 	tokenFile, allowedHosts, allowedOrigins *string
@@ -111,21 +140,6 @@ func splitList(s string) []string {
 // loadSnapshotKeys turns the two flags into engine.SnapshotKeys.
 func loadSnapshotKeys(keyPath, recipient string) (engine.SnapshotKeys, error) {
 	return engine.LoadSnapshotKeys(keyPath, recipient)
-}
-
-// searchLimitParam reads an optional ?limit= override. Zero means "let the
-// resolver apply its own default", so an absent or malformed value falls
-// through to that single default+cap rather than a second one defined here.
-func searchLimitParam(r *http.Request) int {
-	v := r.URL.Query().Get("limit")
-	if v == "" {
-		return 0
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
-		return 0
-	}
-	return n
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
