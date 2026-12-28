@@ -129,6 +129,7 @@ func main() {
 		oidcClientSecret          string
 		oidcGroup                 string
 		oidcGroupsClaim           string
+		oidcScopes                string
 		accessUsers               string
 		accessAdmins              string
 		dev                       bool
@@ -209,7 +210,8 @@ func main() {
 	flag.StringVar(&oidcClientID, "oidc-client-id", "", "OIDC client ID")
 	flag.StringVar(&oidcClientSecret, "oidc-client-secret", "", "OIDC client secret")
 	flag.StringVar(&oidcGroup, "oidc-group", "", "Required OIDC group for access (the ID token's groups claim)")
-	flag.StringVar(&oidcGroupsClaim, "oidc-groups-claim", "", "ID token claim that holds group names (default groups)")
+	flag.StringVar(&oidcGroupsClaim, "oidc-groups-claim", "", "ID token claim that holds group names (default groups); a dotted path such as realm_access.roles reads a nested claim")
+	flag.StringVar(&oidcScopes, "oidc-scopes", "", "Extra OIDC authorize scopes, space- or comma-separated (openid profile email are always requested; add groups if the issuer needs that scope to put groups on the ID token)")
 	flag.StringVar(&accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>, oidc:<sub>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
 	flag.StringVar(&accessAdmins, "access-admins", "", "Comma-separated principals, in the same forms as --access-users except google:*@<domain>, granted the admin interface (MCP token, voice writes); they may also sign in")
 	flag.BoolVar(&webUI, "ui", true, "Serve the embedded web UI at / (when this binary was built with one)")
@@ -257,6 +259,7 @@ func main() {
 	envDefault(&oidcClientSecret, "OIDC_CLIENT_SECRET")
 	envDefault(&oidcGroup, "OIDC_GROUP")
 	envDefault(&oidcGroupsClaim, "OIDC_GROUPS_CLAIM")
+	envDefault(&oidcScopes, "OIDC_SCOPES")
 	if oidcGroupsClaim == "" {
 		oidcGroupsClaim = "groups"
 	}
@@ -705,6 +708,7 @@ func main() {
 			ClientSecret:      oidcClientSecret,
 			Group:             oidcGroup,
 			GroupsClaim:       oidcGroupsClaim,
+			Scopes:            oidcScopes,
 			PublicURL:         publicURL,
 			UICallbackOrigins: uiOrigins,
 		}),

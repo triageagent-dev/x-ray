@@ -95,7 +95,7 @@ func newTestOIDCAuth(issuer string) *oidcAuth {
 
 func TestOIDCIdentity_AcceptsGroupedUser(t *testing.T) {
 	f := startFakeOIDC(t)
-	login, sub, err := newTestOIDCAuth(f.issuer).identity(f.sign(t, oidcClaims(f.issuer)))
+	login, sub, err := newTestOIDCAuth(f.issuer).identity(f.sign(t, oidcClaims(f.issuer)), "")
 	require.NoError(t, err)
 	assert.Equal(t, "alice", login)
 	assert.Equal(t, "user-1", sub)
@@ -118,12 +118,12 @@ func TestOIDCIdentity_Refuses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := oidcClaims(f.issuer)
 			mutate(c)
-			_, _, err := o.identity(f.sign(t, c))
+			_, _, err := o.identity(f.sign(t, c), "")
 			assert.Error(t, err)
 		})
 	}
 	t.Run("unsigned token", func(t *testing.T) {
-		_, _, err := o.identity("not-a-jwt")
+		_, _, err := o.identity("not-a-jwt", "")
 		assert.Error(t, err)
 	})
 	t.Run("wrong signing key", func(t *testing.T) {
@@ -133,16 +133,75 @@ func TestOIDCIdentity_Refuses(t *testing.T) {
 		tok.Header["kid"] = f.kid
 		s, err := tok.SignedString(other)
 		require.NoError(t, err)
-		_, _, err = o.identity(s)
+		_, _, err = o.identity(s, "")
 		assert.Error(t, err)
 	})
+}
+
+func TestOIDCIdentity_AcceptsNestedGroupClaim(t *testing.T) {
+	f := startFakeOIDC(t)
+	c := oidcClaims(f.issuer)
+	delete(c, "groups")
+	c["realm_access"] = map[string]any{"roles": []any{"offline_access", "xray-users"}}
+	o := newOIDCAuth(OIDCOAuthConfig{
+		Issuer: f.issuer, ClientID: testOIDCClient, Group: "xray-users",
+		GroupsClaim: "realm_access.roles", PublicURL: "https://xray.example",
+	})
+	login, sub, err := o.identity(f.sign(t, c), "")
+	require.NoError(t, err)
+	assert.Equal(t, "alice", login)
+	assert.Equal(t, "user-1", sub)
+}
+
+func TestOIDCIdentity_RefusesMissingNestedGroup(t *testing.T) {
+	f := startFakeOIDC(t)
+	c := oidcClaims(f.issuer)
+	delete(c, "groups")
+	c["realm_access"] = map[string]any{"roles": []any{"other"}}
+	o := newOIDCAuth(OIDCOAuthConfig{
+		Issuer: f.issuer, ClientID: testOIDCClient, Group: "xray-users",
+		GroupsClaim: "realm_access.roles", PublicURL: "https://xray.example",
+	})
+	_, _, err := o.identity(f.sign(t, c), "")
+	assert.Error(t, err)
+
+	c["realm_access"] = "not-an-object"
+	_, _, err = o.identity(f.sign(t, c), "")
+	assert.Error(t, err)
 }
 
 func TestOIDCIdentity_AcceptsSingleGroupString(t *testing.T) {
 	f := startFakeOIDC(t)
 	c := oidcClaims(f.issuer)
 	c["groups"] = "xray-users"
-	_, _, err := newTestOIDCAuth(f.issuer).identity(f.sign(t, c))
+	_, _, err := newTestOIDCAuth(f.issuer).identity(f.sign(t, c), "")
+	assert.NoError(t, err)
+}
+
+func TestOIDCIdentity_RefusesNonceMismatch(t *testing.T) {
+	f := startFakeOIDC(t)
+	c := oidcClaims(f.issuer)
+	c["nonce"] = "from-the-login"
+	_, _, err := newTestOIDCAuth(f.issuer).identity(f.sign(t, c), "other-nonce")
+	assert.Error(t, err)
+	_, _, err = newTestOIDCAuth(f.issuer).identity(f.sign(t, c), "from-the-login")
+	assert.NoError(t, err)
+}
+
+func TestOIDCIdentity_RequiresAzpWhenMultipleAudiences(t *testing.T) {
+	f := startFakeOIDC(t)
+	o := newTestOIDCAuth(f.issuer)
+	c := oidcClaims(f.issuer)
+	c["aud"] = []string{testOIDCClient, "other-api"}
+	_, _, err := o.identity(f.sign(t, c), "")
+	assert.Error(t, err, "several audiences need azp")
+
+	c["azp"] = "other-api"
+	_, _, err = o.identity(f.sign(t, c), "")
+	assert.Error(t, err)
+
+	c["azp"] = testOIDCClient
+	_, _, err = o.identity(f.sign(t, c), "")
 	assert.NoError(t, err)
 }
 
@@ -151,7 +210,7 @@ func TestOIDCIdentity_AnyUserWhenGroupUnset(t *testing.T) {
 	o := newOIDCAuth(OIDCOAuthConfig{Issuer: f.issuer, ClientID: testOIDCClient, PublicURL: "https://xray.example"})
 	c := oidcClaims(f.issuer)
 	delete(c, "groups")
-	login, _, err := o.identity(f.sign(t, c))
+	login, _, err := o.identity(f.sign(t, c), "")
 	require.NoError(t, err)
 	assert.Equal(t, "alice", login)
 }
@@ -168,31 +227,61 @@ func TestOIDCLogin_RedirectsWithState(t *testing.T) {
 	q := loc.Query()
 	assert.Equal(t, testOIDCClient, q.Get("client_id"))
 	assert.Equal(t, "https://xray.example/v1/auth/oidc/callback", q.Get("redirect_uri"))
-	assert.Contains(t, q.Get("scope"), "openid")
-	assert.Contains(t, q.Get("scope"), "groups")
+	assert.Equal(t, "openid profile email", q.Get("scope"))
+	assert.NotContains(t, strings.Fields(q.Get("scope")), "groups")
 	assert.NotEmpty(t, q.Get("state"))
+	assert.NotEmpty(t, q.Get("nonce"))
+	assert.Equal(t, "S256", q.Get("code_challenge_method"))
+	assert.NotEmpty(t, q.Get("code_challenge"))
 	assert.NotEmpty(t, w.Result().Cookies())
 }
 
-func oidcLoginAgainst(t *testing.T, f *fakeOIDC, idToken, query string) (*oidcAuth, string, []*http.Cookie) {
+func TestOIDCLogin_AddsConfiguredScopes(t *testing.T) {
+	f := startFakeOIDC(t)
+	o := newOIDCAuth(OIDCOAuthConfig{
+		Issuer: f.issuer, ClientID: testOIDCClient, Group: "xray-users",
+		Scopes: "groups, offline_access", PublicURL: "https://xray.example",
+	})
+	w := httptest.NewRecorder()
+	o.handleLogin(w, httptest.NewRequest(http.MethodGet, "/v1/auth/oidc", nil))
+	require.Equal(t, http.StatusFound, w.Code)
+	loc, err := url.Parse(w.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "openid profile email groups offline_access", loc.Query().Get("scope"))
+}
+
+func oidcLoginAgainst(t *testing.T, f *fakeOIDC, claims jwt.MapClaims, query string) (*oidcAuth, string, []*http.Cookie) {
 	t.Helper()
+	o := newTestOIDCAuth(f.issuer)
+	state, cookies := oidcStart(t, f, o, claims, query)
+	return o, state, cookies
+}
+
+// oidcStart begins a login on o and makes f's token endpoint answer it: the ID
+// token carries the login's nonce, and the PKCE verifier must match its challenge.
+func oidcStart(t *testing.T, f *fakeOIDC, o *oidcAuth, claims jwt.MapClaims, query string) (string, []*http.Cookie) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	o.handleLogin(w, httptest.NewRequest(http.MethodGet, "/v1/auth/oidc"+query, nil))
+	loc, err := url.Parse(w.Header().Get("Location"))
+	require.NoError(t, err)
+	q := loc.Query()
+	claims["nonce"] = q.Get("nonce")
+	idToken := f.sign(t, claims)
+	challenge := q.Get("code_challenge")
 	orig := f.srv.Config.Handler
 	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
 			require.NoError(t, r.ParseForm())
 			assert.Equal(t, "the-code", r.PostForm.Get("code"))
 			assert.Equal(t, "secret", r.PostForm.Get("client_secret"))
+			assert.Equal(t, challenge, oidcPKCEChallenge(r.PostForm.Get("code_verifier")))
 			json.NewEncoder(w).Encode(map[string]string{"id_token": idToken, "access_token": "at"}) //nolint:errcheck
 			return
 		}
 		orig.ServeHTTP(w, r)
 	})
-	o := newTestOIDCAuth(f.issuer)
-	w := httptest.NewRecorder()
-	o.handleLogin(w, httptest.NewRequest(http.MethodGet, "/v1/auth/oidc"+query, nil))
-	loc, err := url.Parse(w.Header().Get("Location"))
-	require.NoError(t, err)
-	return o, loc.Query().Get("state"), w.Result().Cookies()
+	return q.Get("state"), w.Result().Cookies()
 }
 
 func oidcReturn(o *oidcAuth, state string, cookies []*http.Cookie) *httptest.ResponseRecorder {
@@ -207,11 +296,12 @@ func oidcReturn(o *oidcAuth, state string, cookies []*http.Cookie) *httptest.Res
 
 func TestOIDCCallback_SignsInGroupedUser(t *testing.T) {
 	f := startFakeOIDC(t)
-	o, state, cookies := oidcLoginAgainst(t, f, f.sign(t, oidcClaims(f.issuer)), "")
+	o, state, cookies := oidcLoginAgainst(t, f, oidcClaims(f.issuer), "")
 	w := oidcReturn(o, state, cookies)
 	require.Equal(t, http.StatusFound, w.Code)
 	c := sessionCookie(w)
 	require.NotNil(t, c)
+	t.Cleanup(func() { sessions.invalidate(c.Value) }) // the store is shared by every test
 	username, userID, ok := sessions.validate(c.Value)
 	require.True(t, ok)
 	assert.Equal(t, "alice", username)
@@ -222,7 +312,7 @@ func TestOIDCCallback_RefusesMissingGroup(t *testing.T) {
 	f := startFakeOIDC(t)
 	c := oidcClaims(f.issuer)
 	c["groups"] = []string{"other"}
-	o, state, cookies := oidcLoginAgainst(t, f, f.sign(t, c), "")
+	o, state, cookies := oidcLoginAgainst(t, f, c, "")
 	w := oidcReturn(o, state, cookies)
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.Nil(t, sessionCookie(w))
@@ -231,10 +321,33 @@ func TestOIDCCallback_RefusesMissingGroup(t *testing.T) {
 func TestOIDCCallback_RefusesAccountNotOnUsersList(t *testing.T) {
 	withGrants(t, "oidc:someone-else", "")
 	f := startFakeOIDC(t)
-	o, state, cookies := oidcLoginAgainst(t, f, f.sign(t, oidcClaims(f.issuer)), "")
+	o, state, cookies := oidcLoginAgainst(t, f, oidcClaims(f.issuer), "")
 	w := oidcReturn(o, state, cookies)
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.Nil(t, sessionCookie(w))
+}
+
+func TestOIDCCallback_RefusesNonceMismatch(t *testing.T) {
+	f := startFakeOIDC(t)
+	o := newTestOIDCAuth(f.issuer)
+	w := httptest.NewRecorder()
+	o.handleLogin(w, httptest.NewRequest(http.MethodGet, "/v1/auth/oidc", nil))
+	loc, err := url.Parse(w.Header().Get("Location"))
+	require.NoError(t, err)
+	c := oidcClaims(f.issuer)
+	c["nonce"] = "not-the-login-nonce"
+	idToken := f.sign(t, c)
+	orig := f.srv.Config.Handler
+	f.srv.Config.Handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			json.NewEncoder(rw).Encode(map[string]string{"id_token": idToken, "access_token": "at"}) //nolint:errcheck
+			return
+		}
+		orig.ServeHTTP(rw, r)
+	})
+	got := oidcReturn(o, loc.Query().Get("state"), w.Result().Cookies())
+	assert.Equal(t, http.StatusForbidden, got.Code)
+	assert.Nil(t, sessionCookie(got))
 }
 
 func TestOIDCCallback_RefusesForeignState(t *testing.T) {

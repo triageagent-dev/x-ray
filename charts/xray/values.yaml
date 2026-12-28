@@ -129,6 +129,8 @@ args:
   #   UI must be built with BASE_PATH=/path)
   # - --github-org=YOUR_GITHUB_ORG      # required with GitHub sign-in (or --allow-any-user)
   # - --oidc-group=xray-users           # required with OIDC sign-in (or --allow-any-user)
+  # - --oidc-groups-claim=realm_access.roles  # only for a nested groups claim
+  # - --oidc-scopes=groups              # only if the issuer needs that scope for the groups claim
   #
   # MCP over OAuth on the main port, with a token per user (set mcp.oauth.enabled
   # to true, and remove --mcp-address=:8083 above):
@@ -568,6 +570,9 @@ google:
 # Restrict who may sign in with --oidc-group=GROUP. Without a group the server
 # refuses to start unless --allow-any-user. Redirect URI:
 # <publicURL>/v1/auth/oidc/callback
+# Authorize asks for openid profile email. Add --oidc-scopes=groups when the
+# issuer needs that scope to put groups on the ID token. A nested claim, such
+# as Keycloak's realm_access.roles, is --oidc-groups-claim=realm_access.roles.
 oidc:
   # Name of the Secret holding OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and
   # OIDC_ISSUER. Empty = no OIDC sign-in.

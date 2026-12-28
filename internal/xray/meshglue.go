@@ -224,6 +224,8 @@ type loginClaimReply struct {
 	OK        bool   `json:"ok"`
 	UIOrigin  string `json:"uiOrigin,omitempty"`
 	ExpiresAt int64  `json:"expiresAt,omitempty"` // unix seconds
+	Nonce     string `json:"nonce,omitempty"`
+	Verifier  string `json:"verifier,omitempty"`
 }
 
 // JoinMesh lets a sign-in started on this replica complete on another: the
@@ -241,7 +243,7 @@ func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleA
 			return loginClaimReply{}
 		}
 		st, ok := consume[c.Provider](c.State) // single use: the first replica to ask gets it
-		return loginClaimReply{OK: ok, UIOrigin: st.uiOrigin, ExpiresAt: st.expiresAt.Unix()}
+		return loginClaimReply{OK: ok, UIOrigin: st.uiOrigin, ExpiresAt: st.expiresAt.Unix(), Nonce: st.nonce, Verifier: st.verifier}
 	})
 	claim := func(provider string) func(owner, state string) (loginState, bool) {
 		return func(owner, state string) (loginState, bool) {
@@ -254,7 +256,7 @@ func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleA
 				}
 				return loginState{}, false // the owner is gone or refused: sign in again
 			}
-			return loginState{expiresAt: time.Unix(r.ExpiresAt, 0), uiOrigin: r.UIOrigin}, true
+			return loginState{expiresAt: time.Unix(r.ExpiresAt, 0), uiOrigin: r.UIOrigin, nonce: r.Nonce, verifier: r.Verifier}, true
 		}
 	}
 	g.self, g.claim = self, claim("google")

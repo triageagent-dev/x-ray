@@ -54,7 +54,8 @@ func TestNewAccessGrants_ParsesEveryForm(t *testing.T) {
 	assert.True(t, g.isAdmin("github:7", "x"))
 	oidc, err := NewAccessGrants("oidc:User-1", "oidc:admin-9", "")
 	require.NoError(t, err)
-	assert.True(t, oidc.allowsUser("oidc:user-1", "alice"))
+	assert.True(t, oidc.allowsUser("oidc:User-1", "alice"))
+	assert.False(t, oidc.allowsUser("oidc:user-1", "alice"), "an OIDC subject is compared exactly")
 	assert.True(t, oidc.isAdmin("oidc:admin-9", "root"))
 	nu, na := g.Counts()
 	assert.Equal(t, 3, nu)
@@ -152,6 +153,15 @@ func TestAccessGrants_NonASCIIGoogleAddressMatchesNothing(t *testing.T) {
 	assert.False(t, g.allowsUser("google:1", "\u212A@example.com"))
 	assert.False(t, g.isAdmin("google:1", "\u212A@example.com"))
 	assert.True(t, g.allowsUser("google:2", "k@example.com"))
+}
+
+func TestAccessGrants_OIDCSubjectIsCaseSensitive(t *testing.T) {
+	g, err := NewAccessGrants("OIDC:User-1", "oidc:Admin-9", "")
+	require.NoError(t, err)
+	assert.True(t, g.allowsUser("oidc:User-1", "alice"))
+	assert.False(t, g.allowsUser("oidc:user-1", "alice"))
+	assert.True(t, g.isAdmin("oidc:Admin-9", "root"))
+	assert.False(t, g.isAdmin("oidc:admin-9", "root"))
 }
 
 func TestAccessGrants_RequireProviders(t *testing.T) {

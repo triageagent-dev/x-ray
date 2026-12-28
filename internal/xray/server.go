@@ -252,7 +252,7 @@ func (s *Server) limitBody(next http.Handler) http.Handler {
 // (same-origin browser), Authorization: Bearer (MCP clients, and a UI served
 // from another origin), and the WebSocket subprotocol (that UI's /v1/voice
 // upgrade, which cannot set headers).
-// Auth is disabled entirely when no GitHub client ID is configured.
+// Auth is disabled entirely when no sign-in provider is configured (--dev).
 func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Auth not configured — allow everything through.

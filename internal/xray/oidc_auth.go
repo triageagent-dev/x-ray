@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -25,13 +26,16 @@ import (
 // OIDCOAuthConfig holds a generic OpenID Connect client. Issuer is the IdP
 // issuer URL; endpoints come from discovery. Group is required unless the
 // deployment passed --allow-any-user (empty Group). GroupsClaim defaults to
-// "groups".
+// "groups". Scopes are extra authorize scopes, space- or comma-separated;
+// the request always asks for openid profile email. groups is not requested
+// unless it is listed here: some issuers reject an unknown scope.
 type OIDCOAuthConfig struct {
 	Issuer       string
 	ClientID     string
 	ClientSecret string
 	Group        string
 	GroupsClaim  string
+	Scopes       string
 	PublicURL    string
 	// UICallbackOrigins allowlists origins a login may hand the session token
 	// to via ?ui= (see resolveUIOrigin). Empty disables the hand-off.
@@ -84,19 +88,34 @@ func (o *oidcAuth) pruneStates() {
 	}
 }
 
-func (o *oidcAuth) newState(uiOrigin string) string {
+func (o *oidcAuth) newState(uiOrigin string) (state, nonce, verifier string) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		panic("crypto/rand failed: " + err.Error())
 	}
-	state := hex.EncodeToString(b)
+	state = hex.EncodeToString(b)
 	if o.self != "" {
 		state = o.self + "_" + state
 	}
+	nonce = oidcRand()
+	verifier = oidcRand()
 	o.statesMu.Lock()
-	o.states[state] = loginState{expiresAt: time.Now().Add(10 * time.Minute), uiOrigin: uiOrigin}
+	o.states[state] = loginState{expiresAt: time.Now().Add(10 * time.Minute), uiOrigin: uiOrigin, nonce: nonce, verifier: verifier}
 	o.statesMu.Unlock()
-	return state
+	return state, nonce, verifier
+}
+
+func oidcRand() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func oidcPKCEChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func (o *oidcAuth) consumeState(state string) (loginState, bool) {
@@ -112,20 +131,38 @@ func (o *oidcAuth) consumeState(state string) (loginState, bool) {
 
 func (o *oidcAuth) callbackURL() string { return o.cfg.PublicURL + "/v1/auth/oidc/callback" }
 
+// oidcScope is the authorize scope list: openid profile email, plus any extra
+// scopes the deployment named. openid is required for an ID token.
+func oidcScope(extra string) string {
+	scopes := []string{"openid", "profile", "email"}
+	seen := map[string]bool{"openid": true, "profile": true, "email": true}
+	for _, s := range strings.Fields(strings.ReplaceAll(extra, ",", " ")) {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		scopes = append(scopes, s)
+	}
+	return strings.Join(scopes, " ")
+}
+
 func (o *oidcAuth) handleLogin(w http.ResponseWriter, r *http.Request) {
 	disc, err := o.discovery()
 	if err != nil {
 		http.Error(w, "OIDC discovery failed", http.StatusBadGateway)
 		return
 	}
-	state := o.newState(resolveUIOrigin(r.URL.Query().Get("ui"), o.cfg.UICallbackOrigins))
+	state, nonce, verifier := o.newState(resolveUIOrigin(r.URL.Query().Get("ui"), o.cfg.UICallbackOrigins))
 	setStateCookie(w, BasePath(o.cfg.PublicURL), state)
 	q := url.Values{
-		"client_id":     {o.cfg.ClientID},
-		"response_type": {"code"},
-		"redirect_uri":  {o.callbackURL()},
-		"scope":         {"openid profile email groups"},
-		"state":         {state},
+		"client_id":             {o.cfg.ClientID},
+		"response_type":         {"code"},
+		"redirect_uri":          {o.callbackURL()},
+		"scope":                 {oidcScope(o.cfg.Scopes)},
+		"state":                 {state},
+		"nonce":                 {nonce},
+		"code_challenge":        {oidcPKCEChallenge(verifier)},
+		"code_challenge_method": {"S256"},
 	}
 	http.Redirect(w, r, disc.AuthorizationEndpoint+"?"+q.Encode(), http.StatusFound)
 }
@@ -143,17 +180,17 @@ func (o *oidcAuth) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if !stateOK {
 		st, stateOK = claimElsewhere(o.self, o.claim, state)
 	}
-	if !stateOK {
+	if !stateOK || st.nonce == "" || st.verifier == "" {
 		http.Error(w, "invalid state", http.StatusBadRequest)
 		return
 	}
 
-	idToken, err := o.exchangeCode(code)
+	idToken, err := o.exchangeCode(code, st.verifier)
 	if err != nil {
 		http.Error(w, "token exchange failed", http.StatusBadGateway)
 		return
 	}
-	login, sub, err := o.identity(idToken)
+	login, sub, err := o.identity(idToken, st.nonce)
 	if err != nil || !grants.allowsUser("oidc:"+sub, login) {
 		http.Error(w, "this account may not sign in", http.StatusForbidden)
 		return
@@ -207,7 +244,7 @@ func (o *oidcAuth) discovery() (oidcDiscovery, error) {
 	return d, nil
 }
 
-func (o *oidcAuth) exchangeCode(code string) (string, error) {
+func (o *oidcAuth) exchangeCode(code, verifier string) (string, error) {
 	disc, err := o.discovery()
 	if err != nil {
 		return "", err
@@ -218,6 +255,7 @@ func (o *oidcAuth) exchangeCode(code string) (string, error) {
 		"code":          {code},
 		"redirect_uri":  {o.callbackURL()},
 		"grant_type":    {"authorization_code"},
+		"code_verifier": {verifier},
 	})
 	if err != nil {
 		return "", err
@@ -245,8 +283,10 @@ func (o *oidcAuth) exchangeCode(code string) (string, error) {
 }
 
 // identity verifies the ID token signature against the issuer JWKS and checks
-// issuer, audience, expiry, subject and, when configured, the required group.
-func (o *oidcAuth) identity(idToken string) (string, string, error) {
+// issuer, audience, expiry, nonce, azp, subject and, when configured, the
+// required group. nonce is the value sent on the authorize request; an empty
+// nonce skips that check, for tests that do not run a login.
+func (o *oidcAuth) identity(idToken, nonce string) (string, string, error) {
 	disc, err := o.discovery()
 	if err != nil {
 		return "", "", err
@@ -258,12 +298,21 @@ func (o *oidcAuth) identity(idToken string) (string, string, error) {
 	if err != nil || !tok.Valid {
 		return "", "", fmt.Errorf("id_token rejected")
 	}
+	if nonce != "" {
+		got, _ := claims["nonce"].(string)
+		if got != nonce {
+			return "", "", fmt.Errorf("id_token nonce mismatch")
+		}
+	}
+	if err := checkOIDCAzp(claims, o.cfg.ClientID); err != nil {
+		return "", "", err
+	}
 	sub, _ := claims["sub"].(string)
 	if sub == "" || !isASCII(sub) || strings.IndexFunc(sub, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return "", "", fmt.Errorf("id_token has no usable subject")
 	}
 	if o.cfg.Group != "" {
-		ok, err := claimHasGroup(claims[o.cfg.GroupsClaim], o.cfg.Group)
+		ok, err := claimHasGroup(oidcClaim(claims, o.cfg.GroupsClaim), o.cfg.Group)
 		if err != nil || !ok {
 			return "", "", fmt.Errorf("account is not in group %s", o.cfg.Group)
 		}
@@ -410,6 +459,47 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, error) {
 	}
 }
 
+// oidcClaim returns a top-level claim, or the value at a dotted path such as
+// realm_access.roles. A top-level claim whose name contains a dot wins.
+func oidcClaim(claims jwt.MapClaims, path string) any {
+	if path == "" {
+		return nil
+	}
+	if v, ok := claims[path]; ok {
+		return v
+	}
+	if !strings.Contains(path, ".") {
+		return nil
+	}
+	var cur any = claims
+	for _, part := range strings.Split(path, ".") {
+		if part == "" {
+			return nil
+		}
+		m, ok := asStringMap(cur)
+		if !ok {
+			return nil
+		}
+		v, exists := m[part]
+		if !exists {
+			return nil
+		}
+		cur = v
+	}
+	return cur
+}
+
+func asStringMap(v any) (map[string]any, bool) {
+	switch m := v.(type) {
+	case map[string]any:
+		return m, true
+	case jwt.MapClaims:
+		return map[string]any(m), true
+	default:
+		return nil, false
+	}
+}
+
 func claimHasGroup(v any, want string) (bool, error) {
 	switch g := v.(type) {
 	case string:
@@ -436,6 +526,44 @@ func claimHasGroup(v any, want string) (bool, error) {
 		return false, fmt.Errorf("groups claim missing")
 	default:
 		return false, fmt.Errorf("groups claim has the wrong type")
+	}
+}
+
+// checkOIDCAzp requires azp to name this client when aud has several values.
+// A present azp must name this client even with a single audience.
+func checkOIDCAzp(claims jwt.MapClaims, clientID string) error {
+	auds := oidcAudiences(claims["aud"])
+	azp, _ := claims["azp"].(string)
+	if len(auds) > 1 {
+		if azp != clientID {
+			return fmt.Errorf("id_token azp mismatch")
+		}
+		return nil
+	}
+	if azp != "" && azp != clientID {
+		return fmt.Errorf("id_token azp mismatch")
+	}
+	return nil
+}
+
+func oidcAudiences(v any) []string {
+	switch a := v.(type) {
+	case string:
+		return []string{a}
+	case []string:
+		return a
+	case []any:
+		out := make([]string, 0, len(a))
+		for _, item := range a {
+			s, ok := item.(string)
+			if !ok {
+				return nil
+			}
+			out = append(out, s)
+		}
+		return out
+	default:
+		return nil
 	}
 }
 

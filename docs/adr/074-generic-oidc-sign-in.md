@@ -20,17 +20,29 @@ ID, since `sub` is stable and the username and email can change.
   The discovery document's `issuer` must match `--oidc-issuer`.
 - **The ID token signature is verified against the issuer JWKS.** Unlike Google
   (ADR-063), a generic issuer is not a single trusted token endpoint we hard-code.
-  RS256/384/512 and ES256/384/512 are accepted. `iss`, `aud`, `exp` and `sub` are
-  checked; every check fails closed.
+  RS256/384/512 and ES256/384/512 are accepted. `iss`, `aud`, `exp`, `nonce` and
+  `sub` are checked; every check fails closed. When `aud` has several values,
+  `azp` must name this client. A present `azp` must name this client even with a
+  single audience.
+- **The login uses a nonce and PKCE.** The authorize request sends `nonce` and an
+  S256 `code_challenge`. The token request sends the `code_verifier`. The nonce
+  and verifier stay with the login state, including when another replica
+  completes the callback.
 - **The group is checked on the ID token.** `--oidc-groups-claim` names the claim
-  (default `groups`). The claim must be a string array or a single string; anything
-  else is a refusal. The authorize request asks for `openid profile email groups`.
+  (default `groups`). A dotted path such as `realm_access.roles` reads a nested
+  claim; a top-level claim whose name contains a dot wins. The value must be a
+  string array or a single string; anything else is a refusal. The authorize request
+  asks for `openid profile email`. Extra
+  scopes, including `groups`, come from `--oidc-scopes` (`OIDC_SCOPES`): some
+  issuers reject an unknown scope with `invalid_scope`. The IdP must still put the
+  group claim on the ID token.
 - Display name: `preferred_username`, else `email`, else `name`, else `sub`.
 - The startup rules of ADR-027 apply: an OIDC client without `--oidc-group` refuses
   to start unless `--allow-any-user`, and `--dev` cannot be combined with it.
   `--oidc-issuer` and `--oidc-client-secret` are required with the client id.
-- `--access-users` and `--access-admins` take `oidc:<sub>` (ADR-066). The IdP group
-  is the first gate; the lists, when set, are the second.
+- `--access-users` and `--access-admins` take `oidc:<sub>` (ADR-066). The subject
+  is compared exactly: an OIDC `sub` is case-sensitive. The IdP group is the first
+  gate; the lists, when set, are the second.
 - The OIDC client secret joins the inputs of the session key and the MCP signing
   seed (ADR-047, ADR-050). Empty inputs are skipped, so a deployment without OIDC
   derives the same keys as before and nobody is logged out.

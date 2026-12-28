@@ -655,6 +655,11 @@ type loginState struct {
 	// callback completes. Empty — the default — redirects to "/" on this host,
 	// which is the same-origin case where the cookie is the whole credential.
 	uiOrigin string
+	// nonce and verifier are set for an OIDC login: the ID token must carry the
+	// nonce, and the token request sends the PKCE verifier. Empty for the other
+	// providers.
+	nonce    string
+	verifier string
 }
 
 // claimElsewhere completes a sign-in this replica does not hold by asking the one
