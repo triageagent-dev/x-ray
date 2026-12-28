@@ -84,7 +84,7 @@ func pulled(t *testing.T, ref string, id *age.X25519Identity) (*engine.Snapshot,
 	if err != nil {
 		t.Fatal(err)
 	}
-	return engine.DecodeMapArtifact(bytes.NewReader(b), engine.MapLimits{MaxBytes: 1 << 20, MaxNodes: 100}, isoFP, id, false)
+	return engine.DecodeMapArtifact(bytes.NewReader(b), engine.MapLimits{MaxBytes: 1 << 20, MaxNodes: 100}, isoFP, engine.MapArtifactOptions{Identity: id})
 }
 
 func TestPushToARegistry_EmbeddedHereAsTheServerDoes(t *testing.T) {
@@ -197,6 +197,20 @@ func TestPushToARegistry_IsCheckedBeforeTheMapIsRead(t *testing.T) {
 	}
 	if _, err := pushTo(t, "-server", "http://127.0.0.1:1", "-tenant", "aa", "-to", host+"/aa/maps", broken); err == nil || !strings.Contains(err.Error(), "cannot reach the server") {
 		t.Errorf("a server that is away: %v", err)
+	}
+}
+
+// Without vectors nothing is compared, so a server whose embedder is down is no hindrance.
+func TestPushToARegistry_NoVectorsNeedNoModel(t *testing.T) {
+	host, _ := testRegistry(t)
+	for references, want := range map[bool]bool{false: true, true: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"maps": []any{}, "references": references})
+		}))
+		t.Cleanup(srv.Close)
+		if _, err := pushTo(t, "-server", srv.URL, "-tenant", "aa", "-to", host+"/aa/maps", "-no-embed", mapFile(t)); (err == nil) != want {
+			t.Errorf("references %v: %v", references, err)
+		}
 	}
 }
 

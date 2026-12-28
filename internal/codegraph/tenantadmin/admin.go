@@ -5,6 +5,7 @@
 package tenantadmin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,11 @@ type Hooks struct {
 	// Changed runs after any change, so the server can start or stop what a
 	// tenant needs (reading its memory directory).
 	Changed func()
+	// CheckMapSources returns the sources as they are stored, or says what is wrong.
+	// Nil leaves the tool out: the server takes no maps from a registry (ADR-074).
+	CheckMapSources func([]access.MapSource) ([]access.MapSource, error)
+	// MapKey is the public key that maps for the tenant are encrypted with, "" for none.
+	MapKey func(tenant string) string
 }
 
 // Handler serves the admin tools at whatever path it is mounted. A request
@@ -127,6 +133,55 @@ func Handler(svc *access.Service, h Hooks) http.Handler {
 		changed()
 		return text(map[string]any{"tenant": str(req, "tenant"), "flush_dir": str(req, "flush_dir")})
 	})
+
+	if h.CheckMapSources != nil {
+		s.AddTool(mcp.NewTool("tenant_set_map_sources",
+			mcp.WithDescription("Set the registry repositories a tenant's maps may come from. The list replaces the one before; an empty one allows none, and maps that are no longer allowed stop being served at once. An admin, or the tenant's agents where tenant_adds is true, then add maps with `xray graph push`."),
+			mcp.WithString("tenant", mcp.Description("The tenant key"), mcp.Required()),
+			mcp.WithArray("sources", mcp.Description("The sources"), mcp.Required(), mcp.Items(map[string]any{
+				"type": "object", "required": []string{"repository"}, "additionalProperties": false,
+				"properties": map[string]any{
+					"repository":  map[string]any{"type": "string", "description": "Host and path, e.g. ghcr.io/acme/maps. It allows that repository and those below it."},
+					"credential":  map[string]any{"type": "string", "description": "The login the server uses there: the name of a docker config in -map-credentials-dir without .json, or `workload` for the server's own cloud identity. Empty: no login."},
+					"encrypted":   map[string]any{"type": "boolean", "description": "Take only maps encrypted for this tenant. Use it where tenants share a repository."},
+					"tenant_adds": map[string]any{"type": "boolean", "description": "Let the tenant's agents add and remove maps. Otherwise only an admin does."},
+				},
+			})),
+		), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			key := str(req, "tenant")
+			raw, ok := req.GetArguments()["sources"].([]any)
+			if !ok {
+				return fail(fmt.Errorf("sources must be a list"))
+			}
+			b, err := json.Marshal(raw)
+			if err != nil {
+				return fail(err)
+			}
+			var in []access.MapSource
+			d := json.NewDecoder(bytes.NewReader(b))
+			d.DisallowUnknownFields() // a misspelt "encrypted" must not be taken for false
+			if err := d.Decode(&in); err != nil {
+				return fail(fmt.Errorf("sources: %w", err))
+			}
+			sources, err := h.CheckMapSources(in)
+			if err != nil {
+				return fail(err)
+			}
+			if err := svc.SetMapSources(ctx, key, sources); err != nil {
+				return fail(err)
+			}
+			changed()
+			out := map[string]any{"tenant": key, "map_sources": sources}
+			if h.MapKey != nil {
+				if k := h.MapKey(key); k != "" {
+					out["key"] = k
+				} else {
+					out["note"] = "this tenant has no key in -map-keys-dir, so it cannot have encrypted maps"
+				}
+			}
+			return text(out)
+		})
+	}
 
 	s.AddTool(mcp.NewTool("tenant_delete",
 		mcp.WithDescription("Delete a tenant: its grants and its memory map are removed. The Markdown files already written to its flush_dir are not touched. This cannot be undone; confirm must repeat the tenant key."),

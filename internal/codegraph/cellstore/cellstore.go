@@ -490,6 +490,9 @@ type tenantJSON struct {
 	Name      string    `json:"name,omitempty"`
 	FlushDir  string    `json:"flush_dir,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+
+	Life       string             `json:"life,omitempty"`
+	MapSources []access.MapSource `json:"map_sources,omitempty"`
 }
 
 // agentJSON has the fields of access.Agent (the stored form differs only in
@@ -541,7 +544,7 @@ func (a *Access) Tenants(ctx context.Context) ([]access.Tenant, error) {
 		if err := decode(c, &t); err != nil {
 			return nil, err
 		}
-		out = append(out, access.Tenant{Key: t.Key, Name: t.Name, FlushDir: t.FlushDir, CreatedAt: t.CreatedAt})
+		out = append(out, access.Tenant(t))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil
@@ -632,7 +635,35 @@ func (a *Access) PutAgentIf(ctx context.Context, g access.Agent, replace func(ac
 }
 
 func (a *Access) PutTenant(ctx context.Context, t access.Tenant) error {
-	return a.put(ctx, tenantCell(t.Key), "tenant", t.Key, tenantJSON{Key: t.Key, Name: t.Name, FlushDir: t.FlushDir, CreatedAt: t.CreatedAt})
+	return a.put(ctx, tenantCell(t.Key), "tenant", t.Key, tenantJSON(t))
+}
+
+// UpdateTenant changes the tenant's cell on the version it read (access.tenantUpdater).
+func (a *Access) UpdateTenant(ctx context.Context, key string, f func(*access.Tenant) error) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cell mcell.MemoryCell
+		if err := a.c.Get(ctx, client.ObjectKey{Namespace: a.ns, Name: tenantCell(key)}, &cell); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("no tenant %q", key)
+			}
+			return err
+		}
+		var j tenantJSON
+		if err := decode(cell, &j); err != nil {
+			return err
+		}
+		t := access.Tenant(j)
+		if err := f(&t); err != nil {
+			return err
+		}
+		b, err := json.Marshal(tenantJSON(t))
+		if err != nil {
+			return err
+		}
+		cell.Spec.Data = map[string]mcell.DataEntry{"record": {Bytes: b64(b), Mime: "application/json"}}
+		cell.Spec.UpdatedAt = now()
+		return a.c.Update(ctx, &cell)
+	})
 }
 
 func (a *Access) PutAgent(ctx context.Context, g access.Agent) error {

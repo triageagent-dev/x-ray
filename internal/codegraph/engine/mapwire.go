@@ -240,19 +240,35 @@ func (l MapLimits) ArtifactBytes(dims int) int64 {
 	return l.MaxBytes + packed
 }
 
+// MapArtifactOptions say what DecodeMapArtifact takes.
+type MapArtifactOptions struct {
+	// Identity opens an encrypted map, and only one encrypted for it (ErrMapKey).
+	Identity *age.X25519Identity
+	// MustEncrypt refuses a map that is not encrypted.
+	MustEncrypt bool
+	// OtherModel takes a map embedded for another model, without its vectors.
+	OtherModel bool
+}
+
+// maxDims bounds the vectors of another model, which are read past.
+const maxDims = 4096
+
 // DecodeMapArtifact reads the file a map has in a registry, which comes from
 // outside: what it can make the reader hold is bounded by lim. The snapshot has no
 // label and no path. fp is the setup of this server; vectors made with another one
 // are refused with ErrOtherModel. A map without vectors has an empty Cache.
-//
-// identity opens an encrypted map, and only one encrypted for it (ErrMapKey). With
-// mustEncrypt a map that is not encrypted is refused.
-func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, identity *age.X25519Identity, mustEncrypt bool) (*Snapshot, error) {
-	most := lim.MaxBytes
+func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, o MapArtifactOptions) (*Snapshot, error) {
+	// age gives nothing before it has read 64 KiB, so the room for vectors is there
+	// from the start and goes when the head says that there are none.
+	most := lim.ArtifactBytes(fp.Dims)
 	in := &io.LimitedReader{R: r, N: most + 1}
-	room := func() { // the head says that there are vectors
-		in.N += lim.ArtifactBytes(fp.Dims) - most
-		most = lim.ArtifactBytes(fp.Dims)
+	room := func(dims int) {
+		now := lim.MaxBytes
+		if dims > 0 {
+			now = lim.ArtifactBytes(dims)
+		}
+		in.N += now - most
+		most = now
 	}
 	br, encrypted, err := sniffEncrypted(in)
 	if err != nil {
@@ -260,20 +276,20 @@ func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, identity
 	}
 	var plain io.Reader = br
 	switch {
-	case encrypted && identity == nil:
+	case encrypted && o.Identity == nil:
 		return nil, fmt.Errorf("%w: there is none", ErrMapKey)
 	case encrypted:
-		if plain, err = age.Decrypt(br, identity); err != nil {
+		if plain, err = age.Decrypt(br, o.Identity); err != nil {
 			var other *age.NoIdentityMatchError
 			if errors.As(err, &other) {
 				return nil, ErrMapKey
 			}
 			return nil, fmt.Errorf("decrypt the map: %w", err)
 		}
-	case mustEncrypt:
+	case o.MustEncrypt:
 		return nil, errors.New("the map is not encrypted, and only encrypted ones are taken here")
 	}
-	s, err := decodeMap(plain, lim, mapArtifactVersion, fp, room)
+	s, err := decodeMap(plain, lim, mapArtifactVersion, fp, o.OtherModel, room)
 	if in.N <= 0 {
 		return nil, fmt.Errorf("%w: the file is over %s", ErrMapTooLarge, sizeText(most))
 	}
@@ -282,7 +298,7 @@ func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, identity
 
 // decodeMapUpload reads an upload into a snapshot with no label, vectors or path.
 func decodeMapUpload(r io.Reader, lim MapLimits) (*Snapshot, error) {
-	return decodeMap(r, lim, mapWireVersion, EmbedFingerprint{}, nil)
+	return decodeMap(r, lim, mapWireVersion, EmbedFingerprint{}, false, func(int) {})
 }
 
 // sizeText is n for an error message.
@@ -293,8 +309,9 @@ func sizeText(n int64) string {
 	return fmt.Sprintf("%d MiB", n>>20)
 }
 
-// decodeMap calls room when the head says that vectors follow, before it reads them.
-func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, room func()) (*Snapshot, error) {
+// decodeMap calls room when it has read the head, with the length of the vectors that
+// follow, 0 for none.
+func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, otherModel bool, room func(dims int)) (*Snapshot, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("not a map upload: %w", err)
@@ -306,7 +323,7 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, roo
 	sc.Buffer(make([]byte, 64<<10), maxWireRecord)
 
 	s := &Snapshot{Header: SnapshotHeader{Version: snapshotVersion}, Body: SnapshotBody{Files: map[string]parser.Result{}}}
-	line, rel, nodes, edges, vectors := 0, "", 0, 0, false
+	line, rel, nodes, edges, dims, keep := 0, "", 0, 0, 0, false
 	for sc.Scan() {
 		if lr.N <= 0 {
 			break
@@ -322,22 +339,25 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, roo
 			}
 			s.Header.Summary, s.Header.SummarySource, s.Header.Facts = rec.Summary, rec.SummarySource, rec.Facts
 			if rec.Model != nil && version == mapArtifactVersion {
-				if *rec.Model != fp {
+				keep = *rec.Model == fp
+				if !keep && (!otherModel || rec.Model.Dims < 1 || rec.Model.Dims > maxDims) {
 					return nil, fmt.Errorf("%w: %+v, this server has %+v", ErrOtherModel, *rec.Model, fp)
 				}
-				if err := rec.Vec.check(fp.Dims); err != nil {
+				dims = rec.Model.Dims
+				if err := rec.Vec.check(dims); err != nil {
 					return nil, fmt.Errorf("line %d: %w", line, err)
 				}
-				vectors = true
-				_, vecs := lim.vectorRoom(fp.Dims)
+				_, vecs := lim.vectorRoom(dims)
 				maxText += vecs
 				lr.N += vecs
-				room()
-				s.Header.Fingerprint, s.Header.SummaryVec = fp, rec.Vec
-				s.Body.Cache = map[string][]float32{}
+				if keep {
+					s.Header.Fingerprint, s.Header.SummaryVec = fp, rec.Vec
+					s.Body.Cache = map[string][]float32{}
+				}
 			} else if len(rec.Vec) > 0 {
 				return nil, fmt.Errorf("line %d: a vector in a map that names no model", line)
 			}
+			room(dims)
 			continue
 		}
 		switch {
@@ -363,11 +383,13 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, roo
 			if nodes++; nodes > lim.MaxNodes {
 				return nil, fmt.Errorf("%w: more than %d nodes", ErrMapTooLarge, lim.MaxNodes)
 			}
-			if vectors {
-				if err := rec.Vec.check(fp.Dims); err != nil {
+			if dims > 0 {
+				if err := rec.Vec.check(dims); err != nil {
 					return nil, fmt.Errorf("line %d: %w", line, err)
 				}
-				s.Body.Cache[index.NodeText(*rec.Node)] = rec.Vec
+				if keep {
+					s.Body.Cache[index.NodeText(*rec.Node)] = rec.Vec
+				}
 			} else if len(rec.Vec) > 0 {
 				return nil, fmt.Errorf("line %d: a vector in a map that names no model", line)
 			}
@@ -398,6 +420,6 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, roo
 		return nil, fmt.Errorf("the map has no nodes")
 	}
 	s.Header.Nodes, s.Header.Edges = nodes, edges
-	s.Header.NoEmbed = version == mapArtifactVersion && !vectors // an upload is embedded by the server
+	s.Header.NoEmbed = version == mapArtifactVersion && !keep // an upload is embedded by the server
 	return s, nil
 }

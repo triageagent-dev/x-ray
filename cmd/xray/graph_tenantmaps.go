@@ -173,8 +173,9 @@ func runPush(argv []string) error {
 	followSymlinks := fs.Bool("follow-symlinks", false, "descend into symlinked directories")
 	keyPath := snapshotKeyFlag(fs)
 	reg := registerRegistryPushFlags(fs)
+	refFlag := fs.String("ref", "", "give the server this map, which is in a registry already: registry/repository@sha256:..., as -to printed it")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: xray graph push -tenant <tenant> [-name docs] <folder | map.graph.gob.gz>\n       xray graph push -tenant <tenant> -list\n       xray graph push -tenant <tenant> -name docs -delete\n       xray graph push -to <registry/repository> [-tenant <tenant>] <folder | map.graph.gob.gz>")
+		fmt.Fprintln(fs.Output(), "usage: xray graph push -tenant <tenant> [-name docs] <folder | map.graph.gob.gz>\n       xray graph push -tenant <tenant> -list\n       xray graph push -tenant <tenant> -name docs -delete\n       xray graph push -to <registry/repository> [-tenant <tenant>] <folder | map.graph.gob.gz>\n       xray graph push -tenant <tenant> -name docs -ref <registry/repository@sha256:...>")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(argv)
@@ -224,6 +225,12 @@ func runPush(argv []string) error {
 	if *remove {
 		return pushRequest(http.MethodDelete, maps+"/"+*name, token, nil, pushTLS)
 	}
+	if *refFlag != "" {
+		if target != "" || *reg.to != "" || *tenant == "" {
+			return fmt.Errorf("-ref goes with -tenant and -name alone")
+		}
+		return putMapRef(maps, *name, token, *refFlag, pushTLS)
+	}
 	if target == "" || fs.NArg() > 1 {
 		fs.Usage()
 		return fmt.Errorf("give one folder or one .graph.gob.gz file")
@@ -235,9 +242,9 @@ func runPush(argv []string) error {
 	}
 	var toRegistry *registryPush
 	if *reg.to != "" {
-		var ask func() (*engine.MapModel, error)
+		var ask func() (*serverInfo, error)
 		if *tenant != "" {
-			ask = func() (*engine.MapModel, error) { return serverModel(maps, token, pushTLS) }
+			ask = func() (*serverInfo, error) { return askInfo(maps, token, pushTLS) }
 		}
 		if toRegistry, err = reg.prepare(context.Background(), *name, ask); err != nil {
 			return err
@@ -262,7 +269,14 @@ func runPush(argv []string) error {
 		snap.Header.SummaryVec = nil // that of the old summary
 	}
 	if toRegistry != nil {
-		return toRegistry.push(context.Background(), snap)
+		ref, err := toRegistry.push(context.Background(), snap)
+		if err != nil || !toRegistry.references {
+			return err
+		}
+		if err := putMapRef(maps, *name, token, ref, pushTLS); err != nil {
+			return fmt.Errorf("the map is in the registry, but the server did not take it: %w\nan admin can add it: xray graph push -server %s -tenant %s -name %s -ref %s", err, base, *tenant, *name, ref)
+		}
+		return nil
 	}
 	fmt.Fprintf(os.Stderr, "sending %d nodes from %d files as map %q of tenant %q\n", snap.Header.Nodes, len(snap.Body.Files), *name, *tenant)
 	pr, pw := io.Pipe()
