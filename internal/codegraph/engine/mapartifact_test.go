@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"filippo.io/age"
+	"github.com/rs/zerolog"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
@@ -58,7 +59,7 @@ func TestMapArtifact_KeepsVectorsAndNoPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(out.Body.Cache) != fmt.Sprint(in.Body.Cache) || fmt.Sprint(out.Header.SummaryVec) != fmt.Sprint(in.Header.SummaryVec) || out.Header.Fingerprint != artifactFP {
+	if fmt.Sprint(out.Body.Cache) != fmt.Sprint(in.Body.Cache) || fmt.Sprint(out.Header.SummaryVec) != fmt.Sprint(in.Header.SummaryVec) || out.Header.Fingerprint != artifactFP || out.Header.Nodes != 3 || out.Header.NoEmbed {
 		t.Fatalf("got %+v", out)
 	}
 
@@ -66,7 +67,7 @@ func TestMapArtifact_KeepsVectorsAndNoPath(t *testing.T) {
 	if err := EncodeMapArtifact(&b, in, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	if out, err = DecodeMapArtifact(&b, roomy, artifactFP, nil, false); err != nil || len(out.Body.Cache) != 0 || len(out.Body.Files) != 3 {
+	if out, err = DecodeMapArtifact(&b, roomy, artifactFP, nil, false); err != nil || len(out.Body.Cache) != 0 || len(out.Body.Files) != 3 || out.Header.Nodes != 3 || !out.Header.NoEmbed {
 		t.Fatalf("without vectors: %+v %v", out, err)
 	}
 
@@ -131,26 +132,32 @@ func TestMapArtifact_HostileInputIsRefusedAndBounded(t *testing.T) {
 	for i := range 2999 {
 		bomb = append(bomb, fmt.Sprintf(`{"file":"%d%s"}`, i, strings.Repeat("x", 900)))
 	}
+	files := []string{h}
+	for i := range lim.MaxNodes + 1 {
+		files = append(files, fmt.Sprintf(`{"file":"%d.md"}`, i))
+	}
 	for name, tc := range map[string]struct {
 		lines []string
 		want  error
 	}{
-		"an upload":                    {[]string{`{"v":1}`, file, node(good)}, nil},
-		"another model":                {[]string{head(otherFP, good), file, node(good)}, ErrOtherModel},
-		"no vector for the summary":    {[]string{head(artifactFP, `""`), file, node(good)}, nil},
-		"a node without a vector":      {[]string{h, file, `{"node":{"Kind":"Section","Name":"n","FilePath":"a.md"}}`}, nil},
-		"a vector and no model":        {[]string{`{"v":2}`, file, node(good)}, nil},
-		"a short vector":               {[]string{h, file, node(vec(1, 0, 0))}, nil},
-		"a long vector":                {[]string{h, file, node(vec(1, 0, 0, 0, 0))}, nil},
-		"a vector that is no numbers":  {[]string{h, file, node(`"AAA="`)}, nil},
-		"NaN":                          {[]string{h, file, node(vec(1, nan, 0, 0))}, nil},
-		"infinity":                     {[]string{h, file, node(vec(1, inf, 0, 0))}, nil},
-		"a zero vector":                {[]string{h, file, node(vec(0, 0, 0, 0))}, nil},
-		"numbers too large to compare": {[]string{h, file, node(vec(math.MaxFloat32, math.MaxFloat32, 0, 0))}, nil},
-		"a memory":                     {[]string{h, file, `{"node":{"Kind":"Memory","Name":"n"},"vec":` + good + `}`}, nil},
-		"too many nodes":               {[]string{h, file, node(good), node(good), node(good), node(good), node(good), node(good)}, ErrMapTooLarge},
-		"unpacks too far":              {bomb, ErrMapTooLarge},
-		"one line over the limit":      {[]string{h, file, strings.Repeat(" ", 2*maxWireRecord)}, ErrMapTooLarge},
+		"an upload":                       {[]string{`{"v":1}`, file, node(good)}, nil},
+		"files with nothing in them":      {files, ErrMapTooLarge},
+		"a summary's vector and no model": {[]string{`{"v":2,"vec":` + good + `}`, file, `{"node":{"Kind":"Section","Name":"n","FilePath":"a.md"}}`}, nil},
+		"another model":                   {[]string{head(otherFP, good), file, node(good)}, ErrOtherModel},
+		"no vector for the summary":       {[]string{head(artifactFP, `""`), file, node(good)}, nil},
+		"a node without a vector":         {[]string{h, file, `{"node":{"Kind":"Section","Name":"n","FilePath":"a.md"}}`}, nil},
+		"a vector and no model":           {[]string{`{"v":2}`, file, node(good)}, nil},
+		"a short vector":                  {[]string{h, file, node(vec(1, 0, 0))}, nil},
+		"a long vector":                   {[]string{h, file, node(vec(1, 0, 0, 0, 0))}, nil},
+		"a vector that is no numbers":     {[]string{h, file, node(`"AAA="`)}, nil},
+		"NaN":                             {[]string{h, file, node(vec(1, nan, 0, 0))}, nil},
+		"infinity":                        {[]string{h, file, node(vec(1, inf, 0, 0))}, nil},
+		"a zero vector":                   {[]string{h, file, node(vec(0, 0, 0, 0))}, nil},
+		"numbers too large to compare":    {[]string{h, file, node(vec(math.MaxFloat32, math.MaxFloat32, 0, 0))}, nil},
+		"a memory":                        {[]string{h, file, `{"node":{"Kind":"Memory","Name":"n"},"vec":` + good + `}`}, nil},
+		"too many nodes":                  {[]string{h, file, node(good), node(good), node(good), node(good), node(good), node(good)}, ErrMapTooLarge},
+		"unpacks too far":                 {bomb, ErrMapTooLarge},
+		"one line over the limit":         {[]string{h, file, strings.Repeat(" ", 2*maxWireRecord)}, ErrMapTooLarge},
 	} {
 		var b bytes.Buffer
 		w := gzip.NewWriter(&b)
@@ -222,5 +229,50 @@ func TestMapModel_TellsAnotherModelByItsVectors(t *testing.T) {
 	}
 	if err := m.Check(ctx, &stubEmbedder{dims: 32}); !errors.Is(err, ErrOtherModel) {
 		t.Errorf("other vectors: %v", err)
+	}
+}
+
+// The room for vectors is not there for the text of a map that has none.
+func TestMapArtifact_WithoutVectorsNoRoomForThem(t *testing.T) {
+	lim := MapLimits{MaxBytes: 64 << 10, MaxNodes: 5000}
+	fp := EmbedFingerprint{Model: "m", Dims: 768}
+	lines := []string{`{"v":2}`}
+	for i := range 2000 {
+		lines = append(lines, fmt.Sprintf(`{"file":"%d%s"}`, i, strings.Repeat("x", 900)))
+	}
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	_, _ = w.Write([]byte(strings.Join(lines, "\n")))
+	w.Close()
+	if _, err := DecodeMapArtifact(&b, lim, fp, nil, false); !errors.Is(err, ErrMapTooLarge) || strings.Contains(err.Error(), " 0 ") {
+		t.Fatal(err)
+	}
+}
+
+func TestMapArtifact_AnEmptyMapIsNotWritten(t *testing.T) {
+	if err := EncodeMapArtifact(io.Discard, vecMap(0, artifactFP), true, ""); err == nil {
+		t.Fatal("a map that no server reads was written")
+	}
+}
+
+func TestEmbedMap_ReplacesVectorsOfAnotherLength(t *testing.T) {
+	ctx, fp := context.Background(), EmbedFingerprint{Model: "m", Dims: 32}
+	in := vecMap(2, fp)
+	for text := range in.Body.Cache {
+		in.Body.Cache[text] = []float32{}
+		break
+	}
+	in.Header.SummaryVec = []float32{1}
+	if err := EmbedMap(ctx, in, fp, &stubEmbedder{dims: 32}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EncodeMapArtifact(io.Discard, in, true, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMapModel_WithoutAnEmbedder(t *testing.T) {
+	if _, err := NewRegistry(nil, artifactFP, 1, 0, false, zerolog.Nop()).MapModel(context.Background()); err == nil {
+		t.Fatal("no error")
 	}
 }

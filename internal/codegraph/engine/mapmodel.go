@@ -5,6 +5,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -29,6 +30,9 @@ type MapModel struct {
 // MapModel returns the server's own. The embedder keeps the vector, so asking
 // again costs nothing.
 func (r *Registry) MapModel(ctx context.Context) (*MapModel, error) {
+	if r.embedder == nil {
+		return nil, errors.New("this server has no embedder")
+	}
 	v, err := r.embedder.EmbedQuery(ctx, probeText)
 	if err != nil {
 		return nil, err
@@ -70,7 +74,7 @@ func EmbedMap(ctx context.Context, s *Snapshot, fp EmbedFingerprint, e index.Emb
 			return
 		}
 		cache[t] = s.Body.Cache[t]
-		if cache[t] == nil {
+		if len(cache[t]) != fp.Dims {
 			texts = append(texts, t)
 		}
 	}
@@ -86,7 +90,7 @@ func EmbedMap(ctx context.Context, s *Snapshot, fp EmbedFingerprint, e index.Emb
 	for i, t := range texts {
 		cache[t] = vecs[i]
 	}
-	if s.Header.SummaryVec == nil {
+	if len(s.Header.SummaryVec) != fp.Dims {
 		if s.Header.SummaryVec, err = e.EmbedQuery(ctx, s.Header.Summary); err != nil {
 			return err
 		}

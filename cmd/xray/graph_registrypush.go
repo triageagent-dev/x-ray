@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 
+	"filippo.io/age"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/google"
@@ -63,50 +64,74 @@ func serverModel(maps, token string, tlsCfg *tls.Config) (*engine.MapModel, erro
 	return v.Model, nil
 }
 
-// push embeds snap, unless told not to, and stores it. server is how the server
-// that will use the map embeds, nil when the flags have to say it.
-func (f registryPushFlags) push(ctx context.Context, mapName string, snap *engine.Snapshot, server *engine.MapModel) error {
-	tag, err := pushTag(*f.to, mapName)
+// registryPush is a push whose every condition has been checked.
+type registryPush struct {
+	name, endpoint, recipient string
+	tag                       name.Tag
+	login                     authn.Keychain
+	embedder                  index.Embedder // nil: no vectors
+	fp                        engine.EmbedFingerprint
+}
+
+// prepare checks all that can fail before the map is parsed and embedded, which may
+// take minutes. ask tells how the server that will use the map embeds; it is nil
+// when the flags have to say it.
+func (f registryPushFlags) prepare(ctx context.Context, mapName string, ask func() (*engine.MapModel, error)) (*registryPush, error) {
+	p := &registryPush{name: mapName, endpoint: *f.endpoint, recipient: strings.TrimSpace(*f.recipient), login: authn.NewMultiKeychain(authn.DefaultKeychain, google.Keychain)}
+	var err error
+	if p.tag, err = pushTag(*f.to, mapName); err != nil {
+		return nil, err
+	}
+	if p.recipient != "" {
+		if _, err := age.ParseX25519Recipient(p.recipient); err != nil {
+			return nil, fmt.Errorf("-recipient: %w", err)
+		}
+	}
+	if err := remote.CheckPushPermission(p.tag, p.login, remote.DefaultTransport); err != nil {
+		return nil, fmt.Errorf("%s takes no push from here (docker login?): %w", p.tag.Context(), err)
+	}
+	if *f.noEmbed {
+		return p, nil
+	}
+	p.fp = engine.EmbedFingerprint{Model: *f.model, Dims: *f.dims, MaxInputChars: *f.maxInputChars, MaxInputTokens: *f.maxInputTok}
+	var server *engine.MapModel
+	if ask != nil {
+		if server, err = ask(); err != nil {
+			return nil, err
+		}
+		p.fp = server.Fingerprint
+	}
+	emb, err := index.NewEmbedder(ctx, *f.endpoint, *f.model, p.fp.Dims, p.fp.MaxInputChars, newLogger("warn"))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// Embedding may take minutes; a registry that takes nothing is found out before.
-	login := authn.NewMultiKeychain(authn.DefaultKeychain, google.Keychain)
-	if err := remote.CheckPushPermission(tag, login, remote.DefaultTransport); err != nil {
-		return fmt.Errorf("%s takes no push from here (docker login?): %w", tag.Context(), err)
+	emb.SetMaxInputTokens(p.fp.MaxInputTokens)
+	p.embedder = emb
+	if server == nil {
+		fmt.Fprintf(os.Stderr, "not checked against a server: it must embed with %s, %d dimensions, at most %d characters and %d tokens (-tenant and -server check it)\n", p.fp.Model, p.fp.Dims, p.fp.MaxInputChars, p.fp.MaxInputTokens)
+		return p, nil
 	}
-	if !*f.noEmbed {
-		fp := engine.EmbedFingerprint{Model: *f.model, Dims: *f.dims, MaxInputChars: *f.maxInputChars, MaxInputTokens: *f.maxInputTok}
-		if server != nil {
-			fp = server.Fingerprint
-		}
-		emb, err := index.NewEmbedder(ctx, *f.endpoint, *f.model, fp.Dims, fp.MaxInputChars, newLogger("warn"))
-		if err != nil {
-			return err
-		}
-		emb.SetMaxInputTokens(fp.MaxInputTokens)
-		if server != nil {
-			if err := server.Check(ctx, emb); err != nil {
-				return err
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "not checked against a server: it must embed with %s, %d dimensions, at most %d characters and %d tokens (-tenant and -server check it)\n", fp.Model, fp.Dims, fp.MaxInputChars, fp.MaxInputTokens)
-		}
-		fmt.Fprintf(os.Stderr, "embedding %d nodes at %s\n", snap.Header.Nodes, *f.endpoint)
-		if err := engine.EmbedMap(ctx, snap, fp, emb); err != nil {
+	return p, server.Check(ctx, emb)
+}
+
+// push embeds snap when there is an embedder, and stores it.
+func (p *registryPush) push(ctx context.Context, snap *engine.Snapshot) error {
+	if p.embedder != nil {
+		fmt.Fprintf(os.Stderr, "embedding %d nodes at %s\n", snap.Header.Nodes, p.endpoint)
+		if err := engine.EmbedMap(ctx, snap, p.fp, p.embedder); err != nil {
 			return fmt.Errorf("embed the map: %w", err)
 		}
 	}
 	var file bytes.Buffer
-	if err := engine.EncodeMapArtifact(&file, snap, !*f.noEmbed, *f.recipient); err != nil {
+	if err := engine.EncodeMapArtifact(&file, snap, p.embedder != nil, p.recipient); err != nil {
 		return err
 	}
 	size := file.Len()
-	ref, err := mapregistry.Push(ctx, tag, file.Bytes(), remote.WithAuthFromKeychain(login))
+	ref, err := mapregistry.Push(ctx, p.tag, file.Bytes(), remote.WithAuthFromKeychain(p.login))
 	if err != nil {
 		return err
 	}
-	out, _ := json.MarshalIndent(map[string]any{"name": mapName, "ref": ref.String(), "bytes": size, "vectors": !*f.noEmbed, "encrypted": *f.recipient != ""}, "", "  ")
+	out, _ := json.MarshalIndent(map[string]any{"name": p.name, "ref": ref.String(), "bytes": size, "vectors": p.embedder != nil, "encrypted": p.recipient != ""}, "", "  ")
 	fmt.Println(string(out))
 	return nil
 }
@@ -117,12 +142,14 @@ func pushTag(to, mapName string) (name.Tag, error) {
 	if strings.Contains(to, "@") {
 		return name.Tag{}, fmt.Errorf("-to %s: a digest is made by the push; give a repository", to)
 	}
+	// As the library tells a registry from the first part of a repository; it takes
+	// Docker Hub when there is none.
+	if host, _, ok := strings.Cut(to, "/"); !ok || (host != "localhost" && !strings.ContainsAny(host, ".:")) {
+		return name.Tag{}, fmt.Errorf("-to %s names no registry; write it out, e.g. ghcr.io/acme/maps", to)
+	}
 	tag, err := name.NewTag(to, name.WithDefaultTag(mapName))
 	if err != nil {
 		return name.Tag{}, fmt.Errorf("-to: %w", err)
-	}
-	if !strings.Contains(to, tag.RegistryStr()) {
-		return name.Tag{}, fmt.Errorf("-to %s names no registry; write it out, e.g. ghcr.io/acme/maps", to)
 	}
 	return tag, nil
 }

@@ -58,9 +58,10 @@ of a `PUT` is the reference, at most 4 KB.
   are not used for a tenant's reference, also not after a refused call. Otherwise a tenant could read, through the
   server, what only the server may read. A source that should use the workload identity says so: `credential: workload`.
 - A refused call answers the same whether the repository is missing or closed.
-- Only HTTPS. Loopback and link-local addresses are refused when the connection is made, after the name is
-  resolved, also for a redirect. A login is sent to the source's host and to the token service that host names, and
-  not to a host it redirects to. Private addresses are allowed, since a registry may run in the cluster.
+- Only HTTPS, checked on every request, that to a token service included. The registry library takes plain HTTP by itself
+  for private addresses and for localhost. Loopback and link-local addresses are refused when the connection is made,
+  after the name is resolved, also for a redirect. A login is sent to the source's host and to the token
+  service that host names, and not to a host it redirects to. Private addresses are allowed, since a registry may run in the cluster.
 
 ### 4. A key for each tenant
 
@@ -87,10 +88,10 @@ The operator's own `graphRef` cells stay as they are (ADR-056): snapshot files, 
 
 The reader refuses, before it holds the data: more bytes than `-tenant-map-mb` and the vectors of
 `-tenant-map-nodes` nodes take (from the manifest, and again while reading), an unpacked size over 16 times
-`-tenant-map-mb` and those vectors, a line over 1 MiB, more than `-tenant-map-nodes` nodes or ten times
-as many edges, a digest that does not match, a node of kind `Memory`, a vector of the wrong length or with a number
-that is not finite. The map's label and the owner come from the reference's record, never from the file. It carries
-no path of the owner's machine.
+`-tenant-map-mb` and those vectors, a line over 1 MiB, more than `-tenant-map-nodes` nodes, as many files or ten
+times as many edges, a manifest over 1 MiB, a digest that does not match, a node of kind `Memory`,
+a vector of the wrong length or with a number that is not finite. The map's label and the owner come from the reference's
+record, never from the file. It carries no path of the owner's machine.
 
 ### 6. The model must be the server's
 

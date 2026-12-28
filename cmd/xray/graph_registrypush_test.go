@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"filippo.io/age"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 
@@ -79,7 +80,7 @@ func pulled(t *testing.T, ref string, id *age.X25519Identity) (*engine.Snapshot,
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := mapregistry.Pull(context.Background(), d, 1<<20)
+	b, err := mapregistry.Pull(context.Background(), d, 1<<20, authn.DefaultKeychain, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,9 +185,25 @@ func TestPushToARegistry_ANewSummaryGetsItsOwnVector(t *testing.T) {
 	}
 }
 
+// What is wrong with the command is said before the map is read, let alone embedded.
+func TestPushToARegistry_IsCheckedBeforeTheMapIsRead(t *testing.T) {
+	host, _ := testRegistry(t)
+	broken := filepath.Join(t.TempDir(), "broken.graph.gob.gz")
+	if err := os.WriteFile(broken, []byte("not a map"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pushTo(t, "-to", host+"/aa/maps", "-recipient", "age1wrong", broken); err == nil || !strings.Contains(err.Error(), "-recipient") {
+		t.Errorf("a wrong key: %v", err)
+	}
+	if _, err := pushTo(t, "-server", "http://127.0.0.1:1", "-tenant", "aa", "-to", host+"/aa/maps", broken); err == nil || !strings.Contains(err.Error(), "cannot reach the server") {
+		t.Errorf("a server that is away: %v", err)
+	}
+}
+
 func TestPushTag(t *testing.T) {
 	for to, want := range map[string]string{
 		"ghcr.io/acme/maps": "ghcr.io/acme/maps:docs", "ghcr.io/acme/maps:v3": "ghcr.io/acme/maps:v3", "localhost:5000/m": "localhost:5000/m:docs",
+		"docker.io/acme/maps": "index.docker.io/acme/maps:docs", "localhost/m": "localhost/m:docs", "acme/index.docker.io": "", "maps": "",
 		"acme/maps": "", "ghcr.io/acme/maps@sha256:" + strings.Repeat("a", 64): "", "": "", "ghcr.io/Acme": "",
 	} {
 		if got, err := pushTag(to, "docs"); (err != nil) != (want == "") || (err == nil && got.Name() != want) {

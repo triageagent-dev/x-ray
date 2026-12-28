@@ -151,12 +151,19 @@ func encodeMap(w io.Writer, s *Snapshot, version int, vectors bool) error {
 	}
 	// The label is the sender's; the server gives the map its own.
 	summary := strings.TrimPrefix(s.Header.Summary, s.Header.Label+": ")
+	nodes := 0
+	for _, res := range s.Body.Files {
+		nodes += len(res.Nodes)
+	}
 	head := mapRecord{V: version, Summary: summary, SummarySource: s.Header.SummarySource, Facts: s.Header.Facts}
 	if vectors {
 		head.Model, head.Vec = &s.Header.Fingerprint, s.Header.SummaryVec
 		if err := head.Vec.check(s.Header.Fingerprint.Dims); err != nil {
 			return fmt.Errorf("the summary: %w", err)
 		}
+	}
+	if nodes == 0 {
+		return errors.New("the map has no nodes")
 	}
 	if err := put(head); err != nil {
 		return err
@@ -241,8 +248,12 @@ func (l MapLimits) ArtifactBytes(dims int) int64 {
 // identity opens an encrypted map, and only one encrypted for it (ErrMapKey). With
 // mustEncrypt a map that is not encrypted is refused.
 func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, identity *age.X25519Identity, mustEncrypt bool) (*Snapshot, error) {
-	most := lim.ArtifactBytes(fp.Dims)
+	most := lim.MaxBytes
 	in := &io.LimitedReader{R: r, N: most + 1}
+	room := func() { // the head says that there are vectors
+		in.N += lim.ArtifactBytes(fp.Dims) - most
+		most = lim.ArtifactBytes(fp.Dims)
+	}
 	br, encrypted, err := sniffEncrypted(in)
 	if err != nil {
 		return nil, fmt.Errorf("not a map: %w", err)
@@ -262,29 +273,34 @@ func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, identity
 	case mustEncrypt:
 		return nil, errors.New("the map is not encrypted, and only encrypted ones are taken here")
 	}
-	s, err := decodeMap(plain, lim, mapArtifactVersion, fp)
+	s, err := decodeMap(plain, lim, mapArtifactVersion, fp, room)
 	if in.N <= 0 {
-		return nil, fmt.Errorf("%w: the file is over %d MiB", ErrMapTooLarge, most>>20)
+		return nil, fmt.Errorf("%w: the file is over %s", ErrMapTooLarge, sizeText(most))
 	}
 	return s, err
 }
 
 // decodeMapUpload reads an upload into a snapshot with no label, vectors or path.
 func decodeMapUpload(r io.Reader, lim MapLimits) (*Snapshot, error) {
-	return decodeMap(r, lim, mapWireVersion, EmbedFingerprint{})
+	return decodeMap(r, lim, mapWireVersion, EmbedFingerprint{}, nil)
 }
 
-func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint) (*Snapshot, error) {
+// sizeText is n for an error message.
+func sizeText(n int64) string {
+	if n < 1<<20 {
+		return fmt.Sprintf("%d KiB", (n+1023)>>10)
+	}
+	return fmt.Sprintf("%d MiB", n>>20)
+}
+
+// decodeMap calls room when the head says that vectors follow, before it reads them.
+func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint, room func()) (*Snapshot, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("not a map upload: %w", err)
 	}
 	defer gz.Close()
 	maxText := lim.MaxBytes * inflated
-	if version == mapArtifactVersion {
-		_, vecs := lim.vectorRoom(fp.Dims)
-		maxText += vecs
-	}
 	lr := &io.LimitedReader{R: gz, N: maxText + 1}
 	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 64<<10), maxWireRecord)
@@ -313,8 +329,14 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint) (*S
 					return nil, fmt.Errorf("line %d: %w", line, err)
 				}
 				vectors = true
+				_, vecs := lim.vectorRoom(fp.Dims)
+				maxText += vecs
+				lr.N += vecs
+				room()
 				s.Header.Fingerprint, s.Header.SummaryVec = fp, rec.Vec
 				s.Body.Cache = map[string][]float32{}
+			} else if len(rec.Vec) > 0 {
+				return nil, fmt.Errorf("line %d: a vector in a map that names no model", line)
 			}
 			continue
 		}
@@ -326,6 +348,10 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint) (*S
 			rel = rec.File
 			if _, dup := s.Body.Files[rel]; dup {
 				return nil, fmt.Errorf("line %d: file %.80q is listed twice", line, rel)
+			}
+			// A file costs memory also when nothing is in it.
+			if len(s.Body.Files) >= lim.MaxNodes {
+				return nil, fmt.Errorf("%w: more than %d files", ErrMapTooLarge, lim.MaxNodes)
 			}
 			s.Body.Files[rel] = parser.Result{}
 		case rel == "":
@@ -366,10 +392,12 @@ func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint) (*S
 		return nil, fmt.Errorf("after line %d: %w", line, err)
 	}
 	if lr.N <= 0 {
-		return nil, fmt.Errorf("%w: it unpacks to more than %d MiB", ErrMapTooLarge, maxText>>20)
+		return nil, fmt.Errorf("%w: it unpacks to more than %s", ErrMapTooLarge, sizeText(maxText))
 	}
 	if nodes == 0 {
 		return nil, fmt.Errorf("the map has no nodes")
 	}
+	s.Header.Nodes, s.Header.Edges = nodes, edges
+	s.Header.NoEmbed = version == mapArtifactVersion && !vectors // an upload is embedded by the server
 	return s, nil
 }

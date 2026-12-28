@@ -229,10 +229,22 @@ func runPush(argv []string) error {
 		return fmt.Errorf("give one folder or one .graph.gob.gz file")
 	}
 
-	var snap *engine.Snapshot
-	if fi, err := os.Stat(target); err != nil {
+	fi, err := os.Stat(target)
+	if err != nil {
 		return err
-	} else if fi.IsDir() {
+	}
+	var toRegistry *registryPush
+	if *reg.to != "" {
+		var ask func() (*engine.MapModel, error)
+		if *tenant != "" {
+			ask = func() (*engine.MapModel, error) { return serverModel(maps, token, pushTLS) }
+		}
+		if toRegistry, err = reg.prepare(context.Background(), *name, ask); err != nil {
+			return err
+		}
+	}
+	var snap *engine.Snapshot
+	if fi.IsDir() {
 		if snap, err = buildPushMap(context.Background(), *name, target, *followSymlinks); err != nil {
 			return err
 		}
@@ -249,14 +261,8 @@ func runPush(argv []string) error {
 		snap.Header.Summary, snap.Header.SummarySource = *summary, "explicit"
 		snap.Header.SummaryVec = nil // that of the old summary
 	}
-	if *reg.to != "" {
-		var model *engine.MapModel
-		if *tenant != "" && !*reg.noEmbed {
-			if model, err = serverModel(maps, token, pushTLS); err != nil {
-				return err
-			}
-		}
-		return reg.push(context.Background(), *name, snap, model)
+	if toRegistry != nil {
+		return toRegistry.push(context.Background(), snap)
 	}
 	fmt.Fprintf(os.Stderr, "sending %d nodes from %d files as map %q of tenant %q\n", snap.Header.Nodes, len(snap.Body.Files), *name, *tenant)
 	pr, pw := io.Pipe()
