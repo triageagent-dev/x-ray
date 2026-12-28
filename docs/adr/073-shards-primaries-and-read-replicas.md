@@ -3,7 +3,7 @@
 **Status:** Implemented, behind `serve-snapshots -shards` and the chart's `shards.enabled`: leases, shard map, leader and
 replicas (`internal/shard`), notes followed and written with confirmation (`internal/codegraph/cellstore`), requests and pages
 passed on (`cmd/xray/graph_shards.go`, `graph_shardpages.go`) and limits (`internal/codegraph/limits`). Tested on a cluster (below).
-Section 8, maps from OCI, is not built. The protocol is modelled in `docs/tla/Shard.tla`.
+Section 8, maps from OCI, is not built; [ADR-074](074-tenant-maps-from-a-registry.md) proposes how. The protocol is modelled in `docs/tla/Shard.tla`.
 
 ## Context
 
@@ -177,8 +177,8 @@ that restarted three times in ten minutes.
 ### 8. Maps
 
 The server embeds no map. A person builds one locally, vectors included, and pushes it to an OCI registry; a cell
-names it by digest. This replaces the uploads of ADR-072. Which registries a tenant may name, and with which key, has
-its own record, and until that exists no tenant can name one: a reference is an address to call and
+names it by digest. This replaces the uploads of ADR-072. Which registries a tenant may name, and with which key, is
+the subject of [ADR-074](074-tenant-maps-from-a-registry.md), and until that is built no tenant can name one: a reference is an address to call and
 a file to unpack, so it needs an allowed list and the size limits of uploads. Here it only matters that a tenant's
 maps load where its shard lives.
 
