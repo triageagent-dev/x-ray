@@ -14,7 +14,6 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 )
 
 // summaryFlag collects repeated `-summary label=text` occurrences into a
@@ -54,11 +53,7 @@ func runSnapshot(argv []string) error {
 	fs := flag.NewFlagSet("snapshot", flag.ExitOnError)
 	repos := fs.String("repo", ".", "comma-separated repo paths (label=path or path); each becomes one snapshot")
 	snapDir := fs.String("snapshot-dir", ".xray-cache", "directory to write <label>.graph.gob.gz snapshots into")
-	endpoint := fs.String("embedding-endpoint", "http://localhost:8090", "OpenAI-compatible /v1/embeddings endpoint (llama.cpp)")
-	model := fs.String("embedding-model", "nomic", "embedding model name")
-	dims := fs.Int("embedding-dims", 256, "embedding output dimensions (Matryoshka truncation)")
-	maxInputChars := fs.Int("embedding-max-input-chars", 8192, "hard char cap on a node's text before embedding")
-	maxInputTokens := fs.Int("embedding-max-input-tokens", 0, "the model's input window in tokens (0 = unknown); an input over it is cut to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp POST /tokenize). nomic-embed-text-v2-moe reads 512.")
+	embed := registerEmbedFlags(fs)
 	followSymlinks := fs.Bool("follow-symlinks", false, "descend into symlinked directories (default off — a repo with a symlink into a large tree, or into its own parent, would otherwise quietly balloon or hang every future build)")
 	logLevel := fs.String("log-level", "info", "debug|info|warn|error")
 	noSeed := fs.Bool("no-seed", false, "embed every node, ignoring the vectors an existing <snapshot-dir>/<label>.graph.gob.gz already holds")
@@ -76,12 +71,10 @@ func runSnapshot(argv []string) error {
 	if err != nil {
 		return err
 	}
-	embedder, err := index.NewEmbedder(ctx, *endpoint, *model, *dims, *maxInputChars, logger)
+	embedder, fp, err := embed.open(ctx, logger)
 	if err != nil {
-		return fmt.Errorf("embedder: %w", err)
+		return err
 	}
-	embedder.SetMaxInputTokens(*maxInputTokens)
-	fp := engine.EmbedFingerprint{Model: *model, Dims: *dims, MaxInputChars: *maxInputChars, MaxInputTokens: *maxInputTokens}
 
 	for _, spec := range strings.Split(*repos, ",") {
 		spec = strings.TrimSpace(spec)
