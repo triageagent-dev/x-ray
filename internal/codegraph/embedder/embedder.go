@@ -44,6 +44,28 @@ type Embedder struct {
 	cache         map[string][]float32
 	cacheHits     atomic.Int64
 	embedCalls    atomic.Int64
+	waiting       atomic.Int64 // calls somebody waits for (Background)
+}
+
+type backgroundKey struct{}
+
+// Background marks work nobody waits for, a whole map: its texts go to the embedder one
+// at a time, and each lets the calls that somebody waits for go first. A search then
+// waits for one text of a map at most, not for all that are in line.
+func Background(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundKey{}, true)
+}
+
+func isBackground(ctx context.Context) bool { return ctx.Value(backgroundKey{}) != nil }
+
+// stepAside bounds how long one text waits for others, so that a map is finished also
+// on a server that is never idle.
+const stepAside = time.Second
+
+func (e *Embedder) letOthersGo(ctx context.Context) {
+	for end := time.Now().Add(stepAside); e.waiting.Load() > 0 && ctx.Err() == nil && time.Now().Before(end); {
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // NewEmbedder creates an Embedder against an OpenAI-compatible endpoint.
@@ -115,7 +137,11 @@ func (e *Embedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32,
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sem := make(chan struct{}, embedBatchConcurrency)
+	atOnce := embedBatchConcurrency
+	if isBackground(ctx) {
+		atOnce = 1
+	}
+	sem := make(chan struct{}, atOnce)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var firstErr error
@@ -205,6 +231,13 @@ func (e *Embedder) embed(ctx context.Context, text, taskType string) ([]float32,
 		e.cacheHits.Add(1)
 		e.logger.Trace().Str("text", truncate(text, 80)).Str("task", strings.ToLower(taskType)).Msg("embed cache hit")
 		return cached, nil
+	}
+
+	if isBackground(ctx) {
+		e.letOthersGo(ctx)
+	} else {
+		e.waiting.Add(1)
+		defer e.waiting.Add(-1)
 	}
 
 	// The token window applies to what is sent only: the cache key stays the

@@ -177,6 +177,18 @@ llama.cpp embedder args — a plain list driven entirely from
 - --host
 - 127.0.0.1
 {{- end }}
+{{- /* As many threads as the CPU limit. By itself llama.cpp takes one for every second core of the node, and is throttled under a smaller limit: seconds for a text instead of a tenth. */}}
+{{- $cpu := toString (((.Values.embedding.sidecar.resources | default dict).limits | default dict).cpu | default "") }}
+{{- if and $cpu (not (has "--threads" .Values.embedding.sidecar.args)) }}
+{{- $n := 1 }}
+{{- if hasSuffix "m" $cpu }}{{ $n = max 1 (ceil (divf (float64 (trimSuffix "m" $cpu)) 1000.0) | int) }}{{ else }}{{ $n = max 1 (ceil (float64 $cpu) | int) }}{{ end }}
+- --threads
+- {{ $n | quote }}
+{{- if not (has "--threads-batch" .Values.embedding.sidecar.args) }}
+- --threads-batch
+- {{ $n | quote }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{/* The embedder's probe. With podOnly it does not answer the kubelet, so the probe runs inside the container. */}}

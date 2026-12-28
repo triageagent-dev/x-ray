@@ -19,6 +19,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/embedder"
 )
 
 // OwnedMapPrefix starts the label of every map a tenant owns.
@@ -469,6 +471,7 @@ const ownedBatch = 256
 // EmbedOwnedMaps gives every owned map the vectors it lacks and stores each once
 // it is complete. The maps take turns.
 func (r *Registry) EmbedOwnedMaps(ctx context.Context) {
+	ctx = embedder.Background(ctx)
 	r.mu.RLock()
 	var todo []*projectEntry
 	for _, e := range r.entries {
