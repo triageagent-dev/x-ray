@@ -1,5 +1,7 @@
 # X-Ray Memory Search Review & Optimization Recommendations (X-Ray + Core)
 
+> A review of 2026-10-27, kept as it was written. Files have moved or gone since, so its links and line numbers are not current; the code and `docs/adr/` are.
+
 ## 1. Architecture Overview & Feature Drift Between Repos
 
 Across `x-ray` and `core`, there are **two hybrid search families** sharing the ADR-030 lineage:

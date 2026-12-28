@@ -88,8 +88,8 @@ sees updates.
 - `system_configuration` has no owner and is never surfaced, so it is published nowhere.
 
 Content isolation is preserved: a private note's body travels only down its
-owner's channel. Tests: `TestHub_PublishChangeTo_OwnerOnly`,
-`TestHub_PublishChangeTo_EmptyHashBroadcasts`, `TestMemoryStore_PrivateNoteOwnerScoped`.
+owner's channel. Tests: `TestHub_PublishChangeTo_OwnerOnly` (removed since),
+`TestHub_PublishChangeTo_EmptyHashBroadcasts` (removed since), `TestMemoryStore_PrivateNoteOwnerScoped`.
 
 ### 2. The `agent_note` UI alias is removed; the UI uses `kind=note`
 

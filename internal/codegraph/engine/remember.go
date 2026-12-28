@@ -54,8 +54,8 @@ type Forgotten = mcpserver.Forgotten
 const memoryKind = "Memory"
 
 // memorySummary is the router description a memory map is created with. It is
-// explicit rather than derived from stats so a bare "what did we decide last
-// time" routes here without the caller naming the map.
+// explicit rather than derived from stats, so that the map can be told from others in
+// a list and is found by meaning where it is the only one (Resolve).
 func memorySummary(label string) string {
 	return label + " — memory: notes an agent chose to remember across sessions (what was asked, answered, decided)"
 }

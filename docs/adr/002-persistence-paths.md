@@ -122,7 +122,7 @@ replica-safe via the `system_configuration` CR status HMAC (ADR-047) — they ar
 note in-memory, to delete the orphaned source-note CR.~~ **Fixed 2026-06-14**:
 `defPromoteNote` now calls `go syncer.Remove(noteID, namespace)` after
 `memory.Delete(noteID)` (mirroring `defDeleteMemory`), so promoting a note no
-longer leaves its original CR behind. Test: `TestPromoteNote_DeletesSourceNote`.
+longer leaves its original CR behind. Test: `TestPromoteNote_DeletesSourceNote` (removed since).
 
 ## Revision history
 

@@ -1,5 +1,7 @@
 # Post-Refactor Review: `x-ray` (`feat/memory-library`) & `core` (`refactor/store-cells`)
 
+> A review of 2026-10-27, kept as it was written. Files have moved or gone since, so its links and line numbers are not current; the code and `docs/adr/` are.
+
 ## 1. Executive Summary
 
 Both repositories underwent a major unification and search-quality overhaul:
