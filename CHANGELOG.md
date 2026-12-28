@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.24.1] - 2026-12-28
+
 ### Fixed
 - A search no longer waits while the server embeds a tenant's map. The map sent 24 texts at once to the embedder and a search stood in line behind them; now it sends one at a time, and searches go first (`TestBackground_ASearchDoesNotWaitForAMap`).
 - Replicas that started together on an empty `-store cells` each showed a first admin token, and only one of them worked. One replica makes it and shows it (`TestAccess_ReplicasThatStartTogetherMakeOneAdmin`).
