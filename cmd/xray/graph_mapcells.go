@@ -12,11 +12,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 
 	"github.com/rs/zerolog"
 	"k8s.io/apimachinery/pkg/labels"
@@ -144,5 +144,3 @@ func (m *mapCells) run(ctx context.Context, every time.Duration) {
 		}
 	}
 }
-
-var _ = fmt.Sprintf

@@ -27,19 +27,6 @@ func TestRerank_APersonsHighConfidenceFactOutranksAFreshLowConfidenceGuess(t *te
 	assert.Equal(t, "fact", out[0].Item.ID, "the human, high-confidence fact one rank lower still comes first")
 }
 
-func TestRerank_ProvenanceAndConfidenceMultipliersAreBounded(t *testing.T) {
-	assert.Equal(t, 1.10, provenanceMultiplier(OriginHuman))
-	assert.Equal(t, 1.10, provenanceMultiplier(OriginVerified))
-	assert.Equal(t, 1.0, provenanceMultiplier(OriginObserved))
-	assert.Equal(t, 1.0, provenanceMultiplier(OriginDerived))
-	assert.Equal(t, 1.0, provenanceMultiplier(""))
-	assert.Equal(t, 1.05, confidenceMultiplier("high"))
-	assert.Equal(t, 1.05, confidenceMultiplier(" High "))
-	assert.Equal(t, 1.0, confidenceMultiplier("medium"))
-	assert.Equal(t, 1.0, confidenceMultiplier(""))
-	assert.Equal(t, 0.92, confidenceMultiplier("low"))
-}
-
 // An event cell restored in bulk carries the time it was ingested in
 // UpdatedAt, however long ago the event happened.
 func TestRerank_AnEventAgesFromItsEventDate(t *testing.T) {

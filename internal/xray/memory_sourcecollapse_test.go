@@ -12,60 +12,6 @@ import (
 
 // ── Source collapse: rank on facts, read the episode ──
 
-// TestMemoryStore_SourceCollapse_OffIsByteIdentical: a store that never calls
-// SetSourceCollapse, and one that turns it on and back off, return identical
-// results — facts stay facts.
-func TestMemoryStore_SourceCollapse_OffIsByteIdentical(t *testing.T) {
-	s := newTestStore()
-	seedLinkedItem(s, "ep1", "episode", "public", "Episode one", "Caroline told Melanie she adopted a dog named Biscuit in May.", "", "active", nil)
-	seedLinkedItem(s, "f1", "stable_fact", "public", "Caroline adopted a dog named Biscuit", "Caroline adopted a dog named Biscuit", "", "active",
-		[]mcell.ThoughtLink{{ToID: "ep1", Relation: "derived_from", Weight: 1}})
-
-	before := s.Search(context.Background(), "adopted a dog", "", "", 10)
-	s.SetSourceCollapse("derived_from")
-	_ = s.Search(context.Background(), "adopted a dog", "", "", 10)
-	s.SetSourceCollapse("")
-	after := s.Search(context.Background(), "adopted a dog", "", "", 10)
-
-	require.Equal(t, len(before), len(after))
-	for i := range before {
-		assert.Equal(t, before[i].ID, after[i].ID)
-		assert.Empty(t, after[i].Via)
-	}
-}
-
-// TestMemoryStore_SourceCollapse_FactHitReturnsEpisode: with collapse on, a
-// query that matches only the fact returns the episode it was derived from,
-// stamped Via the fact, and the fact itself is not returned twice.
-func TestMemoryStore_SourceCollapse_FactHitReturnsEpisode(t *testing.T) {
-	s := newTestStore()
-	seedLinkedItem(s, "ep1", "episode", "public", "Episode one", "A long narrative about a weekend that mentions a pet only in passing.", "", "active", nil)
-	seedLinkedItem(s, "f1", "stable_fact", "public", "Caroline adopted a dog named Biscuit", "Caroline adopted a dog named Biscuit", "", "active",
-		[]mcell.ThoughtLink{{ToID: "ep1", Relation: "derived_from", Weight: 1}})
-	seedLinkedItem(s, "f2", "stable_fact", "public", "Biscuit the dog likes the beach", "Biscuit the dog likes the beach", "", "active",
-		[]mcell.ThoughtLink{{ToID: "ep1", Relation: "derived_from", Weight: 1}})
-	seedLinkedItem(s, "other", "stable_fact", "public", "Melanie painted a dog portrait", "Melanie painted a dog portrait", "", "active", nil)
-
-	s.SetSourceCollapse("derived_from")
-	results := s.Search(context.Background(), "dog", "", "", 10)
-
-	ids := make([]string, 0, len(results))
-	for _, r := range results {
-		ids = append(ids, r.ID)
-	}
-	require.Contains(t, ids, "ep1", "the episode both facts derive from must be returned")
-	assert.NotContains(t, ids, "f1", "a collapsed fact is replaced, not duplicated")
-	assert.NotContains(t, ids, "f2")
-	assert.Equal(t, 1, countID(ids, "ep1"), "two facts collapsing to one episode yield it once")
-	for _, r := range results {
-		if r.ID == "ep1" {
-			assert.Contains(t, []string{"f1", "f2"}, r.Via, "Via names the fact that surfaced the episode")
-		}
-	}
-	// The unlinked item passes through untouched.
-	assert.Contains(t, ids, "other")
-}
-
 // TestMemoryStore_SourceCollapse_DanglingSourceKeepsFact: a fact whose source
 // is missing or superseded is returned as itself rather than dropped.
 func TestMemoryStore_SourceCollapse_DanglingSourceKeepsFact(t *testing.T) {

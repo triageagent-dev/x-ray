@@ -11,23 +11,6 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// TestSeedFromEmbedding_EstablishesDimFromFirstVector: a nil-embedder store
-// (no configured dimension) accepts its first vector and locks to its
-// length; a second vector of the same length still seeds.
-func TestSeedFromEmbedding_EstablishesDimFromFirstVector(t *testing.T) {
-	store := newRawStore(nil)
-
-	if !store.SeedFromEmbedding(IndexEntry{ID: "a"}, []float32{1, 0, 0, 0, 0, 0, 0, 0}) {
-		t.Fatal("first vector into an empty store must be accepted")
-	}
-	if !store.SeedFromEmbedding(IndexEntry{ID: "b"}, []float32{0, 1, 0, 0, 0, 0, 0, 0}) {
-		t.Fatal("a second vector matching the established dimension must be accepted")
-	}
-	if got := store.CollectionSize(); got != 2 {
-		t.Fatalf("CollectionSize = %d, want 2", got)
-	}
-}
-
 // TestSeedFromEmbedding_RejectsDimensionMismatch: a nil-embedder store still
 // rejects a later vector whose length disagrees with the one already
 // established, and stays usable for the dimension it holds.

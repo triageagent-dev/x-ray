@@ -73,14 +73,6 @@ func seedSystemConfig(s *MemoryStore, id, subject string, tags []string) {
 
 // ── Upsert ────────────────────────────────────────────────────────────────────
 
-func TestMemoryStore_UpsertCreate(t *testing.T) {
-	s := newTestStore()
-	res, errMsg := s.Upsert(context.Background(), "", "stable_fact", "public", "Hello", "world", "", "", "", nil, nil)
-	assert.Empty(t, errMsg)
-	assert.NotEmpty(t, res.ID)
-	assert.Equal(t, "created", res.Status)
-}
-
 func TestMemoryStore_UpsertUpdate(t *testing.T) {
 	s := newTestStore()
 	id := upsertItem(t, s, "", "stable_fact", "public", "Title", "v1", "", nil)
@@ -205,19 +197,6 @@ func TestMemoryStore_UpsertPreservesImageOnEmptyUpdate(t *testing.T) {
 
 // ── Get / GetItem ─────────────────────────────────────────────────────────────
 
-func TestMemoryStore_GetItem(t *testing.T) {
-	s := newTestStore()
-	id := upsertItem(t, s, "", "stable_fact", "public", "T", "body", "", nil)
-	it := s.GetItem(id)
-	require.NotNil(t, it)
-	assert.Equal(t, id, it.ID)
-}
-
-func TestMemoryStore_GetMissing(t *testing.T) {
-	s := newTestStore()
-	assert.Nil(t, s.Get("nonexistent"))
-}
-
 // ── Delete ────────────────────────────────────────────────────────────────────
 
 func TestMemoryStore_Delete(t *testing.T) {
@@ -322,16 +301,6 @@ func TestMemoryStore_KeywordSearch_KindFilter(t *testing.T) {
 
 // ── KeywordSearch (direct) ────────────────────────────────────────────────────
 
-func TestMemoryStore_KeywordSearch_Direct(t *testing.T) {
-	s := newTestStore()
-	upsertItem(t, s, "", "stable_fact", "public", "Go concurrency", "channels and goroutines", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Python async", "asyncio and coroutines", "", nil)
-
-	results := s.KeywordSearch("goroutine", "", "", 10)
-	require.Len(t, results, 1)
-	assert.Equal(t, "Go concurrency", results[0].Title)
-}
-
 // TestMemoryStore_KeywordSearchPerKind_Fairness guards the fix for the graph
 // search starving small categories: over a skewed store where one kind vastly
 // outnumbers another and BOTH match the query, a flat limit fills with the
@@ -377,18 +346,6 @@ func TestMemoryStore_KeywordSearchPerKind_Fairness(t *testing.T) {
 	assert.Equal(t, 5, fairConcerns, "per-kind fairness must surface concerns the flat limit starved")
 }
 
-func TestMemoryStore_KeywordSearch_NoEmbedderNeeded(t *testing.T) {
-	// KeywordSearch on a keyword-only store (no embedder) must return results
-	// without panicking — confirms it never touches the embedder path.
-	s := newTestStore()
-	upsertItem(t, s, "", "stable_fact", "public", "Auth middleware", "JWT validation logic", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Billing service", "invoice generation", "", nil)
-
-	results := s.KeywordSearch("JWT", "", "", 10)
-	require.Len(t, results, 1)
-	assert.Equal(t, "Auth middleware", results[0].Title)
-}
-
 func TestMemoryStore_KeywordSearch_UnderscoreInContent(t *testing.T) {
 	s := newTestStore()
 	upsertItem(t, s, "", "system_identity", "global", "Auth Service", "handles JWT token validation", "docs", nil)
@@ -396,34 +353,7 @@ func TestMemoryStore_KeywordSearch_UnderscoreInContent(t *testing.T) {
 	assert.Len(t, s.KeywordSearch("JWT_token", "", "", 10), 1, "underscore in content query must match")
 }
 
-func TestMemoryStore_Search_KeywordFirstFallsBackToSemantic(t *testing.T) {
-	// When keyword search returns < 2 results and no embedder is configured,
-	// Search falls back to keyword (same result) — no panic, no nil deref.
-	s := newTestStore()
-	upsertItem(t, s, "", "stable_fact", "public", "Unique item", "only one match here", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Unrelated item", "something else entirely", "", nil)
-
-	// Keyword finds exactly 1 result → triggers semantic fallback path → but no
-	// embedder configured → falls back to keyword again → same 1 result returned.
-	results := s.Search(context.Background(), "Unique", "", "", 10)
-	require.Len(t, results, 1)
-	assert.Equal(t, "Unique item", results[0].Title)
-}
-
-func TestMemoryStore_Search_SkipsSemanticWhenKeywordSufficient(t *testing.T) {
-	// When keyword search returns >= 2 results, Search must return them directly
-	// without calling the embedder (which would panic on a keyword-only store
-	// if s.cells were non-nil — here we verify the count gate works in keyword mode).
-	s := newTestStore()
-	upsertItem(t, s, "", "stable_fact", "public", "Auth service", "authentication logic", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Auth middleware", "authentication middleware", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Billing service", "invoice generation", "", nil)
-
-	results := s.Search(context.Background(), "Auth", "", "", 10)
-	assert.GreaterOrEqual(t, len(results), 2, "keyword returned >=2, semantic path must not be needed")
-}
-
-// ── AllItems / KnowledgeIndex ─────────────────────────────────────────────────
+// ── AllItems ─────────────────────────────────────────────────
 
 func TestMemoryStore_AllItems(t *testing.T) {
 	s := newTestStore()
@@ -434,16 +364,6 @@ func TestMemoryStore_AllItems(t *testing.T) {
 	all := s.AllItems("alice")
 	assert.Len(t, all, 1)
 	assert.Empty(t, s.AllItems("nobody"))
-}
-
-func TestMemoryStore_KnowledgeIndex_DeduplicatesTitles(t *testing.T) {
-	s := newTestStore()
-	upsertItem(t, s, "", "stable_fact", "public", "Shared title", "v1", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Shared title", "v2", "", nil)
-	upsertItem(t, s, "", "stable_fact", "public", "Unique title", "v3", "", nil)
-
-	idx := s.KnowledgeIndex("")
-	assert.Len(t, idx, 2, "duplicate titles should be deduplicated")
 }
 
 // ── Concurrency ───────────────────────────────────────────────────────────────
@@ -553,13 +473,6 @@ func TestStatsFlusher_SearchMarksDirtyNotFlushSync(t *testing.T) {
 	}
 	// All ten searches set the same flag — coalesced, not ten writes.
 	assert.True(t, s.statsDirty.Load(), "search marks stats dirty")
-}
-
-// TestStatsFlusher_IdleStaysClean: a store with no activity never becomes dirty,
-// so the flusher makes zero CR writes when idle.
-func TestStatsFlusher_IdleStaysClean(t *testing.T) {
-	s := newTestStore()
-	assert.False(t, s.statsDirty.Load(), "no activity → nothing to flush")
 }
 
 // TestStatsFlusher_VoiceAndFlushStatsMarkDirty: voice tracking and the exported

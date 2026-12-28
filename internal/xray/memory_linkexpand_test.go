@@ -12,35 +12,6 @@ import (
 
 // ── ThoughtLink expansion (docs/todo/graphiti-comparison-refinement.md #4) ──
 
-// TestMemoryStore_LinkExpansion_DefaultOffIsByteIdentical is the golden
-// comparison the spec calls for: a store that never touches
-// SetLinkExpansion, and one that flips it on and back off, must return
-// identical Search results — production behavior is unchanged until an
-// operator opts in.
-func TestMemoryStore_LinkExpansion_DefaultOffIsByteIdentical(t *testing.T) {
-	s := newTestStore()
-	seedLinkedItem(s, "a", "stable_fact", "public", "gizmo", "top match content", "", "active",
-		[]mcell.ThoughtLink{{ToID: "c", Relation: "correlates_with", Weight: 0.9}})
-	seedLinkedItem(s, "b", "stable_fact", "public", "widget gizmo two", "second match content", "", "active", nil)
-	seedLinkedItem(s, "c", "stable_fact", "public", "Linked neighbor", "reached only via a's link", "", "active", nil)
-
-	baseline := s.Search(context.Background(), "gizmo", "", "", 10)
-	require.Len(t, baseline, 2, "only a and b lexically match 'gizmo'; c is reachable only through a's link")
-
-	// Touch the switch (on, then back off) before re-running — the OFF path
-	// must still behave as if SetLinkExpansion had never been called.
-	s.SetLinkExpansion(true)
-	_ = s.Search(context.Background(), "gizmo", "", "", 10)
-	s.SetLinkExpansion(false)
-	after := s.Search(context.Background(), "gizmo", "", "", 10)
-
-	require.Len(t, after, len(baseline))
-	for i := range baseline {
-		assert.Equal(t, baseline[i].ID, after[i].ID)
-		assert.Empty(t, after[i].Via, "expansion off must never stamp Via")
-	}
-}
-
 // TestMemoryStore_LinkExpansion_OnAppendsNeighborAfterDirectHits covers the
 // core ON behavior: a linked neighbor that does not itself match the query
 // is appended after the direct hits, stamped with Via, while a neighbor

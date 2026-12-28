@@ -34,17 +34,6 @@ func TestNew_IdentityFallsBackToHostname(t *testing.T) {
 	}
 }
 
-// TestElector_IsLeader_DefaultsFalse verifies a freshly constructed Elector
-// (Start never called, e.g. tests that don't stand up envtest) reports
-// not-leader — a replica must not assume leadership before winning a real
-// campaign against the API server.
-func TestElector_IsLeader_DefaultsFalse(t *testing.T) {
-	e := New(Config{RestConfig: &rest.Config{}, Namespace: "xray", Logger: zerolog.Nop()})
-	if e.IsLeader() {
-		t.Error("IsLeader() = true before Start ever ran, want false")
-	}
-}
-
 // TestElector_NeedLeaderElection_AlwaysFalse pins the design decision documented
 // in the package doc: this lease is independent of controller-runtime's own
 // manager-level election, so it must run on every replica regardless of

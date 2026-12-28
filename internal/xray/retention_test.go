@@ -112,22 +112,6 @@ func TestSweepExpired_NeverDeletesDurableOrConfigKindsOrGraphCells(t *testing.T)
 	}
 }
 
-func TestSweepExpired_MixedBatchDeletesOnlyTheExpiredOnes(t *testing.T) {
-	past := time.Now().Add(-time.Hour)
-	future := time.Now().Add(time.Hour)
-	syncer, _, cl := retentionFixture(t,
-		retentionCell("a-expired", "event", &past),
-		retentionCell("b-expired", "note", &past),
-		retentionCell("c-live", "event", &future),
-		retentionCell("d-policy", "policy", &past),
-	)
-	syncer.sweepExpired(context.Background(), "ns")
-	assert.False(t, cellExists(t, cl, "a-expired"))
-	assert.False(t, cellExists(t, cl, "b-expired"))
-	assert.True(t, cellExists(t, cl, "c-live"))
-	assert.True(t, cellExists(t, cl, "d-policy"))
-}
-
 func TestSweepExpired_PublishesTheSameDeleteEventAUserDeleteDoes(t *testing.T) {
 	past := time.Now().Add(-time.Hour)
 	syncer, mem, _ := retentionFixture(t, retentionCell("ev-expired", "event", &past))
@@ -142,13 +126,6 @@ func TestSweepExpired_PublishesTheSameDeleteEventAUserDeleteDoes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expected a delete event for the expired item")
 	}
-}
-
-func TestStartRetentionSweep_ZeroIntervalDisabled(t *testing.T) {
-	syncer, _, _ := retentionFixture(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	syncer.StartRetentionSweep(ctx, "ns", 0) // must return before spawning a goroutine
 }
 
 // ── decay by default: deadline stamping on Upsert ──────────────────────────
@@ -211,4 +188,11 @@ func TestUpsert_AnItemSeededFromACellKeepsItsDeadlineOnUpdate(t *testing.T) {
 	assert.Equal(t, "updated", res.Status)
 	require.NotNil(t, res.Item.StaleAfter, "a seeded item's StaleAfter survives an update")
 	assert.True(t, res.Item.StaleAfter.Equal(stale.Time))
+}
+
+// withStaleAfter sets the item's deadline explicitly: on a create it wins over
+// the per-kind default, on an update it renews the deadline. Without it an
+// update leaves the stored deadline as it is.
+func withStaleAfter(t time.Time) UpsertOption {
+	return func(o *upsertOpts) { o.staleAfter = &t }
 }

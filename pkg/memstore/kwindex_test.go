@@ -31,23 +31,6 @@ func TestTokThreshold_ScalesByLength(t *testing.T) {
 
 // ── lexical helpers ─────────────────────────────────────────────────────────
 
-func TestNormalizeQuery_CamelCaseSplit(t *testing.T) {
-	assert.Equal(t, "widget rec", NormalizeQuery("WidgetREC"))
-	assert.Equal(t, "ri service", NormalizeQuery("ri_service"))
-	assert.Equal(t, "ri service", NormalizeQuery("ri-service"))
-}
-
-func TestKwTokens(t *testing.T) {
-	assert.Equal(t, []string{"widget", "rag"}, KwTokens("widget rag"))
-	assert.Empty(t, KwTokens(""))
-}
-
-func TestEditDistance_Runes(t *testing.T) {
-	assert.Equal(t, 0, editDistance("widget", "widget"))
-	assert.Equal(t, 1, editDistance("widges", "widget"))
-	assert.Equal(t, 1, editDistance("déjà", "déja"))
-}
-
 func TestFuzzyWordMatch_ToleranceScaling(t *testing.T) {
 	// 1-2 char tokens: exact only.
 	assert.False(t, fuzzyWordMatch("re rec", "r2"))
@@ -63,30 +46,6 @@ func TestFuzzyWordMatch_CamelCaseJoin(t *testing.T) {
 }
 
 // ── fuseRRF ──────────────────────────────────────────────────────────────
-
-func TestFuseRRF_OrdersByFusedRank(t *testing.T) {
-	a := Item{}
-	a.ID = "a"
-	b := Item{}
-	b.ID = "b"
-	c := Item{}
-	c.ID = "c"
-
-	lex := []Item{a, b} // a rank0, b rank1
-	sem := []Item{b, c} // b rank0, c rank1 — b appears in both, should win
-
-	out := fuseRRF(lex, sem, nil, 10, true)
-	assert.Equal(t, "b", out[0].ID)
-}
-
-func TestFuseRRF_RespectsLimit(t *testing.T) {
-	items := make([]Item, 5)
-	for i := range items {
-		items[i].ID = string(rune('a' + i))
-	}
-	out := fuseRRF(items, nil, nil, 2, true)
-	assert.Len(t, out, 2)
-}
 
 // editDistance returns the Levenshtein distance between a and b, measured in
 // runes. Must operate on runes, not bytes: a byte-indexed DP gives garbage

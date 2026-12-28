@@ -467,13 +467,6 @@ type upsertOpts struct {
 	staleAfter   *time.Time
 }
 
-// withStaleAfter sets the item's deadline explicitly: on a create it wins over
-// the per-kind default, on an update it renews the deadline. Without it an
-// update leaves the stored deadline as it is.
-func withStaleAfter(t time.Time) UpsertOption {
-	return func(o *upsertOpts) { o.staleAfter = &t }
-}
-
 // WithEvidenceRefs records the cells or events the item was drawn from. Refute
 // follows them.
 func WithEvidenceRefs(refs []string) UpsertOption {
@@ -1027,21 +1020,14 @@ func (s *MemoryStore) summaryOf(it memstore.Item) MemoryItemSummary {
 	}
 }
 
-// ListSummaryPerKind is ListSummary over the shared items with at most perKind
-// rows of any one kind, and the true total of each kind: the UI shows those as
-// the real category counts, independent of the per-kind render cap.
-func (s *MemoryStore) ListSummaryPerKind(perKind int) (items []MemoryItemSummary, total int, totalsByKind map[string]int) {
-	items, total, totalsByKind, _ = s.ListSummaryPerCategory(perKind, nil)
-	return items, total, totalsByKind
-}
-
-// ListSummaryPerCategory is ListSummaryPerKind with the cap and the totals taken
-// per display category (ADR-035): a category configured with a tag narrows its
+// ListSummaryPerCategory is ListSummary over the shared items with at most
+// perCategory rows of any one display category, and the true totals, which the UI
+// shows as the real counts (ADR-035): a category configured with a tag narrows its
 // kind, so a kind split by tag into several categories gets perCategory rows for
 // each of them instead of perCategory rows to share. An item's category key is
 // "kind|tag" for the first tag of its kind's tagged categories it carries (the
-// UI's categoryOf order), else its kind. Without tagged categories this is
-// ListSummaryPerKind.
+// UI's categoryOf order), else its kind. Without tagged categories
+// the kinds are the categories.
 func (s *MemoryStore) ListSummaryPerCategory(perCategory int, categories []CategoryConfig) (items []MemoryItemSummary, total int, totalsByKind, totalsByCategory map[string]int) {
 	keyer := categoryKeyer(categories)
 	key := func(it MemoryItemSummary) string { return keyer(it.Kind, it.Tags) }
@@ -1121,20 +1107,6 @@ func (s *MemoryStore) AllItems(subject string) []*MemoryItem {
 		out = append(out, viewOf(it))
 	}
 	return out
-}
-
-// KnowledgeIndex lists the titles of the shared active items of a subject.
-func (s *MemoryStore) KnowledgeIndex(subject string) []string {
-	items := s.AllItems(subject)
-	seen := make(map[string]struct{}, len(items))
-	var titles []string
-	for _, it := range items {
-		if _, ok := seen[it.Title]; !ok {
-			seen[it.Title] = struct{}{}
-			titles = append(titles, it.Title)
-		}
-	}
-	return titles
 }
 
 // Count is the number of active items.

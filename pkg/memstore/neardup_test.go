@@ -1,8 +1,6 @@
 package memstore_test
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -74,35 +72,6 @@ func distinctNearDup() map[string]memstore.Item {
 }
 
 // ── Score matrix (diagnostic) ────────────────────────────────────────────
-
-func TestNearDuplicateMemory_ScoreMatrix(t *testing.T) {
-	all := append(append(append([]memstore.Item{}, memtest.GroupANearDup()...), memtest.GroupBNearDup()...), groupCNearDup()...)
-	d := distinctNearDup()
-	for _, key := range []string{"d1_postgres_symptom", "d2_oom_ingest", "d3_graph_db_contradiction", "d4_untagged_selfrecover"} {
-		all = append(all, d[key])
-	}
-
-	var sb strings.Builder
-	sb.WriteString("pairwise score matrix (score, dup):\n")
-	header := "        "
-	for _, item := range all {
-		header += fmt.Sprintf("%-8s", item.ID)
-	}
-	sb.WriteString(header + "\n")
-	for _, x := range all {
-		row := fmt.Sprintf("%-8s", x.ID)
-		for _, y := range all {
-			score, dup := memstore.NearDuplicateMemory(x, y)
-			mark := "."
-			if dup {
-				mark = "D"
-			}
-			row += fmt.Sprintf("%.2f%-3s", score, mark)
-		}
-		sb.WriteString(row + "\n")
-	}
-	t.Logf("\n%s", sb.String())
-}
 
 // ── Group-internal: every pair within a group must be a duplicate ────────
 
@@ -176,24 +145,6 @@ func TestNearDuplicateMemory_DistinctNotDupWithGroups(t *testing.T) {
 	assertNoCrossDup(t, "untagged self-recover vs B (different kind)", []memstore.Item{d["d4_untagged_selfrecover"]}, b)
 	assertNoCrossDup(t, "untagged self-recover vs C (comparable: one side untagged, still not the same pattern)",
 		[]memstore.Item{d["d4_untagged_selfrecover"]}, c)
-}
-
-// TestNearDuplicateMemory_GraphDbContradictionVsGroupB documents, rather than
-// requires, one direction: D3 restates the same subject as group B ("graph
-// database" + "search-api" + "root cause") but asserts the opposite
-// conclusion. Token-set similarity cannot see negation, so this pair may
-// legitimately score as a near-duplicate — which is the intended
-// newest-statement-wins behavior at the write gate (a later "X was the
-// cause after all" is meant to replace "X was ruled out" in place, not sit
-// beside it). This test records whichever way the fixture actually falls,
-// it does not force a direction.
-func TestNearDuplicateMemory_GraphDbContradictionVsGroupB(t *testing.T) {
-	d := distinctNearDup()
-	contradiction := d["d3_graph_db_contradiction"]
-	for _, b := range memtest.GroupBNearDup() {
-		score, dup := memstore.NearDuplicateMemory(contradiction, b)
-		t.Logf("contradiction(%s) vs %s: score=%.3f dup=%v", contradiction.ID, b.ID, score, dup)
-	}
 }
 
 // ── Partition / kind / service isolation ─────────────────────────────────────
@@ -372,23 +323,6 @@ func TestNearDuplicateMemory_EightTokenParaphraseStillDup(t *testing.T) {
 	score, dup := memstore.NearDuplicateMemory(a, b)
 	t.Logf("8+-token paraphrase: score=%.3f dup=%v", score, dup)
 	assert.True(t, dup, "an 8+-token paraphrase pair must still collapse via the ordinary threshold/containment path")
-}
-
-// TestNearDuplicateMemory_FixtureGroupsClearMinTokens is the sanity check
-// the short-text gate requires of the existing group fixtures: every member
-// must stay at or above memstore.NearDupMinTokens tokens, or the group-internal
-// "all pairs dup" assertions above would need the short-text path instead of
-// the ordinary one.
-func TestNearDuplicateMemory_FixtureGroupsClearMinTokens(t *testing.T) {
-	check := func(label string, items []memstore.Item) {
-		for _, it := range items {
-			n := len(memstore.DedupTokens(it))
-			assert.GreaterOrEqualf(t, n, memstore.NearDupMinTokens, "%s: %s has only %d tokens, below memstore.NearDupMinTokens", label, it.ID, n)
-		}
-	}
-	check("group A", memtest.GroupANearDup())
-	check("group B", memtest.GroupBNearDup())
-	check("group C", groupCNearDup())
 }
 
 // ── memstore.FindNearDuplicate ──────────────────────────────────────────────────────

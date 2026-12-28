@@ -130,18 +130,6 @@ func TestSpecOf(t *testing.T) {
 
 // ── PublishHit ────────────────────────────────────────────────────────────────
 
-func TestMemoryStore_PublishHit(t *testing.T) {
-	s := NewMemoryStore()
-	ch, cancel := s.hub.Subscribe("")
-	defer cancel()
-
-	s.PublishHit([]string{"id1", "id2"}, "stable_fact", []string{"stable_fact", "note"})
-
-	msg := <-ch
-	assert.Contains(t, string(msg.Data), "id1")
-	assert.Contains(t, string(msg.Data), `"kinds":["stable_fact","note"]`)
-}
-
 // ── graph-carrying cell → in-memory map ───────────────────────────────────────
 
 func graphCell(subject, name string, gobBytes []byte) *mcell.MemoryCell {

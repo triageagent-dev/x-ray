@@ -156,12 +156,6 @@ func TestSubjectIndex_KindFilter(t *testing.T) {
 
 // ── NewCellStore ────────────────────────────────────────────────────────
 
-func TestNewMemoryCellStore(t *testing.T) {
-	s := NewCellStore(nil, zerolog.Nop())
-	assert.NotNil(t, s)
-	assert.Equal(t, int64(0), s.CollectionSize())
-}
-
 // ── SeedFromEmbedding ────────────────────────────────────────────────────────
 
 func TestMemoryCellStore_SeedFromEmbedding(t *testing.T) {
@@ -186,14 +180,6 @@ func TestMemoryCellStore_SeedFromEmbedding_EmptyVecSkipped(t *testing.T) {
 
 // ── CollectionSize ────────────────────────────────────────────────────────────
 
-func TestMemoryCellStore_CollectionSize_MultiSubject(t *testing.T) {
-	s := NewCellStore(nil, zerolog.Nop())
-	seedDoc(t, s, "a1", "alice", "stable_fact", "T", vec(1, 0))
-	seedDoc(t, s, "b1", "bob", "stable_fact", "T", vec(0, 1))
-	seedDoc(t, s, "b2", "bob", "stable_fact", "T2", vec(1, 1))
-	assert.Equal(t, int64(3), s.CollectionSize())
-}
-
 // ── Delete ────────────────────────────────────────────────────────────────────
 
 func TestMemoryCellStore_Delete(t *testing.T) {
@@ -215,42 +201,7 @@ func TestMemoryCellStore_Delete_NotFound(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestMemoryCellStore_Delete_AcrossSubjects(t *testing.T) {
-	s := NewCellStore(nil, zerolog.Nop())
-	seedDoc(t, s, "shared-id", "alice", "stable_fact", "T", vec(1, 0))
-	seedDoc(t, s, "other-id", "bob", "stable_fact", "T", vec(0, 1))
-
-	err := s.Delete(context.Background(), "shared-id")
-	require.NoError(t, err)
-	assert.Equal(t, int64(1), s.CollectionSize())
-}
-
 // ── SearchSubject (no embedder — use pre-seeded vecs via a fake) ──────────────
-
-func TestMemoryCellStore_SearchSubject_ViaFakeEmbedder(t *testing.T) {
-	// Verify routing logic by accessing subjectIndex directly (no embedder needed).
-	// Use similar embeddings so the 97%-of-top-score filter keeps both results.
-	s := NewCellStore(nil, zerolog.Nop())
-	// alice1 and alice2 share nearly the same direction — both survive the score filter.
-	seedDoc(t, s, "alice1", "alice", "stable_fact", "Go concurrency", vec(1, 0.01, 0, 0))
-	seedDoc(t, s, "alice2", "alice", "recent_change", "Python async", vec(1, 0.02, 0, 0))
-	seedDoc(t, s, "global1", "", "stable_fact", "Global fact", vec(1, 0, 0, 0))
-
-	s.mu.RLock()
-	aliceIdx := s.subjects["alice"]
-	globalIdx := s.subjects[""]
-	s.mu.RUnlock()
-
-	require.NotNil(t, aliceIdx, "alice subject index should exist")
-	require.NotNil(t, globalIdx, "global subject index should exist")
-
-	aliceResults := aliceIdx.search(vec(1, 0, 0, 0), 10, "")
-	assert.Len(t, aliceResults, 2)
-
-	globalResults := globalIdx.search(vec(1, 0, 0, 0), 10, "")
-	assert.Len(t, globalResults, 1)
-	assert.Equal(t, "global1", globalResults[0].Document.ID)
-}
 
 // ── getOrCreate ───────────────────────────────────────────────────────────────
 

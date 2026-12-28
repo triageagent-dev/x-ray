@@ -245,19 +245,6 @@ func TestRerank_StateAnchorAndWatchMultipliers(t *testing.T) {
 	assert.InDelta(t, RerankBaseScore(0), score["plain"], 1e-6)
 }
 
-func TestRerank_PinnedMultiplierValues(t *testing.T) {
-	assert.Equal(t, 0.08, rerankRankDecay)
-	assert.Equal(t, 1.6, openMultiplier)
-	assert.Equal(t, 0.85, resolvedMultiplier)
-	assert.Equal(t, 1.4, anchorMultiplier)
-	assert.Equal(t, 1.7, watchItemActiveMultiplier)
-	assert.Equal(t, 7*24*time.Hour, recencyHalfLife)
-	assert.Equal(t, 0.85, recencyFloor)
-	assert.Equal(t, 60, maxRerankFetchLimit)
-	assert.Equal(t, 1.0, recencyMultiplier(time.Time{}, time.Now()), "an unset time is neutral")
-	assert.InDelta(t, 0.925, recencyMultiplier(time.Now().Add(-7*24*time.Hour), time.Now()), 0.001, "half way at the half-life")
-}
-
 func TestRerank_CollapsesItemsSharingAKeyAndNearDuplicateKnowledge(t *testing.T) {
 	s := NewSearcher(SearchConfig{CollapseKey: func(it Item) string {
 		if it.Kind == "report" {

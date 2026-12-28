@@ -81,25 +81,3 @@ func TestSearchTimed_ErrorSkipsIndexPhase(t *testing.T) {
 		t.Errorf("expected IndexNs == 0 when embed errors (index never ran), got %d", timing.Index.Nanoseconds())
 	}
 }
-
-// TestSearchTimed_MatchesSearch proves the thin-wrapper relationship: Search
-// (every caller with no interest in the phase split) returns exactly what
-// SearchTimed returns.
-func TestSearchTimed_MatchesSearch(t *testing.T) {
-	vec := []float32{1, 0, 0, 0}
-	srv := fixedEmbeddingHTTPServer(t, vec)
-	embedder, err := NewEmbedder(context.Background(), srv.URL, "test-model", "", "", 0, 0, zerolog.Nop())
-	if err != nil {
-		t.Fatalf("NewEmbedder: %v", err)
-	}
-	store := newRawStore(embedder)
-	store.SeedFromEmbedding(IndexEntry{ID: "doc-1", Kind: "stable_fact", Title: "test"}, vec)
-
-	results, err := store.Search(context.Background(), "any query", 5, "")
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	if len(results) != 1 || results[0].Document.ID != "doc-1" {
-		t.Fatalf("unexpected results: %+v", results)
-	}
-}

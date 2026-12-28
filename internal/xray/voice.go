@@ -145,7 +145,6 @@ type VoiceManager struct {
 	mu                       sync.Mutex
 	sessions                 map[string]*VoiceSession
 	genaiClient              *genai.Client
-	liveModel                string
 	memory                   *MemoryStore
 	config                   *ConfigWatcher
 	secrets                  *SecretStore
@@ -340,10 +339,8 @@ func (m *VoiceManager) ensureClientLocked(ctx context.Context) error {
 	m.genaiClient = c
 	// The model is config-driven, not hardcoded: the --voice-model flag default
 	// (charts/values) sets the baseline; the CR system_configuration overrides it
-	// per session in loadSessionConfig/ServeHTTP. liveModel here is just the
-	// flag-default baseline used until/unless the CR provides one.
-	m.liveModel = m.voiceModel
-	m.logger.Info().Str("model", m.liveModel).Msg("voice genai client initialised")
+	// per session in loadSessionConfig/ServeHTTP.
+	m.logger.Info().Str("model", m.voiceModel).Msg("voice genai client initialised")
 	return nil
 }
 
@@ -352,7 +349,7 @@ func (m *VoiceManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	err := m.ensureClientLocked(r.Context())
 	genaiClient := m.genaiClient
-	liveModel := m.liveModel
+	liveModel := m.voiceModel
 	m.mu.Unlock()
 
 	if err != nil {
@@ -550,19 +547,6 @@ func (m *VoiceManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log.Info().Msg("voice session ended")
 }
 
-// Shutdown closes all active sessions.
-func (m *VoiceManager) Shutdown() {
-	m.mu.Lock()
-	sessions := make([]*VoiceSession, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		sessions = append(sessions, s)
-	}
-	m.mu.Unlock()
-	for _, s := range sessions {
-		s.Close()
-	}
-}
-
 // VoiceMetrics returns lifetime voice session counters.
 func (m *VoiceManager) VoiceMetrics() map[string]any {
 	return m.memory.VoiceMetrics()
@@ -675,8 +659,6 @@ type VoiceSession struct {
 	hangup        chan struct{}   // closed to trigger graceful disconnect
 	pendingHangup atomic.Bool     // set by end_session; channel closed after next TurnComplete
 	hangupOnce    sync.Once       // hangup is closed through closeHangup, exactly once
-	turnIdle      atomic.Bool     // true when last turn completed with model audio output
-	turnHadAudio  atomic.Bool     // accumulates audio across messages within one model turn; reset on TurnComplete
 	traceCtx      context.Context // session context carrying baggage for child spans
 
 	liveMu     sync.Mutex
@@ -842,7 +824,7 @@ func newVoiceSession(
 			return ls, nil
 		},
 	}
-	s.tools = buildVoiceTools(memory, syncer, namespace, username, userHash, writeAllowed, enabledTools, categories, headroomLimit, logger, s.getPinnedIDs, &s.pendingHangup, &s.turnIdle, s.hangup)
+	s.tools = buildVoiceTools(memory, syncer, namespace, username, userHash, writeAllowed, enabledTools, categories, headroomLimit, logger, s.getPinnedIDs, &s.pendingHangup, s.hangup)
 	// Embedded code graph (ADR-046): offer the six code read tools as NATIVE
 	// in-process tools — direct function calls into the graph, no MCP hop.
 	if memMapsDeps != nil {
@@ -1411,8 +1393,6 @@ func (s *VoiceSession) handleGeminiMessage(ctx context.Context, msg *genai.LiveS
 			s.modelTurnOpen = true
 			for _, part := range sc.ModelTurn.Parts {
 				if part.InlineData != nil && len(part.InlineData.Data) > 0 {
-					s.turnHadAudio.Store(true)
-					s.turnIdle.Store(false)
 					// TTFT: first model audio after the user's input ended. Also stamp
 					// the first-audio time as the TPOT start anchor for this turn.
 					if s.ttftPending.CompareAndSwap(true, false) {
@@ -1440,7 +1420,6 @@ func (s *VoiceSession) handleGeminiMessage(ctx context.Context, msg *genai.LiveS
 		}
 
 		if sc.OutputTranscription != nil && sc.OutputTranscription.Text != "" {
-			s.turnHadAudio.Store(true)
 			s.turnMu.Lock()
 			if s.turnStartTime.IsZero() {
 				s.turnStartTime = time.Now()
@@ -1471,8 +1450,6 @@ func (s *VoiceSession) handleGeminiMessage(ctx context.Context, msg *genai.LiveS
 		if sc.TurnComplete {
 			s.modelTurnOpen, s.userTurnOpen = false, false
 			s.turnTools.Store(0)
-			s.turnHadAudio.Store(false) // reset for next turn
-			s.turnIdle.Store(true)
 			if s.resumeAtTurnEnd {
 				// The handle that covers this turn follows the TurnComplete in its
 				// own message; the held one predates the turn. Resume on that one.
