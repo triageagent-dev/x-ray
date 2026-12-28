@@ -162,6 +162,10 @@ type Resolved struct {
 	RouteScore float64
 }
 
+// ErrReservedLabel is a map refused because its label belongs to a tenant. It is here, and
+// not in the engine that returns it, for callers that must not depend on the engine.
+var ErrReservedLabel = errors.New("map label is reserved for tenant memory")
+
 // Resolver routes a tool call to the right loaded map's graph. This
 // interface is domain-neutral: a "map" is any loaded graph — code, a service
 // dependency graph, or another domain — identified by its label. Search tools

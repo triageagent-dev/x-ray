@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/rs/zerolog"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 )
 
 // refusing is a registry that refuses every graph for its name.
@@ -14,7 +14,7 @@ type refusing struct{ added, removed int }
 
 func (r *refusing) AddSnapshotBytes(context.Context, []byte) error {
 	r.added++
-	return engine.ErrReservedLabel
+	return mcpserver.ErrReservedLabel
 }
 func (r *refusing) RemoveSnapshotByLabel(string) { r.removed++ }
 
@@ -24,7 +24,7 @@ func TestMapCells_ARefusedCellIsLeftAlone(t *testing.T) {
 	ctx, reg := context.Background(), &refusing{}
 	m := &MapCells{Registry: reg, Logger: zerolog.Nop()}
 	cell := graphCell("mem.acme", "squat", []byte("planted"))
-	if err := m.Apply(ctx, cell); !errors.Is(err, engine.ErrReservedLabel) {
+	if err := m.Apply(ctx, cell); !errors.Is(err, mcpserver.ErrReservedLabel) {
 		t.Fatal(err)
 	}
 	if err := m.Apply(ctx, cell); err != nil || reg.added != 1 {

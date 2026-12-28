@@ -12,7 +12,7 @@ import (
 
 	"github.com/rs/zerolog"
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 )
 
 // MapCells keeps a registry level with the graph-carrying cells of a cluster: a graph is
@@ -84,7 +84,7 @@ func (m *MapCells) Apply(ctx context.Context, cell *mcell.MemoryCell) error {
 	switch {
 	case err == nil:
 		m.hashes[label] = h
-	case errors.Is(err, engine.ErrReservedLabel): // an unchanged cell is not pulled and refused again
+	case errors.Is(err, mcpserver.ErrReservedLabel): // an unchanged cell is not pulled and refused again
 		m.refused[label] = h
 	}
 	m.mu.Unlock()
