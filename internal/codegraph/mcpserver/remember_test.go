@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -73,23 +72,8 @@ func TestRemember_Refusals(t *testing.T) {
 	if _, err := remember(context.Background(), Deps{Memory: fm}, "x", "", nil, 0); err == nil || !strings.Contains(err.Error(), "not enabled") {
 		t.Fatalf("a Memory with no notes map is not enabled, got %v", err)
 	}
-	if _, err := RememberDirect(context.Background(), Deps{}, "x", "", nil, 0); err == nil || !strings.Contains(err.Error(), "not enabled") {
+	if _, err := remember(context.Background(), Deps{}, "x", "", nil, 0); err == nil || !strings.Contains(err.Error(), "not enabled") {
 		t.Fatalf("a server without memory must say so, got %v", err)
-	}
-}
-
-func TestRememberDirect_ReturnsTheSameJSON(t *testing.T) {
-	fm := &fakeMemory{}
-	s, err := RememberDirect(context.Background(), Deps{Memory: fm, MemoryMap: "session"}, "note", "", nil, TTLNever)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal([]byte(s), &got); err != nil {
-		t.Fatal(err)
-	}
-	if got["qn"] != "session//memory/x.md::x" || got["notes"] != float64(3) || got["expires"] != "never" {
-		t.Fatalf("direct twin must carry the same fields: %v", got)
 	}
 }
 
@@ -172,18 +156,11 @@ func TestForget_GoesToTheNotesMapByQN(t *testing.T) {
 	if _, err := forget(context.Background(), d, "  "); err == nil {
 		t.Fatal("an empty qn must be refused before anything is removed")
 	}
-	if _, err := ForgetDirect(context.Background(), Deps{}, "x"); err == nil || !strings.Contains(err.Error(), "not enabled") {
+	if _, err := forget(context.Background(), Deps{}, "x"); err == nil || !strings.Contains(err.Error(), "not enabled") {
 		t.Fatalf("a server without memory must say so, got %v", err)
 	}
-	s, err := ForgetDirect(context.Background(), d, "session//memory/x.md::x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal([]byte(s), &got); err != nil {
-		t.Fatal(err)
-	}
-	if got["notes"] != float64(2) {
-		t.Fatalf("direct twin must carry the same fields: %v", got)
+	got, err := forget(context.Background(), d, "session//memory/x.md::x")
+	if err != nil || got["notes"] != 2 {
+		t.Fatalf("%v %v", got, err)
 	}
 }

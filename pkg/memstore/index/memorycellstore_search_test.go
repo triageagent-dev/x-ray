@@ -81,30 +81,6 @@ func TestCellSearchByEmbedding_CrossEnvGuard(t *testing.T) {
 	}
 }
 
-// TestCellSearchByEmbedding_SameSourceHits: a same-source cached decision is
-// still returned — the guard doesn't break the legitimate flap-dedup case.
-func TestCellSearchByEmbedding_SameSourceHits(t *testing.T) {
-	store := newRawStore(nil)
-	ctx := context.Background()
-	now := time.Now()
-	since := now.Add(-2 * time.Hour)
-
-	prod := find(t, "app/prod/prod/billing-service")
-	seedCell(t, store, prod, now.Add(-3*time.Minute))
-
-	query := embed(t, prod.source, prod.message)
-	hit, err := store.SearchByEmbedding(ctx, "", query, since, 0.85, prod.source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hit == nil {
-		t.Fatal("same-source cache hit expected, got miss — guard too aggressive")
-	}
-	if hit.Document.Source != prod.source {
-		t.Fatalf("unexpected hit source=%s", hit.Document.Source)
-	}
-}
-
 // TestCellSearchByEmbedding_RequiresDisposition: a cell with no disposition
 // (still in-flight, e.g. a memory-item cell) is never returned as a cache hit.
 func TestCellSearchByEmbedding_RequiresDisposition(t *testing.T) {
@@ -145,74 +121,6 @@ func TestCellSearchByEmbedding_SinceWindow(t *testing.T) {
 	}
 	if hit != nil {
 		t.Fatalf("expired cell returned inside `since` window: %+v", hit.Document)
-	}
-}
-
-// TestCellGetRecentBySubject filters by service, disposition, and time window,
-// and returns oldest-first, capped at topN.
-func TestCellGetRecentBySubject(t *testing.T) {
-	store := newRawStore(nil)
-	ctx := context.Background()
-	now := time.Now()
-
-	prod := find(t, "app/prod/prod/billing-service")
-	df := find(t, "app/ops/report-service")
-
-	// Three prod billing-service cells at distinct times, plus one data-forge cell.
-	older := prod
-	older.source = prod.source + "#1"
-	newer := prod
-	newer.source = prod.source + "#2"
-	seedCell(t, store, older, now.Add(-30*time.Minute))
-	seedCell(t, store, prod, now.Add(-20*time.Minute))
-	seedCell(t, store, newer, now.Add(-10*time.Minute))
-	seedCell(t, store, df, now.Add(-15*time.Minute))
-
-	// In-flight prod cell (no disposition) must be excluded.
-	inflight := prod
-	inflight.source = prod.source + "#inflight"
-	inflight.disposition = ""
-	seedCell(t, store, inflight, now.Add(-5*time.Minute))
-
-	docs, err := store.GetRecentBySubject(ctx, "", "billing-service", 10, now.Add(-1*time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(docs) != 3 {
-		t.Fatalf("expected 3 disposition-bearing billing-service cells, got %d: %+v", len(docs), docs)
-	}
-	// Oldest-first.
-	for i := 1; i < len(docs); i++ {
-		if docs[i].Timestamp.Before(docs[i-1].Timestamp) {
-			t.Fatalf("results not oldest-first: %v before %v", docs[i].Timestamp, docs[i-1].Timestamp)
-		}
-	}
-	for _, d := range docs {
-		if d.Service != "billing-service" {
-			t.Fatalf("wrong service leaked in: %s", d.Service)
-		}
-		if d.Disposition == "" {
-			t.Fatalf("in-flight cell leaked in: %+v", d)
-		}
-	}
-
-	// topN cap keeps the newest N.
-	capped, err := store.GetRecentBySubject(ctx, "", "billing-service", 2, now.Add(-1*time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(capped) != 2 {
-		t.Fatalf("expected topN=2 cap, got %d", len(capped))
-	}
-	// The newest of the three (`newer`, -10m) must survive the cap.
-	foundNewest := false
-	for _, d := range capped {
-		if d.ID == newer.source+"-cell" {
-			foundNewest = true
-		}
-	}
-	if !foundNewest {
-		t.Fatalf("topN cap dropped the newest cell; got %+v", capped)
 	}
 }
 

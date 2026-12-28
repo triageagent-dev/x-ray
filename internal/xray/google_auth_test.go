@@ -53,14 +53,6 @@ func newTestGoogleAuth(tokenURL string) *googleAuth {
 	return g
 }
 
-func TestGoogleIdentity_AcceptsWorkspaceAccount(t *testing.T) {
-	g := newTestGoogleAuth("")
-	login, sub, err := g.identity(googleTestToken(t, workspaceClaims()), time.Now())
-	require.NoError(t, err)
-	assert.Equal(t, "alice@example.com", login)
-	assert.Equal(t, "1234567890", sub)
-}
-
 func TestGoogleIdentity_Refuses(t *testing.T) {
 	cases := map[string]func(c map[string]any){
 		"other workspace domain":  func(c map[string]any) { c["hd"] = "evil.example" },

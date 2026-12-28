@@ -189,3 +189,13 @@ func TestCandidatesAllowPartialCoverageButScorePenalisesIt(t *testing.T) {
 		}
 	}
 }
+
+// index adds or replaces one node's postings. Trigrams are computed only for a
+// word the corpus has not seen before, so indexing cost tracks vocabulary
+// growth rather than corpus size — the later files of a repo are nearly free
+// because they reuse words the earlier ones already introduced.
+func (idx *trigramIndex) index(qn, title, content string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.indexLocked(qn, title, content)
+}

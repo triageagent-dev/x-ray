@@ -51,7 +51,7 @@ const nativeKindGloss = "'active_concern' (live/current issues), " +
 // username is the human-readable login (display only).
 // userHash is the stable, non-spoofable SHA-256[:16] of the SSO ID; it is the
 // match key for the writeAllowed admin list (display names are spoofable).
-func buildVoiceTools(memory *MemoryStore, syncer *CellSyncer, namespace, username, userHash string, writeAllowed []string, enabledTools []string, categories []CategoryConfig, headroomLimit int, logger zerolog.Logger, getPinnedIDs func() []string, pendingHangup *atomic.Bool, _ *atomic.Bool, hangup chan struct{}) []voiceToolDef {
+func buildVoiceTools(memory *MemoryStore, syncer *CellSyncer, namespace, username, userHash string, writeAllowed []string, enabledTools []string, categories []CategoryConfig, headroomLimit int, logger zerolog.Logger, getPinnedIDs func() []string, pendingHangup *atomic.Bool, hangup chan struct{}) []voiceToolDef {
 	canWrite := userHash != "" && slices.Contains(writeAllowed, userHash)
 	all := []voiceToolDef{
 		defGetMemory(memory, categories),

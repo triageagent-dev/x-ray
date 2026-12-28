@@ -80,7 +80,6 @@ type MemoryStore struct {
 	namespace string
 
 	noWriteDedup atomic.Bool
-	linkExpand   atomic.Bool
 
 	// episodicTTL is the max age of an episodic memory before it is forgotten. 0
 	// disables expiry. Read paths skip items older than this; the reaper deletes
@@ -127,7 +126,6 @@ func newMemoryStore(embedder *index.Embedder, logger zerolog.Logger) *MemoryStor
 	s.searcher = memstore.NewSearcher(memstore.SearchConfig{
 		Store:          s.eng,
 		Cells:          func() *index.CellStore { return s.cells },
-		LinkExpansion:  s.linkExpand.Load,
 		SubjectRouting: true,
 		Visible:        visibleToSubject,
 		DocVisible:     docVisibleToSubject,
@@ -207,22 +205,6 @@ func (s *MemoryStore) srch() *memstore.Searcher {
 	return s.searcher
 }
 
-// SetSourceCollapse turns on source collapse for links of the given relation;
-// "" turns it off. A hit with an outbound link of that relation is replaced by
-// the item it links to (a fact by the episode it was drawn from).
-func (s *MemoryStore) SetSourceCollapse(relation string) {
-	s.reconfigure(func(c *memstore.SearchConfig) { c.SourceRelation = relation })
-}
-
-// SetCandidateFanout overrides how many times the limit each search channel
-// pulls while source collapse will shrink the pool again. Values below 1 mean 1.
-func (s *MemoryStore) SetCandidateFanout(n int) {
-	if n < 1 {
-		n = 1
-	}
-	s.reconfigure(func(c *memstore.SearchConfig) { c.Fanout = n })
-}
-
 // SetLexicalShortCircuit turns the lexical short-circuit on or off. On (the
 // default of an unconfigured store), a confident top lexical hit returns without
 // consulting the semantic channel; off, a search always fuses the two when there
@@ -242,10 +224,6 @@ func (s *MemoryStore) SetRecallShaping(on bool) {
 // an Upsert that restates an existing stable_fact, operational_pattern,
 // watch_item or hypothesis lands on that cell instead of minting a peer.
 func (s *MemoryStore) SetWriteDedup(on bool) { s.noWriteDedup.Store(!on) }
-
-// SetLinkExpansion turns the optional one-hop ThoughtLink expansion of search
-// results on or off (default off).
-func (s *MemoryStore) SetLinkExpansion(on bool) { s.linkExpand.Store(on) }
 
 // SetSemanticScoreGap overrides the semantic relevance cutoff: the absolute
 // cosine gap below the best visible hit past which semantic results are dropped.
@@ -467,13 +445,6 @@ type upsertOpts struct {
 	staleAfter   *time.Time
 }
 
-// withStaleAfter sets the item's deadline explicitly: on a create it wins over
-// the per-kind default, on an update it renews the deadline. Without it an
-// update leaves the stored deadline as it is.
-func withStaleAfter(t time.Time) UpsertOption {
-	return func(o *upsertOpts) { o.staleAfter = &t }
-}
-
 // WithEvidenceRefs records the cells or events the item was drawn from. Refute
 // follows them.
 func WithEvidenceRefs(refs []string) UpsertOption {
@@ -667,17 +638,6 @@ func newID() string {
 	b := make([]byte, 8)
 	rand.Read(b) //nolint:errcheck
 	return hex.EncodeToString(b)
-}
-
-// SetLinks replaces the ThoughtLinks of an item. It is the write path for links
-// on items that were never persisted: an ingest pipeline deriving atomic-fact
-// cells from an episode links each fact back to its source with it. It reports
-// false when id names no item.
-func (s *MemoryStore) SetLinks(id string, links []mcell.ThoughtLink) bool {
-	return s.eng.Mutate(id, func(it *memstore.Item) bool {
-		it.Links = append([]mcell.ThoughtLink(nil), links...)
-		return true
-	})
 }
 
 // Delete removes a memory item by ID. It reports whether the item was held. The
@@ -1027,21 +987,14 @@ func (s *MemoryStore) summaryOf(it memstore.Item) MemoryItemSummary {
 	}
 }
 
-// ListSummaryPerKind is ListSummary over the shared items with at most perKind
-// rows of any one kind, and the true total of each kind: the UI shows those as
-// the real category counts, independent of the per-kind render cap.
-func (s *MemoryStore) ListSummaryPerKind(perKind int) (items []MemoryItemSummary, total int, totalsByKind map[string]int) {
-	items, total, totalsByKind, _ = s.ListSummaryPerCategory(perKind, nil)
-	return items, total, totalsByKind
-}
-
-// ListSummaryPerCategory is ListSummaryPerKind with the cap and the totals taken
-// per display category (ADR-035): a category configured with a tag narrows its
+// ListSummaryPerCategory is ListSummary over the shared items with at most
+// perCategory rows of any one display category, and the true totals, which the UI
+// shows as the real counts (ADR-035): a category configured with a tag narrows its
 // kind, so a kind split by tag into several categories gets perCategory rows for
 // each of them instead of perCategory rows to share. An item's category key is
 // "kind|tag" for the first tag of its kind's tagged categories it carries (the
-// UI's categoryOf order), else its kind. Without tagged categories this is
-// ListSummaryPerKind.
+// UI's categoryOf order), else its kind. Without tagged categories
+// the kinds are the categories.
 func (s *MemoryStore) ListSummaryPerCategory(perCategory int, categories []CategoryConfig) (items []MemoryItemSummary, total int, totalsByKind, totalsByCategory map[string]int) {
 	keyer := categoryKeyer(categories)
 	key := func(it MemoryItemSummary) string { return keyer(it.Kind, it.Tags) }
@@ -1121,20 +1074,6 @@ func (s *MemoryStore) AllItems(subject string) []*MemoryItem {
 		out = append(out, viewOf(it))
 	}
 	return out
-}
-
-// KnowledgeIndex lists the titles of the shared active items of a subject.
-func (s *MemoryStore) KnowledgeIndex(subject string) []string {
-	items := s.AllItems(subject)
-	seen := make(map[string]struct{}, len(items))
-	var titles []string
-	for _, it := range items {
-		if _, ok := seen[it.Title]; !ok {
-			seen[it.Title] = struct{}{}
-			titles = append(titles, it.Title)
-		}
-	}
-	return titles
 }
 
 // Count is the number of active items.

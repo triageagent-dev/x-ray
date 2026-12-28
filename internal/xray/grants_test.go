@@ -312,7 +312,7 @@ func TestVoiceTools_AdminByAddressGetsTheWriteTool(t *testing.T) {
 	build := func(userID, username, userHash string) []string {
 		return toolNames(buildVoiceTools(NewMemoryStore(), nil, "", username, userHash,
 			voiceWriters(nil, userID, username, userHash), []string{}, nil, 0, zerolog.Nop(),
-			func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})))
+			func() []string { return nil }, &ph, make(chan struct{})))
 	}
 	assert.Contains(t, build("google:3", "carol@example.com", "carol-hash"), "upsert_memory")
 	assert.NotContains(t, build("google:1", "alice@example.com", "alice-hash"), "upsert_memory")

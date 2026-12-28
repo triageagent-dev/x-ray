@@ -15,7 +15,7 @@ and the follow-on controller-runtime migration.
   when fewer than 2 keyword hits. Eliminates most Vertex AI calls during conversation.
 
 - [x] **#3 Tests for keyword-first fallback**
-  `TestMemoryStore_KeywordSearch_Direct`, `_NoEmbedderNeeded`,
+  `TestMemoryStore_KeywordSearch`, `_NoEmbedderNeeded`,
   `_Search_KeywordFirstFallsBackToSemantic`, `_Search_SkipsSemanticWhenKeywordSufficient`
   in `internal/xray/memory_test.go`.
 

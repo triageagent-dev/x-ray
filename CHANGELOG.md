@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Removed
+- Code that no program used, and tests that repeated others. Nothing changes for a user.
+
 ## [2.24.1] - 2026-12-28
 
 ### Fixed

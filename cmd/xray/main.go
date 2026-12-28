@@ -37,7 +37,6 @@ import (
 	msindex "github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	graphmcp "github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/viewer"
-	arconfig "github.com/triageagent-dev/x-ray/v2/internal/config"
 	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 	"github.com/triageagent-dev/x-ray/v2/internal/observability"
 	"github.com/triageagent-dev/x-ray/v2/internal/version"
@@ -222,7 +221,6 @@ func main() {
 	flag.IntVar(&trustedProxyHops, "trusted-proxy-hops", 0, "Number of trusted reverse proxies in front of the server (e.g. 1 for a single ingress/LB that appends the client IP). Controls how X-Forwarded-For is read for rate-limit keying: only this many entries from the right are trusted; 0 (default) ignores XFF and keys on the TCP peer address, which cannot be spoofed.")
 	flag.Parse()
 
-	arconfig.DefaultNamespace = namespace
 	xray.SetTrustedProxyHops(trustedProxyHops)
 
 	// Each OAuth credential defaults to its env var when the flag is unset.

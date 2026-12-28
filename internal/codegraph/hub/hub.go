@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // FrameType is the WebSocket envelope's explicit discriminator (see Frame).
@@ -63,16 +62,12 @@ type ChangeEvent struct {
 	Paths []string `json:"paths,omitempty"`
 }
 
-// clients is the fan-out subscriber set. hitCounts tracks per-node search-hit
-// counts. Package-level state guarded by its own mutex — one hub per process,
+// clients is the fan-out subscriber set. Package-level state guarded by its own mutex — one hub per process,
 // no instance threaded through server construction, mirroring the reference
 // implementation's own package-level singleton.
 var (
 	mu      sync.RWMutex
 	clients = map[chan Frame]func(label string) bool{} // value: what the subscriber may see; nil sees all
-
-	hitMu     sync.RWMutex
-	hitCounts = map[string]*atomic.Int64{}
 )
 
 // Subscribe registers a new fan-out subscriber and returns a receive-only
@@ -149,96 +144,11 @@ func unsubscribe(ch chan Frame) {
 	close(ch)
 }
 
-// ClientCount returns the number of currently-connected WebSocket
-// subscribers, so a caller can skip sampling/publishing work when nobody is
-// listening.
-func ClientCount() int {
-	mu.RLock()
-	defer mu.RUnlock()
-	return len(clients)
-}
-
-// hidePrefix, when set, keeps every frame about a node whose qualified name
-// starts with it off the stream: the live feed has no identity, so a tenant's
-// memory must not appear on it (ADR-069).
-var hidePrefix atomic.Value // string
-
-// HideNodesWithPrefix keeps frames about nodes whose qualified name starts with
-// prefix from reaching any subscriber. An empty prefix turns the filter off.
-func HideNodesWithPrefix(prefix string) { hidePrefix.Store(prefix) }
-
-func hidden(qn string) bool {
-	p, _ := hidePrefix.Load().(string)
-	return p != "" && strings.HasPrefix(qn, p)
-}
-
-// PublishHit broadcasts a hit event to all connected subscribers and
-// increments each QN's hit counter. A cheap no-op when there are no
-// subscribers AND evt carries no QNs (the common case for HitCount-only
-// callers is still cheap: the map lookups below are O(len(QNs))).
-func PublishHit(evt HitEvent) {
-	if p, _ := hidePrefix.Load().(string); p != "" {
-		qns := make([]string, 0, len(evt.QNs))
-		var kinds []string
-		for i, qn := range evt.QNs {
-			if hidden(qn) {
-				continue
-			}
-			qns = append(qns, qn)
-			if i < len(evt.Kinds) {
-				kinds = append(kinds, evt.Kinds[i])
-			}
-		}
-		if len(qns) == 0 && len(evt.QNs) > 0 {
-			return
-		}
-		evt.QNs = qns
-		if len(evt.Kinds) > 0 {
-			evt.Kinds = kinds
-		}
-	}
-	if len(evt.QNs) > 0 {
-		hitMu.Lock()
-		for _, qn := range evt.QNs {
-			c, ok := hitCounts[qn]
-			if !ok {
-				c = &atomic.Int64{}
-				hitCounts[qn] = c
-			}
-			c.Add(1)
-		}
-		hitMu.Unlock()
-	}
-	broadcast(FrameHit, evt)
-}
-
-// HitCount returns the number of times qn has been returned as a search hit.
-func HitCount(qn string) int64 {
-	hitMu.RLock()
-	c := hitCounts[qn]
-	hitMu.RUnlock()
-	if c == nil {
-		return 0
-	}
-	return c.Load()
-}
+// PublishHit broadcasts a search's hits to all connected subscribers.
+func PublishHit(evt HitEvent) { broadcast(FrameHit, evt) }
 
 // PublishChange broadcasts a graph-update event to all connected subscribers.
-func PublishChange(evt ChangeEvent) {
-	if p, _ := hidePrefix.Load().(string); p != "" && len(evt.Paths) > 0 {
-		paths := make([]string, 0, len(evt.Paths))
-		for _, pa := range evt.Paths {
-			if !hidden(pa) {
-				paths = append(paths, pa)
-			}
-		}
-		if len(paths) == 0 {
-			return
-		}
-		evt.Paths = paths
-	}
-	broadcast(FrameChange, evt)
-}
+func PublishChange(evt ChangeEvent) { broadcast(FrameChange, evt) }
 
 // broadcast marshals v and sends it to every connected subscriber tagged with
 // kind, non-blocking (a full subscriber channel drops the frame rather than
@@ -280,14 +190,10 @@ func broadcast(kind FrameType, v any) {
 	mu.RUnlock()
 }
 
-// ResetForTest restores the hub to its zero state (no clients, no hit
-// counts) so tests don't leak state across each other through this
+// ResetForTest restores the hub to its zero state (no clients) so tests don't leak state across each other through this
 // package-level singleton.
 func ResetForTest() {
 	mu.Lock()
 	clients = map[chan Frame]func(label string) bool{}
 	mu.Unlock()
-	hitMu.Lock()
-	hitCounts = map[string]*atomic.Int64{}
-	hitMu.Unlock()
 }
