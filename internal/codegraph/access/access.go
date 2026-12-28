@@ -27,34 +27,6 @@ type Tenant struct {
 	Name      string    `json:"name,omitempty"`
 	FlushDir  string    `json:"flush_dir,omitempty"` // where its memories are written as Claude Code's Markdown files; empty = none
 	CreatedAt time.Time `json:"created_at"`
-	// Life tells this tenant from an earlier or later one of the same key. It is
-	// random, and empty for a tenant from before it existed: read it with LifeID.
-	Life string `json:"-"`
-	// MapSources are the registry repositories its maps may come from (ADR-074).
-	MapSources []MapSource `json:"map_sources,omitempty"`
-}
-
-// MapSource is a registry repository, with those below it, that a tenant's maps
-// may come from. Only an admin sets it.
-type MapSource struct {
-	Repository string `json:"repository"`            // host and path, e.g. ghcr.io/acme/maps
-	Credential string `json:"credential,omitempty"`  // which login the server uses there; empty = none
-	Encrypted  bool   `json:"encrypted,omitempty"`   // take only maps encrypted for the tenant
-	TenantAdds bool   `json:"tenant_adds,omitempty"` // the tenant's agents may add maps from here
-}
-
-// LifeID names this life of the tenant key.
-func (t Tenant) LifeID() string {
-	if t.Life != "" {
-		return t.Life
-	}
-	return t.CreatedAt.UTC().Format(time.RFC3339Nano)
-}
-
-func newLife() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b) // never fails (crypto/rand)
-	return hex.EncodeToString(b)
 }
 
 // Agent is a principal: a coding agent or any MCP client. Hash is the SHA-256
@@ -114,13 +86,6 @@ type Store interface {
 	UpdateAgent(ctx context.Context, name string, f func(*Agent)) error
 	DeleteAgent(ctx context.Context, name string) error
 	Close() error
-}
-
-// onceStore is a Store several processes write at once.
-type onceStore interface {
-	// PutAgentIf stores a when there is no agent of its name, or when replace accepts
-	// the one there is. It reports whether it did; of several calls at once one does.
-	PutAgentIf(ctx context.Context, a Agent, replace func(cur Agent) bool) (bool, error)
 }
 
 var (
@@ -331,7 +296,7 @@ func (s *Service) CreateTenant(ctx context.Context, key, name, flushDir string) 
 	if err := s.flushDirFree(key, flushDir); err != nil {
 		return Tenant{}, err
 	}
-	t := Tenant{Key: key, Name: strings.TrimSpace(name), FlushDir: flushDir, CreatedAt: time.Now().UTC(), Life: newLife()}
+	t := Tenant{Key: key, Name: strings.TrimSpace(name), FlushDir: flushDir, CreatedAt: time.Now().UTC()}
 	if err := s.store.PutTenant(ctx, t); err != nil {
 		return Tenant{}, err
 	}
@@ -353,7 +318,7 @@ func (s *Service) EnsureTenant(ctx context.Context, key, flushDir string) error 
 	defer s.reloadDeferred(ctx)
 	t, ok := s.tenants[key]
 	if !ok {
-		t = Tenant{Key: key, CreatedAt: time.Now().UTC(), Life: newLife()}
+		t = Tenant{Key: key, CreatedAt: time.Now().UTC()}
 	}
 	if ok && (flushDir == "" || t.FlushDir == flushDir) {
 		return nil
@@ -361,10 +326,9 @@ func (s *Service) EnsureTenant(ctx context.Context, key, flushDir string) error 
 	if err := s.flushDirFree(key, flushDir); err != nil {
 		return err
 	}
-	if ok {
-		return s.putFlushDir(ctx, t, flushDir)
+	if flushDir != "" {
+		t.FlushDir = flushDir
 	}
-	t.FlushDir = flushDir
 	return s.store.PutTenant(ctx, t)
 }
 
@@ -383,36 +347,8 @@ func (s *Service) SetFlushDir(ctx context.Context, key, dir string) error {
 	if err := s.flushDirFree(key, dir); err != nil {
 		return err
 	}
-	return s.putFlushDir(ctx, t, dir)
-}
-
-// putFlushDir changes the one field, and not back what another replica changed in
-// the others.
-func (s *Service) putFlushDir(ctx context.Context, t Tenant, dir string) error {
-	if st, ok := s.store.(tenantUpdater); ok {
-		return st.UpdateTenant(ctx, t.Key, func(cur *Tenant) error { cur.FlushDir = dir; return nil })
-	}
 	t.FlushDir = dir
 	return s.store.PutTenant(ctx, t)
-}
-
-// tenantUpdater is a Store that changes a tenant in place: it reads the record,
-// applies f and writes it back on the version it read.
-type tenantUpdater interface {
-	UpdateTenant(ctx context.Context, key string, f func(*Tenant) error) error
-}
-
-// SetMapSources replaces the repositories tenant's maps may come from. The caller
-// has checked them.
-func (s *Service) SetMapSources(ctx context.Context, key string, sources []MapSource) error {
-	st, ok := s.store.(tenantUpdater)
-	if !ok {
-		return fmt.Errorf("map sources need a store in a cluster (-store cells)")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.reloadDeferred(ctx)
-	return st.UpdateTenant(ctx, key, func(t *Tenant) error { t.MapSources = sources; return nil })
 }
 
 func checkFlushDir(dir string) error {
@@ -692,9 +628,6 @@ const FirstAdminName = "admin"
 // creates the agent "admin" (or issues it a new token if it exists), with
 // every tenant and the given token lifetime, and returns the token: the
 // caller shows it once. Only its hash is kept, here as everywhere.
-//
-// Replicas that start together on one store make one admin: the store decides which
-// of them (onceStore), and the others return "".
 func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, error) {
 	s.mu.Lock()
 	now := s.now()
@@ -706,22 +639,6 @@ func (s *Service) EnsureAdmin(ctx context.Context, ttl time.Duration) (string, e
 	}
 	a, exists := s.agents[FirstAdminName]
 	s.mu.Unlock()
-	if once, ok := s.store.(onceStore); ok && (!exists || a.Admin) {
-		tok, h, err := newToken()
-		if err != nil {
-			return "", err
-		}
-		made, err := once.PutAgentIf(ctx, Agent{Name: FirstAdminName, Hash: h, Tenants: []string{"*"}, Admin: true, CreatedAt: s.now().UTC(), ExpiresAt: s.expiry(ttl)},
-			func(cur Agent) bool { return cur.Admin && cur.Expired(s.now()) })
-		if err != nil {
-			return "", err
-		}
-		err = s.Load(ctx)
-		if made { // it is shown this once, whatever else went wrong
-			return tok, nil
-		}
-		return "", err
-	}
 	if !exists {
 		return s.CreateAgent(ctx, FirstAdminName, []string{"*"}, true, ttl)
 	}

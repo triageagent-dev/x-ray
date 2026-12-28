@@ -2,34 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-- First part of ADR-073, not in use yet: `internal/shard` has the replica leases that can be ended, the shard map, and the leader's step that spreads 64 shards over the replicas (`TestReplicas_NeverTwoPrimariesUnderRandomFaults`, `TestLeader_*`, `TestLease_*`, `TestPlan_*`).
-- `-store cells`: every note's cell carries the number of its shard in a label. Notes without one get it within a minute (`TestLabelShards_GivesOlderNotesTheirShard`).
-- Second part of ADR-073, not in use yet: a replica holds only the shards the map gives it (`shard.Replica`) and follows their notes in the cluster with a watch, vectors included, writing nothing (`cellstore.Follower`; `TestReplicas_EachHoldsOnlyItsShards`, `TestFollower_*`, `TestReplica_StartsOverWhenItsLeaseIsEnded`). The tests run on an API server in memory (`internal/kubetest`) and, with `KUBEBUILDER_ASSETS`, on a real one.
-- Third part of ADR-073, not in use yet: the primary of a shard saves and forgets notes in the cluster, each write conditional on the version it was based on, and reports success only when every replica that answers searches has the change (`cellstore.Writer`, `shard.Replica.Confirm`; `TestWriter_*`). `TestWriter_NoConfirmedNoteIsMissedOrUndoneUnderFaults` runs 15 s of random faults, longer with `XRAY_FAULTS_FOR`.
-- `serve-snapshots -shards` shares the tenants among several replicas (ADR-073, phase 2). Any replica takes any tenant's request; one that does not hold the tenant passes it over the mesh to one that does, where the token is checked again (`TestShards_*`). Without the API server searches go on, with a note that they may be out of date, and nothing is said to be saved. A planned hand-over of a shard, and an orderly stop, first finish the writes under way (`TestWriter_AHandOverWaitsForTheWriteUnderWay`).
-- With `-shards`, limits for each tenant: `-tenant-requests`, `-tenant-writes-per-minute`, `-tenant-notes`, `-tenant-notes-mb`. The embedder takes searches before writes and writes before background work, and tenants in turn (`-embed-at-once`; `TestQueue_*`, `TestTenants_*`).
-- With `-shards` the web UI is the same on every replica: a sign-in or sign-out counts on all of them, a page about a tenant's memory comes from a replica that holds it and checks the caller again, `/projects` lists what all of them hold, and the live feed shows what happens on the others (`TestShards_TheUIIsTheSameOnEveryReplica`, `TestShards_TheLiveFeedShowsTheOtherReplicas`). `/status` and `/metrics` stay per replica.
-- `/readyz`: with `-shards` a replica is ready when it knows who holds what.
-- Chart: `shards.enabled` with `replicaCount` 2 or more, a disruption budget, and pods spread over nodes (`examples/values-snapshots-shards.yaml`). The first time, update with `strategy.type: Recreate`.
-- `hack/shard-load`: the test of `-shards` on a cluster. Its results are in ADR-073.
-- **In a cluster (`-store cells`) a tenant's maps come from an OCI registry (ADR-074).** The server embeds none of them and keeps a reference by digest.
-  - `xray graph push -to <registry/repository>` embeds a map on the person's machine and pushes it with their own login (`TestPushToARegistry_*`). With `-tenant` it first compares the local embedding model with the server's by the vector of one sentence, encrypts with the tenant's key when there is one, and gives the server the reference; `-ref` adds a map that is in a registry already.
-  - `tenant_set_map_sources` (`/mcp/admin`) sets the repositories a tenant's maps may come from, with which login, whether only encrypted ones, and whether the tenant's agents may add them. A tenant starts with none. Taking a source away stops its maps at once (`TestWithdrawnSource_*`).
-  - `-map-credentials-dir` has the registry logins and `-map-keys-dir` a key for each tenant (`TestFetch_UsesOnlyTheLoginTheSourceNames`, `TestKeys_EachTenantsOwnOnly`).
-  - The file is lines with vectors, bounded as it is read, not a snapshot (`TestMapArtifact_*`).
-- The list of a tenant's maps (`GET /mcp/t/<tenant>/maps`) tells how the server embeds.
-
-### Changed
-- **Breaking, `-store cells` only: a tenant's map is no longer uploaded to the server.** Maps uploaded with 2.23.0 and 2.24.0 are not served any more. `xray graph push -list` shows them as `uploaded`; push them to a registry instead, or remove them with `-delete`. A server with a SQLite store works as before (`TestMapRefs_NoUploads`, `TestUploads_AreListedAndRemovedButNotServed`).
-- `-store cells`: a forgotten note leaves an empty cell for ten minutes, so a write that was delayed on its way cannot bring the note back (`TestForget_ADelayedCreateDoesNotBringTheNoteBack`, `TestSweepMarks_RemovesAMarkOnlyAfterItsTime`). Nothing of the note stays in it. Forgetting now needs the right to update cells, which saving a note already needs.
-
-### Fixed
-- Replicas that started together on an empty `-store cells` each showed a first admin token, and only one of them worked. One replica makes it and shows it (`TestAccess_ReplicasThatStartTogetherMakeOneAdmin`).
-- Chart: the embedder gets as many threads as its CPU limit, unless `--threads` is in its args. Without that llama.cpp took one for every second core of the node and was throttled.
-- Two free notes (saved without project and name) within the same millisecond got the same name, and the second replaced the first. The name of a free note now ends in a random part (`TestRemember_FreeNotesOfOneMomentHaveNamesOfTheirOwn`). Notes saved before keep their names.
-- Mesh: a request to one replica by name failed in the moment between the connection and that replica saying its name. It waits up to two seconds for the name (`TestRequest_WaitsForAPeerThatHasNotSaidItsName`). A sign-in completed on another replica right after the two connected could be refused by this.
-
 ## [2.24.0] - 2026-12-27
 
 ### Added

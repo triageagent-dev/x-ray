@@ -890,15 +890,3 @@ func TestEmbedEach_StopsWhenTheEmbedderFailsThreeTimesInARow(t *testing.T) {
 		t.Fatalf("%d calls for %d texts: one batch, then %d one by one", calls, len(texts), embedEachFailures)
 	}
 }
-
-// Free notes saved within one millisecond are all kept: each has a name of its own.
-func TestRemember_FreeNotesOfOneMomentHaveNamesOfTheirOwn(t *testing.T) {
-	at, seen := time.Now(), map[string]bool{}
-	for range 1000 {
-		rel, _, _ := noteResult(Note{Text: "x", Title: "same"}, at, time.Time{})
-		if seen[rel] {
-			t.Fatalf("two notes are named %s", rel)
-		}
-		seen[rel] = true
-	}
-}

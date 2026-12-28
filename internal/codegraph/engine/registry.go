@@ -55,7 +55,6 @@ type projectEntry struct {
 	notesOnly   bool              // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
 	owned       bool              // a tenant's own map (ownedmaps.go): it leaves only through RemoveOwnedMap
 	storeBacked bool              // the map lives in the registry's NotesStore, not in a snapshot file: flush writes rows
-	followed    bool              // store-backed, and another replica writes it (follow.go): no change is made or stored here
 	unembedded  bool              // store-backed or owned, with nodes that have no vector of this server's embedder: EmbedStoredNotes or EmbedOwnedMaps embeds them
 	embedding   bool              // embedStoredNotes is running for this entry
 	stale       map[string]string // registerStoredNotes → loadEntry: Indexer.stale of the map
@@ -561,10 +560,6 @@ func (r *Registry) flush(ctx context.Context, e *projectEntry) (err error) {
 	if e.removed {
 		e.mu.Unlock()
 		return fmt.Errorf("map %q was removed", e.label)
-	}
-	if e.followed {
-		e.mu.Unlock()
-		return fmt.Errorf("map %q: %w", e.label, ErrFollowed)
 	}
 	e.dirty = false
 	ixr := e.ixr

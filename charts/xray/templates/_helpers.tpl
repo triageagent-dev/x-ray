@@ -9,32 +9,17 @@ voice.contextTargetTokens), each appending one flag.
 {{- if and (gt (int (.Values.replicaCount | default 1)) 1) (not (has "graph" .Values.args)) }}true{{- end -}}
 {{- end -}}
 
-{{/* `xray graph serve-snapshots` whose replicas share the tenants (ADR-073). */}}
-{{- define "xray.sharded" -}}
-{{- if (.Values.shards | default dict).enabled -}}
-{{- $args := join " " .Values.args -}}
-{{- if not (and (has "serve-snapshots" .Values.args) (regexMatch "(^| )--?store[= ]cells( |$)" $args) (regexMatch "(^| )--?require-token( |$|=true)" $args)) -}}
-{{- fail "shards.enabled is for `xray graph serve-snapshots` with -store=cells and -require-token" -}}
-{{- end -}}
-true
-{{- end -}}
-{{- end -}}
-
-{{/* `xray graph serve-snapshots` that takes notes (a store, or -writable) keeps them in one process unless its replicas share them: a second one would answer from an old copy (ADR-071). */}}
+{{/* `xray graph serve-snapshots` that takes notes (a store, or -writable) keeps them in one process: a second one would answer from an old copy (ADR-071). */}}
 {{- define "xray.oneReplicaOnly" -}}
-{{- if and (gt (int (.Values.replicaCount | default 1)) 1) (not (include "xray.sharded" .)) (has "graph" .Values.args) (regexMatch "(^| )--?(store(-path)?[= ]|writable( |$|=true))" (join " " .Values.args)) -}}
-{{- fail "replicaCount must be 1: `xray graph serve-snapshots` with -store, -store-path or -writable keeps the notes in the memory of one process. For more than one, set shards.enabled (with -store=cells). Otherwise a second replica answers from an old copy; set strategy.type to Recreate too, so that an update runs no two at once." -}}
+{{- if and (gt (int (.Values.replicaCount | default 1)) 1) (has "graph" .Values.args) (regexMatch "(^| )--?(store(-path)?[= ]|writable( |$|=true))" (join " " .Values.args)) -}}
+{{- fail "replicaCount must be 1: `xray graph serve-snapshots` with -store, -store-path or -writable keeps the notes in the memory of one process. A second replica answers from an old copy. Set strategy.type to Recreate too, so that an update runs no two at once." -}}
 {{- end -}}
-{{- end -}}
-
-{{- define "xray.meshPort" -}}
-{{- if include "xray.sharded" . -}}{{ (.Values.shards | default dict).meshPort | default 8087 }}{{- else -}}{{ (.Values.mesh | default dict).port | default 8085 }}{{- end -}}
 {{- end -}}
 
 {{/* The replica mesh (ADR-068): on by itself above one replica, or with mesh.enabled. dig-safe: an upgrade with --reuse-values may carry values that predate the key. */}}
 {{- define "xray.mesh" -}}
 {{- $mesh := .Values.mesh | default dict -}}
-{{- if or $mesh.enabled (include "xray.replicated" .) (include "xray.sharded" .) }}true{{- end -}}
+{{- if or $mesh.enabled (include "xray.replicated" .) }}true{{- end -}}
 {{- end -}}
 
 {{/* HTTPS on the main port of `xray graph serve-snapshots`, the only server with -tls-dir. */}}
@@ -61,15 +46,11 @@ true
 {{- if or .Values.leaderElect (include "xray.replicated" .) }}
 - --leader-elect
 {{- end }}
-{{- if include "xray.sharded" . }}
-- -shards
-- -shard-readers={{ .Values.shards.readers | default 1 }}
-- -tenant-maps=0
-{{- end }}
 {{- if include "xray.mesh" . }}
+{{- $mesh := .Values.mesh | default dict }}
 - --mesh-tls-dir=/etc/xray/mesh-tls
-- --mesh-address=:{{ include "xray.meshPort" . }}
-- --mesh-port={{ include "xray.meshPort" . }}
+- --mesh-address=:{{ $mesh.port | default 8085 }}
+- --mesh-port={{ $mesh.port | default 8085 }}
 - --mesh-service={{ .Release.Name }}-mesh.{{ .Values.namespace }}.svc
 {{- end }}
 {{- if .Values.voice.sessionResumption }}
@@ -182,7 +163,7 @@ Container ports for the xray container, generated from values.
 {{- end }}
 {{- if include "xray.mesh" . }}
 - name: mesh
-  containerPort: {{ include "xray.meshPort" . }}
+  containerPort: {{ (.Values.mesh | default dict).port | default 8085 }}
 {{- end }}
 {{- end -}}
 
@@ -195,18 +176,6 @@ llama.cpp embedder args — a plain list driven entirely from
 {{- if .Values.embedding.sidecar.podOnly }}
 - --host
 - 127.0.0.1
-{{- end }}
-{{- /* As many threads as the CPU limit. By itself llama.cpp takes one for every second core of the node, and is throttled under a smaller limit: seconds for a text instead of a tenth. */}}
-{{- $cpu := toString (((.Values.embedding.sidecar.resources | default dict).limits | default dict).cpu | default "") }}
-{{- if and $cpu (not (has "--threads" .Values.embedding.sidecar.args)) }}
-{{- $n := 1 }}
-{{- if hasSuffix "m" $cpu }}{{ $n = max 1 (ceil (divf (float64 (trimSuffix "m" $cpu)) 1000.0) | int) }}{{ else }}{{ $n = max 1 (ceil (float64 $cpu) | int) }}{{ end }}
-- --threads
-- {{ $n | quote }}
-{{- if not (has "--threads-batch" .Values.embedding.sidecar.args) }}
-- --threads-batch
-- {{ $n | quote }}
-{{- end }}
 {{- end }}
 {{- end -}}
 

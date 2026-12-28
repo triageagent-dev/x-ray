@@ -125,7 +125,7 @@ func (n *Notes) Labels(ctx context.Context) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	for _, c := range cells {
-		if l := c.Annotations[annMap]; l != "" && !forgotten(&c) {
+		if l := c.Annotations[annMap]; l != "" {
 			seen[l] = true
 		}
 	}
@@ -145,18 +145,34 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 	d := &engine.NotesData{Files: map[string]parser.Result{}, Cache: map[string][]float32{}, Fingerprints: map[string]string{}}
 	known := map[string]seenCell{}
 	for _, c := range cells {
-		sn, blob, vb, err := decodeNote(&c)
-		if err != nil {
-			return nil, err
-		}
-		if len(blob) == 0 {
+		raw, ok := c.Spec.Data["result"]
+		if !ok {
 			continue
 		}
-		d.Files[sn.Rel] = sn.Result
-		seen := seenCell{hash: c.Annotations[annHash], fp: sn.Fingerprint, note: sum(string(blob))}
-		if text := noteText(sn.Result); text != "" && vb != nil {
-			d.Cache[text] = sn.Vec
-			d.Fingerprints[text] = sn.Fingerprint
+		b, err := base64.StdEncoding.DecodeString(raw.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+		}
+		var res parser.Result
+		if err := json.Unmarshal(b, &res); err != nil {
+			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+		}
+		rel := c.Annotations[annRel]
+		d.Files[rel] = res
+		blob, err := json.Marshal(res)
+		if err != nil {
+			return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+		}
+		seen := seenCell{hash: c.Annotations[annHash], fp: c.Annotations[annVecFP], note: sum(string(blob))}
+		var vb []byte
+		if v, ok := c.Spec.Data["vec"]; ok {
+			if vb, err = base64.StdEncoding.DecodeString(v.Bytes); err != nil {
+				return nil, fmt.Errorf("note cell %s: %w", c.Name, err)
+			}
+			if text := noteText(res); text != "" {
+				d.Cache[text] = decodeVec(vb)
+				d.Fingerprints[text] = c.Annotations[annVecFP]
+			}
 		}
 		// 2.22.0 and 2.22.1 had the fingerprint in the hash. Such a cell is up to
 		// date; without this the first write of the map would update every one.
@@ -172,33 +188,6 @@ func (n *Notes) Load(ctx context.Context, label string) (*engine.NotesData, erro
 		return nil, nil
 	}
 	return d, nil
-}
-
-// decodeNote reads the note of a cell. A cell without one, the mark of a forgotten
-// note, gives no blob. blob is the note as Sync writes it, vb its vector's bytes.
-func decodeNote(c *mcell.MemoryCell) (n engine.StoredNote, blob, vb []byte, err error) {
-	n.Rel, n.Fingerprint = c.Annotations[annRel], c.Annotations[annVecFP]
-	raw, ok := c.Spec.Data["result"]
-	if !ok {
-		return n, nil, nil, nil
-	}
-	b, err := base64.StdEncoding.DecodeString(raw.Bytes)
-	if err != nil {
-		return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-	}
-	if err := json.Unmarshal(b, &n.Result); err != nil {
-		return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-	}
-	if blob, err = json.Marshal(n.Result); err != nil {
-		return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-	}
-	if v, ok := c.Spec.Data["vec"]; ok {
-		if vb, err = base64.StdEncoding.DecodeString(v.Bytes); err != nil {
-			return n, nil, nil, fmt.Errorf("note cell %s: %w", c.Name, err)
-		}
-		n.Vec = decodeVec(vb)
-	}
-	return n, blob, vb, nil
 }
 
 // noteText is the text a note is embedded by: the node's Content, as the index
@@ -277,7 +266,26 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 			})
 			continue
 		}
-		cell := n.noteCell(label, rel, res, blob, vec, fp)
+		ann := map[string]string{annHash: h, annMap: label, annRel: rel}
+		if fp != "" {
+			ann[annVecFP] = fp
+		}
+		cell := &mcell.MemoryCell{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: n.ns,
+				Labels:      map[string]string{labelKind: "notes", labelMap: sum(label)[:32]},
+				Annotations: ann,
+			},
+			Spec: mcell.MemoryCellSpec{
+				ID: name, Kind: kindNote, Scope: "private", Subject: label,
+				Title: titleOf(res, rel), Content: previewOf(res), Confidence: "1.0", Status: "active",
+				CreatedAt: now(), UpdatedAt: now(),
+				Data: map[string]mcell.DataEntry{"result": {Bytes: b64(blob), Mime: "application/json"}},
+			},
+		}
+		if len(vec) > 0 {
+			cell.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
+		}
 		held[name] = seenCell{} // a write can land and still report an error: the next call writes it as is again
 		if err := n.upsert(ctx, cell); err != nil {
 			return err
@@ -286,7 +294,7 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 	}
 	for name := range known {
 		if _, ok := next[name]; !ok {
-			if err := n.mark(ctx, name); err != nil {
+			if err := n.c.Delete(ctx, &mcell.MemoryCell{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: n.ns}}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
 			delete(held, name)
@@ -307,35 +315,13 @@ func (n *Notes) Sync(ctx context.Context, label string, d engine.NotesData) erro
 	return nil
 }
 
-// noteCell is the cell of a note; blob is res as JSON.
-func (n *Notes) noteCell(label, rel string, res parser.Result, blob []byte, vec []float32, fp string) *mcell.MemoryCell {
-	name := noteCellName(label, rel)
-	ann := map[string]string{annHash: cellHash(blob, encodeVec(vec)), annMap: label, annRel: rel}
-	if fp != "" {
-		ann[annVecFP] = fp
-	}
-	cell := &mcell.MemoryCell{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: n.ns, Labels: noteLabels(label), Annotations: ann},
-		Spec: mcell.MemoryCellSpec{
-			ID: name, Kind: kindNote, Scope: "private", Subject: label,
-			Title: titleOf(res, rel), Content: previewOf(res), Confidence: "1.0", Status: "active",
-			CreatedAt: now(), UpdatedAt: now(),
-			Data: map[string]mcell.DataEntry{"result": {Bytes: b64(blob), Mime: "application/json"}},
-		},
-	}
-	if len(vec) > 0 {
-		cell.Spec.Data["vec"] = mcell.DataEntry{Bytes: b64(encodeVec(vec)), Mime: "application/octet-stream"}
-	}
-	return cell
-}
-
 func (n *Notes) Delete(ctx context.Context, label string) error {
 	cells, err := n.list(ctx, mapSelector(label))
 	if err != nil {
 		return err
 	}
 	for i := range cells {
-		if err := n.mark(ctx, cells[i].Name); err != nil {
+		if err := n.c.Delete(ctx, &cells[i]); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}
@@ -414,19 +400,11 @@ func upsertCell(ctx context.Context, c client.Client, cell *mcell.MemoryCell) er
 	if err != nil {
 		return err
 	}
-	replaceCell(&cur, cell)
-	return c.Update(ctx, &cur)
-}
-
-// replaceCell gives cur the content of cell.
-func replaceCell(cur, cell *mcell.MemoryCell) {
-	created := cur.Spec.CreatedAt
-	if forgotten(cur) {
-		created = cell.Spec.CreatedAt // a note under the name of a forgotten one is a new note
-	}
 	cur.Labels, cur.Annotations = cell.Labels, cell.Annotations
+	created := cur.Spec.CreatedAt
 	cur.Spec = cell.Spec
 	cur.Spec.CreatedAt = created
+	return c.Update(ctx, &cur)
 }
 
 func titleOf(r parser.Result, rel string) string {
@@ -490,9 +468,6 @@ type tenantJSON struct {
 	Name      string    `json:"name,omitempty"`
 	FlushDir  string    `json:"flush_dir,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
-
-	Life       string             `json:"life,omitempty"`
-	MapSources []access.MapSource `json:"map_sources,omitempty"`
 }
 
 // agentJSON has the fields of access.Agent (the stored form differs only in
@@ -544,7 +519,7 @@ func (a *Access) Tenants(ctx context.Context) ([]access.Tenant, error) {
 		if err := decode(c, &t); err != nil {
 			return nil, err
 		}
-		out = append(out, access.Tenant(t))
+		out = append(out, access.Tenant{Key: t.Key, Name: t.Name, FlushDir: t.FlushDir, CreatedAt: t.CreatedAt})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil
@@ -580,90 +555,23 @@ func decode(c mcell.MemoryCell, v any) error {
 }
 
 func (a *Access) put(ctx context.Context, name, kind, title string, rec any) error {
-	cell, err := a.cell(name, kind, title, rec)
+	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	return upsertCell(ctx, a.c, cell)
-}
-
-func (a *Access) cell(name, kind, title string, rec any) (*mcell.MemoryCell, error) {
-	b, err := json.Marshal(rec)
-	if err != nil {
-		return nil, err
-	}
-	return &mcell.MemoryCell{
+	cell := &mcell.MemoryCell{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: a.ns, Labels: map[string]string{labelKind: kind}},
 		Spec: mcell.MemoryCellSpec{
 			ID: name, Kind: "x-ray-" + kind, Scope: "private", Title: title, Content: title, Confidence: "1.0", Status: "active",
 			CreatedAt: now(), UpdatedAt: now(),
 			Data: map[string]mcell.DataEntry{"record": {Bytes: b64(b), Mime: "application/json"}},
 		},
-	}, nil
-}
-
-// PutAgentIf stores g when there is no agent of its name, or when replace accepts the
-// one there is. Of several replicas that try at once, one succeeds: the create, or
-// the update of the version that was read.
-func (a *Access) PutAgentIf(ctx context.Context, g access.Agent, replace func(access.Agent) bool) (bool, error) {
-	next, err := a.cell(agentCell(g.Name), "agent", g.Name, agentJSON(g))
-	if err != nil {
-		return false, err
 	}
-	if err = a.c.Create(ctx, next); err == nil || !apierrors.IsAlreadyExists(err) {
-		return err == nil, err
-	}
-	var cur mcell.MemoryCell
-	if err := a.c.Get(ctx, client.ObjectKeyFromObject(next), &cur); err != nil {
-		return false, err
-	}
-	var j agentJSON
-	if err := decode(cur, &j); err != nil {
-		return false, err
-	}
-	if !replace(access.Agent(j)) {
-		return false, nil
-	}
-	replaceCell(&cur, next)
-	if err := a.c.Update(ctx, &cur); err != nil {
-		if apierrors.IsConflict(err) {
-			return false, nil // another replica was first
-		}
-		return false, err
-	}
-	return true, nil
+	return upsertCell(ctx, a.c, cell)
 }
 
 func (a *Access) PutTenant(ctx context.Context, t access.Tenant) error {
-	return a.put(ctx, tenantCell(t.Key), "tenant", t.Key, tenantJSON(t))
-}
-
-// UpdateTenant changes the tenant's cell on the version it read (access.tenantUpdater).
-func (a *Access) UpdateTenant(ctx context.Context, key string, f func(*access.Tenant) error) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var cell mcell.MemoryCell
-		if err := a.c.Get(ctx, client.ObjectKey{Namespace: a.ns, Name: tenantCell(key)}, &cell); err != nil {
-			if apierrors.IsNotFound(err) {
-				return fmt.Errorf("no tenant %q", key)
-			}
-			return err
-		}
-		var j tenantJSON
-		if err := decode(cell, &j); err != nil {
-			return err
-		}
-		t := access.Tenant(j)
-		if err := f(&t); err != nil {
-			return err
-		}
-		b, err := json.Marshal(tenantJSON(t))
-		if err != nil {
-			return err
-		}
-		cell.Spec.Data = map[string]mcell.DataEntry{"record": {Bytes: b64(b), Mime: "application/json"}}
-		cell.Spec.UpdatedAt = now()
-		return a.c.Update(ctx, &cell)
-	})
+	return a.put(ctx, tenantCell(t.Key), "tenant", t.Key, tenantJSON{Key: t.Key, Name: t.Name, FlushDir: t.FlushDir, CreatedAt: t.CreatedAt})
 }
 
 func (a *Access) PutAgent(ctx context.Context, g access.Agent) error {

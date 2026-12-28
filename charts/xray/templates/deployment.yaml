@@ -31,18 +31,6 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ .Release.Name }}
-      {{- if include "xray.sharded" . }}
-      # Time to finish the writes under way and hand the shards over.
-      terminationGracePeriodSeconds: 60
-      # The holders of a shard are of use on different nodes only.
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              app: {{ .Release.Name }}
-      {{- end }}
       # NOTE: OCI image-volume mounts for mental maps are removed — maps are now
       # delivered in-band via MemoryCells (Data["graph"] → CellSyncer.AddSnapshotBytes),
       # so no /snapshots mount is needed. The server still builds the map registry
@@ -98,16 +86,10 @@ spec:
             periodSeconds: {{ .Values.probes.liveness.periodSeconds | default 15 }}
           readinessProbe:
             httpGet:
-              path: {{ if include "xray.sharded" . }}/readyz{{ else }}/healthz{{ end }}
+              path: /healthz
               port: {{ if include "xray.serverTLS" . }}health{{ else }}http{{ end }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds | default 5 }}
-            {{- if include "xray.sharded" . }}
-            # A replica that is cut off from the others says so here, and gets no more agents.
-            periodSeconds: 3
-            failureThreshold: 2
-            {{- else }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds | default 10 }}
-            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- if .Values.embedding.sidecar.enabled }}

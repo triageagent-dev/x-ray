@@ -190,19 +190,3 @@ jobs:
           echo 'two replicas of serve-snapshots with a store must not render' >&2
           exit 1
         fi
-        # Unless they share the tenants (ADR-073).
-        helm template xray charts/xray -n xray -f charts/xray/examples/values-snapshots-cells.yaml \
-          -f charts/xray/examples/values-snapshots-shards.yaml > /tmp/shards.yaml
-        for want in '- -shards$' '- --mesh-port=8087' 'name: xray-mesh-tls' 'path: /readyz' 'kind: PodDisruptionBudget' 'coordination.k8s.io'; do
-          grep -q -e "$want" /tmp/shards.yaml || { echo "the sharded render lacks: $want" >&2; exit 1; }
-        done
-        if grep -q -e '- --leader-elect' /tmp/shards.yaml; then
-          echo 'the sharded render carries a flag only the memory server has' >&2
-          exit 1
-        fi
-        if helm template xray charts/xray -n xray --set shards.enabled=true > /dev/null 2>&1; then
-          echo 'shards of the memory server must not render' >&2
-          exit 1
-        fi
-        # The embedder has as many threads as its CPU limit.
-        helm template xray charts/xray -n xray --set embedding.sidecar.resources.limits.cpu=2500m | grep -A1 -e '- --threads$' | grep -q '"3"'

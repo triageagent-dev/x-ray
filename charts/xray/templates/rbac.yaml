@@ -45,13 +45,6 @@ rules:
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update"]
   {{- end }}
-  {{- if include "xray.sharded" . }}
-  # Shards (ADR-073): the leader's Lease, and one for each replica, which the leader
-  # ends when the replica is gone and deletes later.
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "delete"]
-  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

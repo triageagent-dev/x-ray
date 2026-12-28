@@ -36,8 +36,6 @@ const (
 	uploadSlots = 4
 	// uploadTime is how long one may take to arrive and be stored.
 	uploadTime = 5 * time.Minute
-	// modelWait is how long a list of maps waits for the embedder.
-	modelWait = 3 * time.Second
 )
 
 // tenantMapsPath splits /mcp/t/<tenant>/maps[/<name>]. ok is false for any other
@@ -87,15 +85,7 @@ func (t *tenantRouter) serveMaps(w http.ResponseWriter, r *http.Request, tenant 
 			http.Error(w, "the maps cannot be read now", http.StatusInternalServerError)
 			return
 		}
-		out := map[string]any{"maps": maps, "limits": map[string]any{"maps": t.maps.MaxMaps, "uploadBytes": t.maps.MaxBytes, "nodes": t.maps.MaxNodes}}
-		ctx, cancel := context.WithTimeout(r.Context(), modelWait)
-		defer cancel()
-		if m, err := t.reg.MapModel(ctx); err == nil {
-			out["model"] = m
-		} else { // the list is still worth having
-			t.logger.Warn().Err(err).Msg("tenant maps: the embedder does not answer, so the list does not tell the model")
-		}
-		writeJSON(w, out)
+		writeJSON(w, map[string]any{"maps": maps, "limits": map[string]any{"maps": t.maps.MaxMaps, "uploadBytes": t.maps.MaxBytes, "nodes": t.maps.MaxNodes}})
 	case name != "" && r.Method == http.MethodPut:
 		if t.maps.MaxMaps <= 0 {
 			http.Error(w, "this server takes no maps from tenants (-tenant-maps 0)", http.StatusForbidden)
@@ -172,14 +162,12 @@ func runPush(argv []string) error {
 	remove := fs.Bool("delete", false, "delete the map -name and stop")
 	followSymlinks := fs.Bool("follow-symlinks", false, "descend into symlinked directories")
 	keyPath := snapshotKeyFlag(fs)
-	reg := registerRegistryPushFlags(fs)
-	refFlag := fs.String("ref", "", "give the server this map, which is in a registry already: registry/repository@sha256:..., as -to printed it")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: xray graph push -tenant <tenant> [-name docs] <folder | map.graph.gob.gz>\n       xray graph push -tenant <tenant> -list\n       xray graph push -tenant <tenant> -name docs -delete\n       xray graph push -to <registry/repository> [-tenant <tenant>] <folder | map.graph.gob.gz>\n       xray graph push -tenant <tenant> -name docs -ref <registry/repository@sha256:...>")
+		fmt.Fprintln(fs.Output(), "usage: xray graph push -tenant <tenant> [-name docs] <folder | map.graph.gob.gz>\n       xray graph push -tenant <tenant> -list\n       xray graph push -tenant <tenant> -name docs -delete")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(argv)
-	if !access.ValidTenantKey(*tenant) && (*reg.to == "" || *tenant != "") {
+	if !access.ValidTenantKey(*tenant) {
 		return fmt.Errorf("-tenant is required: a tenant key, e.g. acme")
 	}
 	token := os.Getenv(envAuthToken)
@@ -204,9 +192,6 @@ func runPush(argv []string) error {
 		}
 	}
 	maps := base.String() + "/mcp/t/" + *tenant + "/maps"
-	if *reg.to != "" && (*list || *remove) {
-		return fmt.Errorf("-to goes with neither -list nor -delete")
-	}
 	if *list {
 		return pushRequest(http.MethodGet, maps, token, nil, pushTLS)
 	}
@@ -225,33 +210,15 @@ func runPush(argv []string) error {
 	if *remove {
 		return pushRequest(http.MethodDelete, maps+"/"+*name, token, nil, pushTLS)
 	}
-	if *refFlag != "" {
-		if target != "" || *reg.to != "" || *tenant == "" {
-			return fmt.Errorf("-ref goes with -tenant and -name alone")
-		}
-		return putMapRef(maps, *name, token, *refFlag, pushTLS)
-	}
 	if target == "" || fs.NArg() > 1 {
 		fs.Usage()
 		return fmt.Errorf("give one folder or one .graph.gob.gz file")
 	}
 
-	fi, err := os.Stat(target)
-	if err != nil {
-		return err
-	}
-	var toRegistry *registryPush
-	if *reg.to != "" {
-		var ask func() (*serverInfo, error)
-		if *tenant != "" {
-			ask = func() (*serverInfo, error) { return askInfo(maps, token, pushTLS) }
-		}
-		if toRegistry, err = reg.prepare(context.Background(), *name, ask); err != nil {
-			return err
-		}
-	}
 	var snap *engine.Snapshot
-	if fi.IsDir() {
+	if fi, err := os.Stat(target); err != nil {
+		return err
+	} else if fi.IsDir() {
 		if snap, err = buildPushMap(context.Background(), *name, target, *followSymlinks); err != nil {
 			return err
 		}
@@ -266,17 +233,6 @@ func runPush(argv []string) error {
 	}
 	if *summary != "" {
 		snap.Header.Summary, snap.Header.SummarySource = *summary, "explicit"
-		snap.Header.SummaryVec = nil // that of the old summary
-	}
-	if toRegistry != nil {
-		ref, err := toRegistry.push(context.Background(), snap)
-		if err != nil || !toRegistry.references {
-			return err
-		}
-		if err := putMapRef(maps, *name, token, ref, pushTLS); err != nil {
-			return fmt.Errorf("the map is in the registry, but the server did not take it: %w\nan admin can add it: xray graph push -server %s -tenant %s -name %s -ref %s", err, base, *tenant, *name, ref)
-		}
-		return nil
 	}
 	fmt.Fprintf(os.Stderr, "sending %d nodes from %d files as map %q of tenant %q\n", snap.Header.Nodes, len(snap.Body.Files), *name, *tenant)
 	pr, pw := io.Pipe()
@@ -286,28 +242,9 @@ func runPush(argv []string) error {
 }
 
 func pushRequest(method, u, token string, body io.Reader, tlsCfg *tls.Config) error {
-	b, err := askServer(method, u, token, body, tlsCfg)
-	if err != nil {
-		return err
-	}
-	var v map[string]any
-	if json.Unmarshal(b, &v) != nil {
-		return errNotServeSnapshots(u)
-	}
-	delete(v, "model") // hundreds of numbers, for push -to and not for a person
-	out, _ := json.MarshalIndent(v, "", "  ")
-	fmt.Println(string(out))
-	return nil
-}
-
-func errNotServeSnapshots(u string) error {
-	return fmt.Errorf("%s does not answer as serve-snapshots (is the server older than tenant maps?)", u)
-}
-
-func askServer(method, u, token string, body io.Reader, tlsCfg *tls.Config) ([]byte, error) {
 	req, err := http.NewRequest(method, u, body)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -324,17 +261,23 @@ func askServer(method, u, token string, body io.Reader, tlsCfg *tls.Config) ([]b
 	if err != nil {
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" {
-			return nil, fmt.Errorf("cannot reach the server: %w", err)
+			return fmt.Errorf("cannot reach the server: %w", err)
 		}
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the server answered %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("the server answered %s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
-	return b, nil
+	var v any
+	if json.Unmarshal(b, &v) != nil {
+		return fmt.Errorf("%s does not answer as serve-snapshots (is the server older than tenant maps?)", u)
+	}
+	out, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(out))
+	return nil
 }
