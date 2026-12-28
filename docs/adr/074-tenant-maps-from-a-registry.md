@@ -1,7 +1,7 @@
 # ADR-074: A Tenant's Maps Come From a Registry
 
-**Status:** Proposed. For a server in a cluster (`-store cells`) it replaces the uploads of ADR-072 (decisions 2 to 5) and fills
-in section 8 of ADR-073. A standalone server (SQLite) keeps ADR-072 as it is.
+**Status:** Phase 1 built, the rest proposed. For a server in a cluster (`-store cells`) it replaces the uploads of ADR-072
+(decisions 2 to 5) and fills in section 8 of ADR-073. A standalone server (SQLite) keeps ADR-072 as it is.
 
 ## Context
 
@@ -85,8 +85,9 @@ ADR-072 (gzip over one JSON record a line), in age when encrypted, with two addi
 It is **not** a snapshot file. A snapshot is gob, which is not made for hostile input, and this file comes from outside.
 The operator's own `graphRef` cells stay as they are (ADR-056): snapshot files, shared with every tenant.
 
-The reader refuses, before it holds the data: more bytes than `-tenant-map-mb` (from the manifest, and again while
-reading), an unpacked size over 16 times that, a line over 1 MiB, more than `-tenant-map-nodes` nodes or ten times
+The reader refuses, before it holds the data: more bytes than `-tenant-map-mb` and the vectors of
+`-tenant-map-nodes` nodes take (from the manifest, and again while reading), an unpacked size over 16 times
+`-tenant-map-mb` and those vectors, a line over 1 MiB, more than `-tenant-map-nodes` nodes or ten times
 as many edges, a digest that does not match, a node of kind `Memory`, a vector of the wrong length or with a number
 that is not finite. The map's label and the owner come from the reference's record, never from the file. It carries
 no path of the owner's machine.
@@ -96,9 +97,11 @@ no path of the owner's machine.
 Vectors of two models cannot be compared, and a name does not settle it: the same model is `nomic` on one machine and
 `nomic-embed-text` on another. So `GET …/maps` gives the server's fingerprint and one probe, a fixed sentence with
 the vector the server's model makes of it. `push` embeds that sentence with the local embedder **before** it builds, and
-stops when the two vectors differ (cosine under 0.98, a value to be measured in phase 1). The file then carries the server's
-fingerprint, and the server refuses a reference whose fingerprint is not its own. The probe guards against a mistake, not
-against a lie: a tenant's own vectors may be wrong on purpose, and that spoils only searches in its own map.
+stops when the two vectors differ (cosine under 0.85). Two builds of one model are not equal: the Q4 and Q8 builds of
+`nomic-embed-text-v1.5` give 0.93 to 0.96 for one sentence, while unlike sentences stay under 0.51. The file then
+carries the server's fingerprint, and the server refuses a reference whose fingerprint is not its own. The probe guards
+against a mistake, not against a lie: a tenant's own vectors may be wrong on purpose, and that spoils only searches in its
+own map.
 
 When the operator changes the server's model, the maps already there are found by their words only. With map embedding on, the
 worker embeds them again. Without it the list shows `"rebuild": true` until they are pushed again.
@@ -164,7 +167,9 @@ The worker can read every tenant's maps, as the server can. It answers no reques
 
 ## Phases
 
-1. **The file.** The format with vectors, its reader and limits, encryption for a tenant, `push` to a registry.
+1. **The file.** The format with vectors, its reader and limits, encryption for a tenant, `push` to a registry. Built:
+   `engine.EncodeMapArtifact`, `engine.DecodeMapArtifact`, `engine.MapModel`, `internal/mapregistry` (`TestMapArtifact_*`,
+   `TestMapModel_*`, `TestPull_*`, `TestPushToARegistry_*`). No server reads such a file yet.
 2. **The reference.** Sources, credentials, the pull, the cell, the routes. The uploads to a cluster are removed here.
 3. **With shards.** The watch, the pull on each holder, withdrawal.
 4. **Map embedding.** The worker, the vectors file, the chart. Then a test on a cluster: a replica killed during a pull, a

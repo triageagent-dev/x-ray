@@ -10,29 +10,45 @@ package engine
 // It carries no vectors: the server embeds with its own model, so whoever sends
 // the map needs no embedder, and no vector of another model can get in. It also
 // carries no path of the sender's machine.
+//
+// The same lines, as version 2, are the file a map has in a registry (ADR-074):
+// there the head names the model and every node may bring its vector.
 
 import (
 	"bufio"
 	"compress/gzip"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 
+	"filippo.io/age"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
 
 const (
-	mapWireVersion = 1
+	mapWireVersion     = 1
+	mapArtifactVersion = 2
 	// maxWireRecord bounds one line, so the text of one node.
 	maxWireRecord = 1 << 20
 	maxWireRel    = 1024
 )
 
-// ErrMapTooLarge is an upload over one of the server's limits.
-var ErrMapTooLarge = errors.New("map is too large")
+var (
+	// ErrMapTooLarge is an upload over one of the server's limits.
+	ErrMapTooLarge = errors.New("map is too large")
+	// ErrOtherModel is a map whose vectors were made for another embedding setup.
+	ErrOtherModel = errors.New("the map was embedded for another model")
+	// ErrMapKey is an encrypted map that the given key does not open.
+	ErrMapKey = errors.New("the map is not encrypted for this key")
+)
 
 // mapRecord is one line: the head (V), the file the next records belong to
 // (File), a node or an edge.
@@ -44,10 +60,80 @@ type mapRecord struct {
 	File          string           `json:"file,omitempty"`
 	Node          *parser.NodeInfo `json:"node,omitempty"`
 	Edge          *parser.EdgeInfo `json:"edge,omitempty"`
+	// Version 2 only. The head: the setup the vectors were made with, and the
+	// summary's. Vec is that of this node, or in the head that of the summary.
+	Model *EmbedFingerprint `json:"model,omitempty"`
+	Vec   wireVec           `json:"vec,omitempty"`
+}
+
+// wireVec is a vector as base64 of its little-endian float32 numbers.
+type wireVec []float32
+
+func (v wireVec) MarshalJSON() ([]byte, error) {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
+	}
+	return json.Marshal(b)
+}
+
+func (v *wireVec) UnmarshalJSON(j []byte) error {
+	var b []byte
+	if err := json.Unmarshal(j, &b); err != nil {
+		return err
+	}
+	if len(b)%4 != 0 {
+		return errors.New("a vector is not a row of 4-byte numbers")
+	}
+	out := make(wireVec, len(b)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))
+	}
+	*v = out
+	return nil
+}
+
+// check refuses a vector that search cannot compare with: of another length, or
+// with a length in space that is zero or no number.
+func (v wireVec) check(dims int) error {
+	if len(v) != dims {
+		return fmt.Errorf("a vector has %d numbers, not %d", len(v), dims)
+	}
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 || math.IsNaN(sum) || sum > math.MaxFloat32 {
+		return errors.New("a vector is zero, too large or holds something that is no number")
+	}
+	return nil
 }
 
 // EncodeMapUpload writes s as an upload.
-func EncodeMapUpload(w io.Writer, s *Snapshot) error {
+func EncodeMapUpload(w io.Writer, s *Snapshot) error { return encodeMap(w, s, mapWireVersion, false) }
+
+// EncodeMapArtifact writes s as the file a map has in a registry. With vectors,
+// every node must have one in s.Body.Cache, made as s.Header.Fingerprint says.
+// recipient is an age public key to encrypt for, "" for none.
+func EncodeMapArtifact(w io.Writer, s *Snapshot, vectors bool, recipient string) error {
+	if recipient == "" {
+		return encodeMap(w, s, mapArtifactVersion, vectors)
+	}
+	to, err := age.ParseX25519Recipient(strings.TrimSpace(recipient))
+	if err != nil {
+		return fmt.Errorf("the public key to encrypt for: %w", err)
+	}
+	aw, err := age.Encrypt(w, to)
+	if err != nil {
+		return err
+	}
+	if err := encodeMap(aw, s, mapArtifactVersion, vectors); err != nil {
+		return err
+	}
+	return aw.Close()
+}
+
+func encodeMap(w io.Writer, s *Snapshot, version int, vectors bool) error {
 	gz := gzip.NewWriter(w)
 	bw := bufio.NewWriter(gz)
 	put := func(r mapRecord) error {
@@ -65,7 +151,14 @@ func EncodeMapUpload(w io.Writer, s *Snapshot) error {
 	}
 	// The label is the sender's; the server gives the map its own.
 	summary := strings.TrimPrefix(s.Header.Summary, s.Header.Label+": ")
-	if err := put(mapRecord{V: mapWireVersion, Summary: summary, SummarySource: s.Header.SummarySource, Facts: s.Header.Facts}); err != nil {
+	head := mapRecord{V: version, Summary: summary, SummarySource: s.Header.SummarySource, Facts: s.Header.Facts}
+	if vectors {
+		head.Model, head.Vec = &s.Header.Fingerprint, s.Header.SummaryVec
+		if err := head.Vec.check(s.Header.Fingerprint.Dims); err != nil {
+			return fmt.Errorf("the summary: %w", err)
+		}
+	}
+	if err := put(head); err != nil {
 		return err
 	}
 	rels := make([]string, 0, len(s.Body.Files))
@@ -79,7 +172,17 @@ func EncodeMapUpload(w io.Writer, s *Snapshot) error {
 		}
 		res := s.Body.Files[rel]
 		for i := range res.Nodes {
-			if err := put(mapRecord{Node: &res.Nodes[i]}); err != nil {
+			if version == mapArtifactVersion && res.Nodes[i].Kind == memoryKind {
+				return errors.New("this map holds notes; a memory does not go into a registry")
+			}
+			rec := mapRecord{Node: &res.Nodes[i]}
+			if vectors {
+				rec.Vec = s.Body.Cache[index.NodeText(res.Nodes[i])]
+				if err := rec.Vec.check(s.Header.Fingerprint.Dims); err != nil {
+					return fmt.Errorf("%s: %w", res.Nodes[i].Qualified(), err)
+				}
+			}
+			if err := put(rec); err != nil {
 				return err
 			}
 		}
@@ -116,20 +219,78 @@ type MapLimits struct {
 // compresses about 4 to 8 times.
 const inflated = 16
 
+// vectorRoom is what the vectors of a full map may take on top of its text, packed
+// and unpacked. A vector is base64 in the lines, and gzip gets most of that back.
+func (l MapLimits) vectorRoom(dims int) (packed, unpacked int64) {
+	line := int64(base64.StdEncoding.EncodedLen(4*dims)) + 16 // with its name in the record
+	return int64(l.MaxNodes+1) * (4*int64(dims) + 4*int64(dims)/16 + 16), int64(l.MaxNodes+1) * line
+}
+
+// ArtifactBytes is the largest file of a map in a registry that is read: MaxBytes
+// for the text, and room for the vectors of MaxNodes nodes.
+func (l MapLimits) ArtifactBytes(dims int) int64 {
+	packed, _ := l.vectorRoom(dims)
+	return l.MaxBytes + packed
+}
+
+// DecodeMapArtifact reads the file a map has in a registry, which comes from
+// outside: what it can make the reader hold is bounded by lim. The snapshot has no
+// label and no path. fp is the setup of this server; vectors made with another one
+// are refused with ErrOtherModel. A map without vectors has an empty Cache.
+//
+// identity opens an encrypted map, and only one encrypted for it (ErrMapKey). With
+// mustEncrypt a map that is not encrypted is refused.
+func DecodeMapArtifact(r io.Reader, lim MapLimits, fp EmbedFingerprint, identity *age.X25519Identity, mustEncrypt bool) (*Snapshot, error) {
+	most := lim.ArtifactBytes(fp.Dims)
+	in := &io.LimitedReader{R: r, N: most + 1}
+	br, encrypted, err := sniffEncrypted(in)
+	if err != nil {
+		return nil, fmt.Errorf("not a map: %w", err)
+	}
+	var plain io.Reader = br
+	switch {
+	case encrypted && identity == nil:
+		return nil, fmt.Errorf("%w: there is none", ErrMapKey)
+	case encrypted:
+		if plain, err = age.Decrypt(br, identity); err != nil {
+			var other *age.NoIdentityMatchError
+			if errors.As(err, &other) {
+				return nil, ErrMapKey
+			}
+			return nil, fmt.Errorf("decrypt the map: %w", err)
+		}
+	case mustEncrypt:
+		return nil, errors.New("the map is not encrypted, and only encrypted ones are taken here")
+	}
+	s, err := decodeMap(plain, lim, mapArtifactVersion, fp)
+	if in.N <= 0 {
+		return nil, fmt.Errorf("%w: the file is over %d MiB", ErrMapTooLarge, most>>20)
+	}
+	return s, err
+}
+
 // decodeMapUpload reads an upload into a snapshot with no label, vectors or path.
 func decodeMapUpload(r io.Reader, lim MapLimits) (*Snapshot, error) {
+	return decodeMap(r, lim, mapWireVersion, EmbedFingerprint{})
+}
+
+func decodeMap(r io.Reader, lim MapLimits, version int, fp EmbedFingerprint) (*Snapshot, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("not a map upload: %w", err)
 	}
 	defer gz.Close()
 	maxText := lim.MaxBytes * inflated
+	if version == mapArtifactVersion {
+		_, vecs := lim.vectorRoom(fp.Dims)
+		maxText += vecs
+	}
 	lr := &io.LimitedReader{R: gz, N: maxText + 1}
 	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 64<<10), maxWireRecord)
 
 	s := &Snapshot{Header: SnapshotHeader{Version: snapshotVersion}, Body: SnapshotBody{Files: map[string]parser.Result{}}}
-	line, rel, nodes, edges := 0, "", 0, 0
+	line, rel, nodes, edges, vectors := 0, "", 0, 0, false
 	for sc.Scan() {
 		if lr.N <= 0 {
 			break
@@ -140,10 +301,21 @@ func decodeMapUpload(r io.Reader, lim MapLimits) (*Snapshot, error) {
 			return nil, fmt.Errorf("line %d: %w", line, err)
 		}
 		if line == 1 {
-			if rec.V != mapWireVersion {
-				return nil, fmt.Errorf("map upload version %d; this server reads %d", rec.V, mapWireVersion)
+			if rec.V != version {
+				return nil, fmt.Errorf("map format version %d; expected %d", rec.V, version)
 			}
 			s.Header.Summary, s.Header.SummarySource, s.Header.Facts = rec.Summary, rec.SummarySource, rec.Facts
+			if rec.Model != nil && version == mapArtifactVersion {
+				if *rec.Model != fp {
+					return nil, fmt.Errorf("%w: %+v, this server has %+v", ErrOtherModel, *rec.Model, fp)
+				}
+				if err := rec.Vec.check(fp.Dims); err != nil {
+					return nil, fmt.Errorf("line %d: %w", line, err)
+				}
+				vectors = true
+				s.Header.Fingerprint, s.Header.SummaryVec = fp, rec.Vec
+				s.Body.Cache = map[string][]float32{}
+			}
 			continue
 		}
 		switch {
@@ -164,6 +336,14 @@ func decodeMapUpload(r io.Reader, lim MapLimits) (*Snapshot, error) {
 			}
 			if nodes++; nodes > lim.MaxNodes {
 				return nil, fmt.Errorf("%w: more than %d nodes", ErrMapTooLarge, lim.MaxNodes)
+			}
+			if vectors {
+				if err := rec.Vec.check(fp.Dims); err != nil {
+					return nil, fmt.Errorf("line %d: %w", line, err)
+				}
+				s.Body.Cache[index.NodeText(*rec.Node)] = rec.Vec
+			} else if len(rec.Vec) > 0 {
+				return nil, fmt.Errorf("line %d: a vector in a map that names no model", line)
 			}
 			res := s.Body.Files[rel]
 			res.Nodes = append(res.Nodes, *rec.Node)

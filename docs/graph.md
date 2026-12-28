@@ -146,7 +146,7 @@ In a cluster, `charts/xray/examples/values-snapshots-cells.yaml` runs this serve
 | `update <file>...`, `status`, `build` | Thin HTTP clients onto a running server; `update` re-indexes changed files in roughly 10 to 70 ms |
 | `search <query>` | What `search_graph` does, straight over the snapshots with no server; needs the embedder. `-project`, `-kind code\|docs`, `-limit`, `-server URL` |
 | `impact <qn>...` | `get_graph_impact` over a snapshot, with no server and no embedder |
-| `push <folder>` | Add a private map to a tenant of a running `serve-snapshots`; also a built `.graph.gob.gz`. `-tenant`, `-name`, `-summary`, `-list`, `-delete` |
+| `push <folder>` | Add a private map to a tenant of a running `serve-snapshots`; also a built `.graph.gob.gz`. `-tenant`, `-name`, `-summary`, `-list`, `-delete`. With `-to <registry/repository>` it is embedded here and goes to an OCI registry instead (ADR-074; no server reads it from there yet) |
 | `dump <target>` | A repository directory is parsed; a snapshot is read. `-header`, `-vectors`, `-routing`, `-json` |
 | `keygen` | Make an age identity for encrypted snapshots |
 | `version` | Print the version |
