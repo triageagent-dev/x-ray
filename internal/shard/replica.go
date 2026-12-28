@@ -46,8 +46,6 @@ type Peers interface {
 	// Ask puts q to the replica q.To and returns its answer. An error means that it
 	// did not answer.
 	Ask(ctx context.Context, q Question) (Answer, error)
-	// Reachable is how many other replicas this one is connected to.
-	Reachable() int
 }
 
 // Question is what one replica asks another.
@@ -91,6 +89,7 @@ type Replica struct {
 	view   *Stored // the newest map this replica has seen
 	held   map[int]*held
 	giveUp context.CancelFunc // ends the present life
+	judged map[string]time.Time
 }
 
 // held is a shard this replica holds or is about to.
@@ -193,12 +192,13 @@ func (r *Replica) Holders(s int) Holders {
 	return r.holders(s).clone()
 }
 
-// Ready reports whether this replica knows who holds what, and so can serve or pass on
-// any request.
+// Ready reports whether requests should be sent to this replica: it knows who holds
+// what, and has joined the others. One that is cut off from them, or from the API
+// server alone, leaves the agents to those that are not.
 func (r *Replica) Ready() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.view != nil && r.view.cell != nil
+	return r.view != nil && r.view.cell != nil && r.held != nil && r.lease.Valid()
 }
 
 // ID is the id of the replica's present life, "" before the first.
@@ -258,21 +258,47 @@ func (r *Replica) Run(ctx context.Context) {
 	}
 }
 
-// mayJoin is false while others live and this replica reaches none of them. Given a
+// mayJoin is false while others live and none of them answers this replica. Given a
 // shard it could not be counted in, and it would be in the way of one that can.
 func (r *Replica) mayJoin(ctx context.Context) bool {
-	if r.Peers != nil && r.Peers.Reachable() > 0 {
-		return true
-	}
 	call, done := context.WithTimeout(ctx, callTimeout)
 	defer done()
-	others, err := r.Store.Others(call, r.Pod, time.Now())
+	// It passes requests on also while it waits, so it must know where to.
+	_, _ = r.look(call)
+	ids, err := r.Store.Renewing(call, time.Now(), WaitFor)
 	if err != nil {
 		r.Logger.Warn().Err(err).Msg("shards: not joined yet, tried again")
-	} else if others {
-		r.Logger.Warn().Msg("shards: not joined yet, no other replica can be reached")
+		return false
 	}
-	return err == nil && !others
+	ids = slices.DeleteFunc(ids, func(id string) bool { return PodOf(id) == r.Pod })
+	if len(ids) == 0 || r.anyAnswers(call, NewID(r.Pod), ids) {
+		return true
+	}
+	r.Logger.Warn().Msg("shards: not joined yet, no other replica can be reached")
+	return false
+}
+
+// anyAnswers reports whether one of the replicas ids answers at all. That a connection
+// is open says little: one that was cut stays open for a minute.
+func (r *Replica) anyAnswers(ctx context.Context, me string, ids []string) bool {
+	if r.Peers == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, callTimeout/3)
+	defer cancel()
+	got := make(chan bool, len(ids))
+	for _, id := range ids {
+		go func() {
+			_, err := r.Peers.Ask(ctx, Question{Kind: AskServes, From: me, To: id})
+			got <- err == nil
+		}()
+	}
+	for range ids {
+		if <-got {
+			return true
+		}
+	}
+	return false
 }
 
 // live is one life: until the lease is lost or ctx is done.
@@ -298,6 +324,14 @@ func (r *Replica) live(ctx context.Context, end context.CancelFunc, l *Lease) {
 			sleep(ctx, RenewEvery)
 		}
 	}()
+	renewing.Add(1)
+	go func() {
+		defer renewing.Done()
+		if r.cutOff(ctx, l.ID()) {
+			r.Logger.Warn().Str("replica", l.ID()).Msg("shards: no other replica answers; giving up this life")
+			end()
+		}
+	}()
 	for ctx.Err() == nil {
 		call, done := context.WithTimeout(ctx, callTimeout)
 		m, err := r.look(call)
@@ -309,6 +343,31 @@ func (r *Replica) live(ctx context.Context, end context.CancelFunc, l *Lease) {
 		}
 		done()
 		sleep(ctx, readMapEvery)
+	}
+}
+
+// cutOff waits until no other replica that lives has answered for stallAfter, and is
+// false when ctx is done first. A replica that finds this out itself ends its life in
+// order, and the others need not wait for its lease to run out.
+func (r *Replica) cutOff(ctx context.Context, me string) bool {
+	heard := time.Now()
+	for {
+		sleep(ctx, stallAfter/5)
+		if ctx.Err() != nil {
+			return false
+		}
+		ids, err := r.Store.Renewing(ctx, time.Now(), 3*RenewEvery)
+		if err != nil {
+			heard = time.Now() // without the API server nobody can take over: this is no time to leave
+			continue
+		}
+		ids = slices.DeleteFunc(ids, func(id string) bool { return PodOf(id) == r.Pod })
+		// Of two that do not reach each other one goes on, the same as judge decides.
+		if len(ids) == 0 || (len(ids) == 1 && me < ids[0]) || r.anyAnswers(ctx, me, ids) {
+			heard = time.Now()
+		} else if time.Since(heard) >= stallAfter {
+			return ctx.Err() == nil
+		}
 	}
 }
 
@@ -628,12 +687,11 @@ func (r *Replica) leaseValid() bool {
 	return r.lease != nil && r.lease.Valid()
 }
 
-// askUntil asks until the answer is yes. A replica that does not answer for
-// stallAfter has its lease ended (EndStuck); Confirm goes on when it is out of the
-// map. When this replica reaches nobody at all, it is the one cut off, and gives
-// up its own.
+// askUntil asks until the answer is yes. When there is none for stallAfter, one of the
+// two replicas is at fault, and loses its lease (EndStuck). Confirm goes on when the
+// other is out of the map, or ends with this life.
 func (r *Replica) askUntil(ctx context.Context, q Question) bool {
-	silent, ended := time.Now(), false
+	silent := time.Now()
 	for ctx.Err() == nil {
 		if r.Peers != nil {
 			call, done := context.WithTimeout(ctx, stallAfter)
@@ -646,22 +704,63 @@ func (r *Replica) askUntil(ctx context.Context, q Question) bool {
 				silent = time.Now()
 			}
 		}
-		if !ended && ctx.Err() == nil && time.Since(silent) >= stallAfter {
-			if r.Peers == nil || r.Peers.Reachable() == 0 {
-				r.Logger.Warn().Str("replica", q.From).Msg("shards: no other replica can be reached; giving up this life")
-				r.mu.Lock()
-				if r.lease != nil && r.lease.ID() == q.From {
-					r.giveUp()
-				}
-				r.mu.Unlock()
-				return false
-			}
-			r.Logger.Warn().Str("replica", q.To).Msg("shards: a replica does not answer; its lease is ended")
-			ended = r.Store.End(ctx, q.To) == nil
+		if ctx.Err() == nil && time.Since(silent) >= stallAfter {
+			r.judge(ctx, q.From, q.To)
+			silent = time.Now()
 		}
 		sleep(ctx, askEvery)
 	}
 	return false
+}
+
+// judge ends the lease of the replica silent, which does not answer me, or gives up
+// this one's own life: a replica that is cut off must not take the others with it. One
+// judgement at a time for a replica, whatever number of writes wait for it.
+func (r *Replica) judge(ctx context.Context, me, silent string) {
+	r.mu.Lock()
+	if r.judged == nil {
+		r.judged = map[string]time.Time{}
+	}
+	if time.Since(r.judged[silent]) < stallAfter/2 {
+		r.mu.Unlock()
+		return
+	}
+	maps.DeleteFunc(r.judged, func(_ string, at time.Time) bool { return time.Since(at) > WaitFor })
+	r.judged[silent] = time.Now()
+	r.mu.Unlock()
+
+	call, done := context.WithTimeout(ctx, callTimeout)
+	defer done()
+	alive, err := r.Store.Renewing(call, time.Now(), 3*RenewEvery)
+	if err != nil {
+		return // this lease runs out as well, if that goes on
+	}
+	others := slices.DeleteFunc(slices.Clone(alive), func(id string) bool { return id == me || id == silent })
+	if !slices.Contains(alive, silent) {
+		return // it does not even renew: its lease runs out, and to end it now would only start the wait anew
+	}
+	atFault := silent
+	switch {
+	case len(others) > 0:
+		if !r.anyAnswers(call, me, others) {
+			atFault = me
+		}
+	case me > silent: // two that live and do not reach each other: both decide alike
+		atFault = me
+	}
+	if atFault == silent {
+		r.Logger.Warn().Str("replica", silent).Msg("shards: a replica does not answer; its lease is ended")
+		if err := r.Store.End(call, silent); err != nil {
+			r.Logger.Warn().Err(err).Str("replica", silent).Msg("shards: its lease is not ended yet, tried again")
+		}
+		return
+	}
+	r.Logger.Warn().Str("replica", me).Msg("shards: no other replica answers; giving up this life")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lease != nil && r.lease.ID() == me {
+		r.giveUp()
+	}
 }
 
 // leave gives up the shards the leader asks for: this replica stops holding one

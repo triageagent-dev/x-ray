@@ -35,6 +35,9 @@ const (
 	frameShardChange  = "shard-change"  // a hub.ChangeEvent
 )
 
+// pageMax bounds a page from another replica once it is unpacked.
+const pageMax = 64 << 20
+
 // pageFor is how long a page looks for a replica that can answer it.
 var pageFor = 8 * time.Second
 
@@ -207,8 +210,8 @@ func (p *shardPages) pass(r *http.Request, id string) (reply, bool) {
 	if err != nil {
 		return out, false
 	}
-	out.Body, err = io.ReadAll(z)
-	return out, err == nil
+	out.Body, err = io.ReadAll(io.LimitReader(z, pageMax+1))
+	return out, err == nil && len(out.Body) <= pageMax
 }
 
 // receive answers a page for another replica, as the agent whose credential came
@@ -218,12 +221,12 @@ func (p *shardPages) receive(ctx context.Context, q passedPage) reply {
 	if q.To != p.s.rep.ID() || local == nil {
 		return refused
 	}
-	a, ok := p.s.svc.Authenticate(ctx, q.Credential)
-	if q.Session {
-		var ses httpguard.Session
-		if ses, ok = p.sessions.Find(q.Credential); ok {
-			a, ok = p.s.svc.ByHash(ctx, ses.Subject)
-		}
+	var a access.Agent
+	var ok bool
+	if !q.Session {
+		a, ok = p.s.svc.Authenticate(ctx, q.Credential)
+	} else if ses, live := p.sessions.Find(q.Credential); live {
+		a, ok = p.s.svc.ByHash(ctx, ses.Subject)
 	}
 	vals, err := url.ParseQuery(q.Query)
 	if !ok || err != nil {
@@ -251,7 +254,7 @@ func (p *shardPages) receive(ctx context.Context, q passedPage) reply {
 	z := gzip.NewWriter(&b)
 	_, _ = z.Write(rec.Body.Bytes())
 	_ = z.Close()
-	if b.Len() > passMax {
+	if b.Len() > passMax || rec.Body.Len() > pageMax {
 		b.Reset()
 		z.Reset(&b)
 		_, _ = z.Write([]byte("this memory is too large to be shown from another replica"))

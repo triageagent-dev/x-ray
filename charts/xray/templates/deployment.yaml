@@ -101,7 +101,13 @@ spec:
               path: {{ if include "xray.sharded" . }}/readyz{{ else }}/healthz{{ end }}
               port: {{ if include "xray.serverTLS" . }}health{{ else }}http{{ end }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds | default 5 }}
+            {{- if include "xray.sharded" . }}
+            # A replica that is cut off from the others says so here, and gets no more agents.
+            periodSeconds: 3
+            failureThreshold: 2
+            {{- else }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds | default 10 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- if .Values.embedding.sidecar.enabled }}

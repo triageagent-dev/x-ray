@@ -64,6 +64,21 @@ func NewWriter(f *Follower, p Primary) *Writer {
 	return &Writer{n: NewNotes(f.c, f.ns), reg: f.reg, p: p, logger: f.logger, notes: map[string]*noteLock{}}
 }
 
+type wantedKey struct{}
+
+// WithWanted returns a context for a write that came over another replica: before the
+// cluster is changed, wanted is asked whether the caller still waits for it. A request
+// can lie on a broken connection for long, and arrive after its caller was told that
+// nobody knows, and has saved something newer. The question is asked under the note's
+// lock, so a newer write of the same note comes after this one or stops it.
+func WithWanted(ctx context.Context, wanted func(context.Context) bool) context.Context {
+	return context.WithValue(ctx, wantedKey{}, wanted)
+}
+
+// ErrNotWanted is a write that was not done because its caller waits no more, or could not
+// be asked.
+var ErrNotWanted = errors.New("the replica it came through could not be asked for it")
+
 func (w *Writer) lock(ctx context.Context, cell string) (unlock func(), err error) {
 	w.mu.Lock()
 	l := w.notes[cell]
@@ -109,6 +124,9 @@ func (w *Writer) change(ctx context.Context, s int, name string, edit func(cur *
 		}
 		if next == nil {
 			return "", nil
+		}
+		if wanted, ok := ctx.Value(wantedKey{}).(func(context.Context) bool); ok && !wanted(ctx) {
+			return "", fmt.Errorf("%w: %w", ErrNotSaved, ErrNotWanted)
 		}
 		// Asked after the read: a replica that was paused before it, while another took
 		// the shard over, finds out here. One that is paused after this finds the cell
