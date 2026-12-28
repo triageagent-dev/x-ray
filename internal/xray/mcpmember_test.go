@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore"
 )
 
 // Member access (ADR 067): with --mcp-member-access a signed-in non-admin gets a
@@ -599,4 +600,15 @@ func TestMCPMember_FlagOffLeavesAdminResultsUnchanged(t *testing.T) {
 	// the static token is as before
 	st, _ = r.call(t, testMCPToken, "", "list_memory", map[string]any{})
 	assert.NotEqual(t, http.StatusForbidden, st)
+}
+
+// SetLinks replaces the ThoughtLinks of an item. It is the write path for links
+// on items that were never persisted: an ingest pipeline deriving atomic-fact
+// cells from an episode links each fact back to its source with it. It reports
+// false when id names no item.
+func (s *MemoryStore) SetLinks(id string, links []mcell.ThoughtLink) bool {
+	return s.eng.Mutate(id, func(it *memstore.Item) bool {
+		it.Links = append([]mcell.ThoughtLink(nil), links...)
+		return true
+	})
 }
