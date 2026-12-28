@@ -151,11 +151,15 @@ The worker can read every tenant's maps, as the server can. It answers no reques
    does: a pull may take a minute, and a map is not lost if one reader is late. A holder that has not loaded a map
    says so in the answer to a search that could have used it.
 4. **The source is checked again after the pull, just before the map is served**, and whenever the tenant's record
-   changes. A map whose source was withdrawn is dropped, also when the withdrawal came during the pull.
+   changes. A map whose source was withdrawn is dropped, also when the withdrawal came during the pull. A file that was
+   pulled for a reference that has been replaced meanwhile is thrown away.
 5. When a registry cannot be reached, a map already loaded stays. A replica that starts then is ready without it,
    says so in its answers, and tries again, at longer and longer intervals up to five minutes.
 6. Deleting the tenant removes its references, its sources, the loaded maps and its vectors files. The map in the registry
    belongs to who pushed it and is not touched.
+7. **The cell names the life of its tenant**, the time the tenant was created, and a holder serves the map only to that
+   life. The tenant's record and the cell are two objects: a `PUT` that was checking its file while the tenant was deleted
+   can still write the cell afterwards, and a new tenant under the same key must not get that map.
 
 ### 9. What goes away
 
@@ -187,8 +191,9 @@ Each is a pull request. No release has a part of it before phase 4 has passed.
 - A standalone server needs neither a registry nor a worker.
 - Every holder pulls, so a start costs one pull a map. There is no cache on disk.
 - Memory, not etcd, now bounds the maps: a node costs its text and its vector on every holder.
-- No new TLA+ model: a map is one record with one writer, the shard's primary, and `Shard.tla` covers that. What is new is
-  rule 8.4 and the late report of a worker (7.4), which tests cover.
+- `docs/tla/TenantMaps.tla` models what `Shard.tla` leaves out: long pulls, late `PUT`s and worker reports, a source
+  withdrawn meanwhile, a tenant deleted and created again. It asks for the rules 7.4, 8.4 and 8.7. An earlier draft of this
+  record held that no model was needed; 8.7 came from the model.
 
 ## Alternatives
 
@@ -207,7 +212,8 @@ Each is a pull request. No release has a part of it before phase 4 has passed.
 
 A reference outside the sources, with a look-alike name, a tag, or plain HTTP is refused; a redirect to a link-local
 address is refused; the server's own identity is never sent; another tenant's key does not open a map; hostile files stay
-within the limits; a source withdrawn during a pull leaves nothing served; a bad new version leaves the old one; no
+within the limits; a source withdrawn during a pull leaves nothing served; a new tenant does not get a map given to
+an earlier one of its key; a bad new version leaves the old one; no
 replica embeds a text of a map; map embedding does not start without its repository and keys; a tenant without a key gets
 nothing embedded; a worker's late report changes nothing; the worker's certificate opens no other call; a standalone
 server takes uploads as before.
