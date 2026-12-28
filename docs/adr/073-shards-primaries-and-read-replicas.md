@@ -119,7 +119,8 @@ A replica that does not even renew is left to the leader. A replica that has not
 **A write that is passed on (section 3)** can lie on a broken connection and arrive when it heals, after its agent was told "may be
 saved" and has saved something newer elsewhere. So the primary, under the note's lock and just before it changes the cell,
 asks the replica the write came through whether the agent still waits. If not, or without an answer, nothing is written.
-The model does not have this case: there a write starts at the primary.
+`Shard.tla` does not have this case, since there a write starts at the primary; `docs/tla/PassedOn.tla` does. The question must
+come after the read that the write is based on, and be asked again after a conflict.
 
 **Writes at once, and conflicts.** The primary works on many notes at once and on one write at a time for each note. Every
 write is conditional on the version it was based on. A conflict (409) comes from a former primary's late write or from a person

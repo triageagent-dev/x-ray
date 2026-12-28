@@ -68,9 +68,51 @@ In the code a replica the leader has chosen is first *joining*, and the primary 
 model `AddReader` is that write of the primary, together with its `Learn`; the model also allows it at any other time.
 
 Taken for granted: the leader sees a lease as expired only after its owner stopped trusting it, and a request does not
-live longer than the mark of a forgotten note. Not modelled: a search marked as possibly out of date, passing a request on (a save that arrives late at the primary is stopped
-in another way, ADR-073 section 4),
+live longer than the mark of a forgotten note. Not modelled: a search marked as possibly out of date, passing a request on (see PassedOn),
 the embedder, limits, and how shards are spread.
+
+## PassedOn
+
+A save that one replica passes on to the primary, after the code was written ([ADR-073](../adr/073-shards-primaries-and-read-replicas.md),
+section 4): the connection breaks, the caller is told "maybe saved" and goes on, and the request arrives much later. On a
+cluster such a save undid a newer one before the rule `Ask` existed.
+
+| Checked | Meaning |
+|---|---|
+| `ConfirmedStands` | No save that is older than a confirmed one is in its place |
+
+| Rule off | Result |
+|---|---|
+| `Ask`: before it writes, the primary asks the sender whether it still waits | violated |
+| `AskAfterRead`: it asks after it has read the version its write is based on | violated |
+| none | holds; checked to the end with 2 replicas and 3 saves (`PassedOn.cfg`), and with 3 and 4 |
+
+`NoUnknownStored` and `NoConflict` check the model itself and must be found violated. Not modelled: how a replica becomes
+primary (Shard), several notes, readers.
+
+## TenantMaps
+
+The maps of a tenant from a registry ([ADR-074](../adr/074-tenant-maps-from-a-registry.md)), before any code of the server: one map
+name, the tenant's record and the map's cell as two objects that each replica sees in its own time, pulls and embeddings
+that take long, and a tenant that is deleted and created again under its key.
+
+| Checked | Meaning |
+|---|---|
+| `OnlyAllowed` | A replica serves only a map whose source is allowed, as far as it knows, and that was given to this tenant, not to an earlier one of its key |
+| `NeverBack` | A replica never goes from a newer version of a map to an older one |
+| `OwnVectors` | A cell never names vectors of another version of its map |
+
+| Rule off | Violated |
+|---|---|
+| `Recheck`: after a pull the replica looks again at what it should serve | `OnlyAllowed`, `NeverBack` |
+| `DropOnChange`: a change of the tenant's record drops a map it no longer allows | `OnlyAllowed` |
+| `Life`: the cell names the life of its tenant, and replicas compare it | `OnlyAllowed` |
+| `SameMap`: a worker's vectors are taken only for the map the cell still names | `OwnVectors` |
+
+They hold with all rules on, checked to the end with 2 replicas, 2 references and 2 changes by admins (`TenantMaps.cfg`),
+and with 1, 3 and 3. `NoLatePut`, `NoPullDuringWithdrawal` and `NoLateReport` check the model itself and must be found violated.
+Taken for granted: a deleted tenant's cell goes at the same moment. Not modelled: how soon a replica learns of a
+withdrawal, a registry that is away, several maps, the limits.
 
 ## Running
 
@@ -80,6 +122,8 @@ Run them with Java and `tla2tools.jar` from <https://github.com/tlaplus/tlaplus/
 java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/NotesStore.cfg docs/tla/NotesStore.tla
 java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/Shard.cfg docs/tla/Shard.tla
 java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/ShardLive.cfg docs/tla/Shard.tla
+java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/PassedOn.cfg docs/tla/PassedOn.tla
+java -cp tla2tools.jar tlc2.TLC -metadir /tmp/tlc -config docs/tla/TenantMaps.cfg docs/tla/TenantMaps.tla
 ```
 
 Change the constants in a `.cfg` to check another variant or size.
