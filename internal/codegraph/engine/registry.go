@@ -12,7 +12,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -161,7 +160,7 @@ func (r *Registry) AddSnapshot(path string) error {
 }
 
 // ErrReservedLabel is returned for a map that would take a tenant's memory label.
-var ErrReservedLabel = errors.New("map label is reserved for tenant memory")
+var ErrReservedLabel = mcpserver.ErrReservedLabel
 
 // addSnapshotFile registers a snapshot file. At start-up (atStart) a mem.*
 // file may register, so -store-import can copy a file-held tenant memory into

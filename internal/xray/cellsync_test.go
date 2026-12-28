@@ -146,7 +146,8 @@ func graphCell(subject, name string, gobBytes []byte) *mcell.MemoryCell {
 
 func TestSyncMapCell_RegistersDecodedBytes(t *testing.T) {
 	reg := &fakeMapReg{}
-	s := &CellSyncer{mapReg: reg}
+	s := &CellSyncer{}
+	s.SetMapRegistrar(reg)
 	raw := []byte("PRETEND-GOB-BYTES")
 
 	err := s.syncMapCell(context.Background(), graphCell("acme-services", "mental-map-acme-services", raw))
@@ -160,14 +161,15 @@ func TestSyncMapCell_RegistersDecodedBytes(t *testing.T) {
 }
 
 func TestSyncMapCell_NoRegistrarIsNoOp(t *testing.T) {
-	s := &CellSyncer{} // mapReg nil
+	s := &CellSyncer{} // no registrar
 	err := s.syncMapCell(context.Background(), graphCell("x", "mental-map-x", []byte("g")))
 	assert.NoError(t, err)
 }
 
 func TestSyncMapCell_BadBase64Errors(t *testing.T) {
 	reg := &fakeMapReg{}
-	s := &CellSyncer{mapReg: reg}
+	s := &CellSyncer{}
+	s.SetMapRegistrar(reg)
 	c := graphCell("x", "mental-map-x", nil)
 	c.Spec.Data[graphDataKey] = mcell.DataEntry{Bytes: "!!!not base64!!!"}
 	err := s.syncMapCell(context.Background(), c)
@@ -177,7 +179,8 @@ func TestSyncMapCell_BadBase64Errors(t *testing.T) {
 
 func TestRemoveMapCell_UsesSubjectLabel(t *testing.T) {
 	reg := &fakeMapReg{}
-	s := &CellSyncer{mapReg: reg}
+	s := &CellSyncer{}
+	s.SetMapRegistrar(reg)
 	s.removeMapCell(graphCell("acme-services", "mental-map-acme-services", nil))
 	assert.Equal(t, []string{"acme-services"}, reg.removed)
 }
@@ -197,7 +200,8 @@ func TestMapLabelFromResourceName_StripsMentalMapPrefix(t *testing.T) {
 
 func TestSyncMapCell_SkipsUnchangedGob(t *testing.T) {
 	reg := &fakeMapReg{}
-	s := &CellSyncer{mapReg: reg}
+	s := &CellSyncer{}
+	s.SetMapRegistrar(reg)
 	ctx := context.Background()
 	cell := graphCell("acme", "mental-map-graph-acme", []byte("GOB-V1"))
 
