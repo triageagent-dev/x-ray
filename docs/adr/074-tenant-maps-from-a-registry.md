@@ -1,7 +1,7 @@
 # ADR-074: A Tenant's Maps Come From a Registry
 
-**Status:** Phase 1 built, the rest proposed. For a server in a cluster (`-store cells`) it replaces the uploads of ADR-072
-(decisions 2 to 5) and fills in section 8 of ADR-073. A standalone server (SQLite) keeps ADR-072 as it is.
+**Status:** Phases 1 and 2 built, the rest proposed. For a server in a cluster (`-store cells`) it replaces the
+uploads of ADR-072 (decisions 2 to 5) and fills in section 8 of ADR-073. A standalone server (SQLite) keeps ADR-072 as it is.
 
 ## Context
 
@@ -43,14 +43,15 @@ person's own registry login and prints the reference; with `-tenant` it also giv
 A tenant starts with no source, and `tenant_adds` is off unless set. So by default admins prepare and add the maps,
 and may let a tenant add its own. The sources are part of the tenant's record and are changed with the admin tool
 `tenant_set_map_sources`. The routes stay `GET`, `PUT` and `DELETE` on `/mcp/t/<tenant>/maps[/<name>]`; in a cluster the body
-of a `PUT` is the reference, at most 4 KB.
+of a `PUT` is the reference, at most 4 KB. An admin uses them for every tenant, without a grant of its memory. A tenant's agent
+does not replace or remove a map that came from a source only admins may use.
 
 ### 3. A map source
 
 | Field | Meaning |
 |---|---|
-| `repository` | Host and path, e.g. `ghcr.io/acme/maps`. It allows that repository and those below it (`ghcr.io/acme/maps/docs`), not `ghcr.io/acme/maps-old`. Compared after parsing, never as text. A host alone is refused. |
-| `credential` | Name of a docker config in the folder `-map-credentials-dir`, mounted from a Secret. Empty: the server calls without a login. |
+| `repository` | Host and path, e.g. `ghcr.io/acme/maps`. It allows that repository and those below it (`ghcr.io/acme/maps/docs`), not `ghcr.io/acme/maps-old`. Compared after parsing, never as text, and by the strict names of the OCI specification: no `..`. A host alone is refused. Of several sources a reference lies in, the longest counts. |
+| `credential` | A docker config in the folder `-map-credentials-dir`, mounted from a Secret: `acme` is `acme.json`. Only its login for the source's own registry is used. Empty: the server calls without a login. |
 | `encrypted` | `true`: a map that is not encrypted for this tenant is refused. |
 | `tenant_adds` | `true`: the tenant's agents may add maps from here. Otherwise only an admin. |
 
@@ -58,10 +59,12 @@ of a `PUT` is the reference, at most 4 KB.
   are not used for a tenant's reference, also not after a refused call. Otherwise a tenant could read, through the
   server, what only the server may read. A source that should use the workload identity says so: `credential: workload`.
 - A refused call answers the same whether the repository is missing or closed.
+- The registry is called directly: a proxy would make the call instead, and nothing below could be checked.
 - Only HTTPS, checked on every request, that to a token service included. The registry library takes plain HTTP by itself
   for private addresses and for localhost. Loopback and link-local addresses are refused when the connection is made,
   after the name is resolved, also for a redirect. A login is sent to the source's host and to the token
-  service that host names, and not to a host it redirects to. Private addresses are allowed, since a registry may run in the cluster.
+  service that host names, and not to a host it redirects to. Private addresses are allowed, since a
+  registry may run in the cluster.
 
 ### 4. A key for each tenant
 
@@ -157,8 +160,8 @@ The worker can read every tenant's maps, as the server can. It answers no reques
    says so in its answers, and tries again, at longer and longer intervals up to five minutes.
 6. Deleting the tenant removes its references, its sources, the loaded maps and its vectors files. The map in the registry
    belongs to who pushed it and is not touched.
-7. **The cell names the life of its tenant**, the time the tenant was created, and a holder serves the map only to that
-   life. The tenant's record and the cell are two objects: a `PUT` that was checking its file while the tenant was deleted
+7. **The cell names the life of its tenant**, a random number made when the tenant is created, and a holder serves
+   the map only to that life. The tenant's record and the cell are two objects: a `PUT` that was checking its file while the tenant was deleted
    can still write the cell afterwards, and a new tenant under the same key must not get that map.
 
 ### 9. What goes away
@@ -176,7 +179,10 @@ The worker can read every tenant's maps, as the server can. It answers no reques
    `engine.EncodeMapArtifact`, `engine.DecodeMapArtifact`, `engine.MapModel`, `internal/mapregistry` (`TestMapArtifact_*`,
    `TestMapModel_*`, `TestPull_*`, `TestPushToARegistry_*`). No server reads such a file yet.
 2. **The reference.** Sources, credentials, the pull, the cell, the routes. The uploads to a cluster are removed here.
-3. **With shards.** The watch, the pull on each holder, withdrawal.
+   Built, for one replica: `internal/codegraph/tenantmaps`, `internal/mapregistry/source.go`, `cmd/xray/graph_maprefs.go`. A search
+   that names a map which is not served says why.
+3. **With shards.** The watch, the pull on each holder, withdrawal, and a search that names no map says which of the
+   tenant's maps it could not look in.
 4. **Map embedding.** The worker, the vectors file, the chart. Then a test on a cluster: a replica killed during a pull, a
    worker killed during a map, a registry away at a start, a source withdrawn during a pull, and the speed of searches
    while a large map is embedded, against the speed without.
@@ -208,12 +214,11 @@ Each is a pull request. No release has a part of it before phase 4 has passed.
 - **Signatures (cosign).** They say who built a file. The digest, the source and the tenant's key say what is needed
   here; a source may get a signer later.
 
-## Tests to come
+## Tests
 
-A reference outside the sources, with a look-alike name, a tag, or plain HTTP is refused; a redirect to a link-local
-address is refused; the server's own identity is never sent; another tenant's key does not open a map; hostile files stay
-within the limits; a source withdrawn during a pull leaves nothing served; a new tenant does not get a map given to
-an earlier one of its key; a bad new version leaves the old one; no
-replica embeds a text of a map; map embedding does not start without its repository and keys; a tenant without a key gets
-nothing embedded; a worker's late report changes nothing; the worker's certificate opens no other call; a standalone
-server takes uploads as before.
+`TestFetch_*`, `TestForbiddenAddresses`, `TestWithin`, `TestParseReference_*` (addresses, logins, HTTPS, names),
+`TestPut_*`, `TestKeys_*`, `TestWithdrawnSource_*`, `TestLife_*`, `TestSync_*`, `TestUploads_*` (what is served; no test there
+lets the server embed a text), `TestMapRefs_*`, `TestSetMapSources_*` (over HTTP, one on a real API server).
+
+To come: map embedding does not start without its repository and keys; a tenant without a key gets nothing embedded; a
+worker's late report changes nothing; the worker's certificate opens no other call.

@@ -1,6 +1,7 @@
 # ADR-072: Maps That Belong to a Tenant
 
-**Status:** Implemented for `serve-snapshots`
+**Status:** Implemented for `serve-snapshots` with a SQLite store. In a cluster (`-store cells`) decisions 2 to 5 are replaced by
+[ADR-074](074-tenant-maps-from-a-registry.md): the maps come from a registry and are not uploaded.
 
 ## Context
 

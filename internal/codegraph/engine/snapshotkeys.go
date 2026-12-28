@@ -128,6 +128,9 @@ func readIdentityFile(path string) (*age.X25519Identity, error) {
 	return nil, fmt.Errorf("-snapshot-key %s: no AGE-SECRET-KEY-1 line (is this an age identity file?)", path)
 }
 
+// ReadIdentity reads an age identity file, as `xray graph keygen` writes it.
+func ReadIdentity(path string) (*age.X25519Identity, error) { return readIdentityFile(path) }
+
 // CanDecrypt reports whether an identity is loaded.
 func (k SnapshotKeys) CanDecrypt() bool { return k.identity != nil }
 

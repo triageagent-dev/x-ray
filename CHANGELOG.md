@@ -13,10 +13,15 @@
 - `/readyz`: with `-shards` a replica is ready when it knows who holds what.
 - Chart: `shards.enabled` with `replicaCount` 2 or more, a disruption budget, and pods spread over nodes (`examples/values-snapshots-shards.yaml`). The first time, update with `strategy.type: Recreate`.
 - `hack/shard-load`: the test of `-shards` on a cluster. Its results are in ADR-073.
-- First part of ADR-074, not in use by a server yet: `xray graph push -to <registry/repository>` embeds a map on the person's machine and pushes it to an OCI registry with their own login, encrypted with `-recipient`, and prints the reference (`TestPushToARegistry_*`). With `-tenant` it first compares the local embedding model with the server's by the vector of one sentence, and stops when they differ (`TestMapModel_TellsAnotherModelByItsVectors`). The file is lines with vectors, bounded as it is read, not a snapshot (`TestMapArtifact_*`, `internal/mapregistry`).
+- **In a cluster (`-store cells`) a tenant's maps come from an OCI registry (ADR-074).** The server embeds none of them and keeps a reference by digest.
+  - `xray graph push -to <registry/repository>` embeds a map on the person's machine and pushes it with their own login (`TestPushToARegistry_*`). With `-tenant` it first compares the local embedding model with the server's by the vector of one sentence, encrypts with the tenant's key when there is one, and gives the server the reference; `-ref` adds a map that is in a registry already.
+  - `tenant_set_map_sources` (`/mcp/admin`) sets the repositories a tenant's maps may come from, with which login, whether only encrypted ones, and whether the tenant's agents may add them. A tenant starts with none. Taking a source away stops its maps at once (`TestWithdrawnSource_*`).
+  - `-map-credentials-dir` has the registry logins and `-map-keys-dir` a key for each tenant (`TestFetch_UsesOnlyTheLoginTheSourceNames`, `TestKeys_EachTenantsOwnOnly`).
+  - The file is lines with vectors, bounded as it is read, not a snapshot (`TestMapArtifact_*`).
 - The list of a tenant's maps (`GET /mcp/t/<tenant>/maps`) tells how the server embeds.
 
 ### Changed
+- **Breaking, `-store cells` only: a tenant's map is no longer uploaded to the server.** Maps uploaded with 2.23.0 and 2.24.0 are not served any more. `xray graph push -list` shows them as `uploaded`; push them to a registry instead, or remove them with `-delete`. A server with a SQLite store works as before (`TestMapRefs_NoUploads`, `TestUploads_AreListedAndRemovedButNotServed`).
 - `-store cells`: a forgotten note leaves an empty cell for ten minutes, so a write that was delayed on its way cannot bring the note back (`TestForget_ADelayedCreateDoesNotBringTheNoteBack`, `TestSweepMarks_RemovesAMarkOnlyAfterItsTime`). Nothing of the note stays in it. Forgetting now needs the right to update cells, which saving a note already needs.
 
 ### Fixed

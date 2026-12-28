@@ -84,7 +84,7 @@ func pulled(t *testing.T, ref string, id *age.X25519Identity) (*engine.Snapshot,
 	if err != nil {
 		t.Fatal(err)
 	}
-	return engine.DecodeMapArtifact(bytes.NewReader(b), engine.MapLimits{MaxBytes: 1 << 20, MaxNodes: 100}, isoFP, id, false)
+	return engine.DecodeMapArtifact(bytes.NewReader(b), engine.MapLimits{MaxBytes: 1 << 20, MaxNodes: 100}, isoFP, engine.MapArtifactOptions{Identity: id})
 }
 
 func TestPushToARegistry_EmbeddedHereAsTheServerDoes(t *testing.T) {

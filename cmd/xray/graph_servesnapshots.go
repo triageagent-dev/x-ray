@@ -28,7 +28,9 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/limits"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantadmin"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantmaps"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
+	"github.com/triageagent-dev/x-ray/v2/internal/mapregistry"
 	buildinfo "github.com/triageagent-dev/x-ray/v2/internal/version"
 	"github.com/triageagent-dev/x-ray/v2/pkg/mesh"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -160,9 +162,11 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 	syncEvery := fs.Duration("memory-sync-interval", 10*time.Second, "how often a tenant's memory directory (-memory-flush-dir) is read for files that are new or were edited outside X-Ray; 0 reads it once at start (ADR-070)")
 	noImport := fs.Bool("no-memory-import", false, "do not read the memory directory into the map at start or on a timer; the map and the files then only change through remember and forget")
 	flushDirs := fs.String("memory-flush-dir", "", "tenant=dir[,tenant=dir]: set where a tenant's memories are written as Claude Code's Markdown files, creating the tenant if missing (needs a store: -store-path or -store cells). The same can be set with the admin endpoint (ADR-070)")
-	tenantMaps := fs.Int("tenant-maps", 10, "how many maps of its own a tenant may add with `xray graph push` (needs a store); 0 takes none (ADR-072)")
-	tenantMapMB := fs.Int("tenant-map-mb", 16, "the largest map upload of a tenant, in MiB as sent (compressed)")
-	tenantMapNodes := fs.Int("tenant-map-nodes", 20000, "the most nodes in one map of a tenant; each is embedded here, with -embedding-endpoint")
+	tenantMaps := fs.Int("tenant-maps", 10, "how many maps of its own a tenant may have, added with `xray graph push` (needs a store); 0 takes none. With -store cells they come from a registry (ADR-074), otherwise they are uploaded (ADR-072)")
+	mapLogins := fs.String("map-credentials-dir", "", "with -store cells: folder with the registry logins for tenants' maps, one docker config a file, <name>.json; a tenant's map source names one")
+	mapKeys := fs.String("map-keys-dir", "", "with -store cells: folder with the tenants' private age keys, <tenant>.key (xray graph keygen); a tenant's encrypted maps open with its own key only")
+	tenantMapMB := fs.Int("tenant-map-mb", 16, "the largest map of a tenant, in MiB as sent (compressed), without its vectors")
+	tenantMapNodes := fs.Int("tenant-map-nodes", 20000, "the most nodes in one map of a tenant; of an uploaded map each is embedded here, with -embedding-endpoint")
 	shards := fs.Bool("shards", false, "share the tenants among several replicas (ADR-073): each holds a part of them and passes on requests for the others. Needs -store cells, -require-token, the -mesh flags and POD_NAME. Do not turn it on while a replica of 2.24.0 or older runs on the same cells")
 	shardReaders := fs.Int("shard-readers", 1, "with -shards: how many replicas besides the one that writes answer a tenant's searches")
 	meshTLS := fs.String("mesh-tls-dir", "", "with -shards: folder with ca.crt, tls.crt and tls.key of the replica mesh, an authority of its own that no agent has a certificate of")
@@ -286,7 +290,7 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		case *meshTLS == "" || *meshSvc == "" || os.Getenv("POD_NAME") == "":
 			return nil, fmt.Errorf("-shards needs -mesh-tls-dir, -mesh-service and the environment variable POD_NAME")
 		case *tenantMaps != 0:
-			return nil, fmt.Errorf("-shards needs -tenant-maps 0: maps that tenants upload are not shared among replicas")
+			return nil, fmt.Errorf("-shards needs -tenant-maps 0: tenants' maps are not shared among replicas yet")
 		case *flushDirs != "" || *writable || *storeImport != "":
 			return nil, fmt.Errorf("-shards does not go with -memory-flush-dir, -writable or -store-import: they keep state on one replica")
 		}
@@ -429,8 +433,10 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		if err := reg.LoadStoredNotes(ctx); err != nil {
 			return nil, err
 		}
-		if err := reg.LoadOwnedMaps(ctx); err != nil {
-			return nil, err
+		if kind != "cells" { // there they come from a registry
+			if err := reg.LoadOwnedMaps(ctx); err != nil {
+				return nil, err
+			}
 		}
 		imports := splitList(*storeImport)
 		if len(imports) == 0 && *memoryMap != "" {
@@ -491,7 +497,9 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		// stored before vectors carried a fingerprint) are embedded in the
 		// background; a failed attempt is tried again a minute later.
 		reg.StartNotesEmbedder(ctx, time.Minute)
-		reg.StartOwnedMapEmbedder(ctx, time.Minute)
+		if kind != "cells" {
+			reg.StartOwnedMapEmbedder(ctx, time.Minute)
+		}
 	}
 
 	// Watch the snapshot dir so snapshots added/refreshed/removed at runtime (e.g.
@@ -548,6 +556,20 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 			logger.Info().Str("pod", pod).Msg("shards: tenants are shared among the replicas")
 		}
 		router.maps = engine.MapLimits{MaxMaps: *tenantMaps, MaxBytes: int64(*tenantMapMB) << 20, MaxNodes: *tenantMapNodes}
+		if kind == "cells" && !*shards {
+			router.refs = tenantmaps.New(tenantmaps.Config{
+				Registry: reg, Tenants: accessSvc, Store: cellNotes, Uploads: cellNotes, Fetch: mapregistry.NewClient(*mapLogins),
+				Key: tenantKeys(*mapKeys), Limits: router.maps, Fingerprint: fp, Changed: router.forget, Logger: logger,
+			})
+			if err := router.refs.Sweep(ctx); err != nil {
+				logger.Warn().Err(err).Msg("tenant maps: what deleted tenants left was not removed; tried again at the next start")
+			}
+			if *tenantMaps > 0 {
+				go router.refs.Run(ctx, *mapCellEvery)
+			}
+		} else if *mapLogins != "" || *mapKeys != "" {
+			return nil, fmt.Errorf("-map-credentials-dir and -map-keys-dir are for -store cells without -shards")
+		}
 		if router.open {
 			logger.Info().Msg("tenancy: local and open, a tenant is chosen by its path with no token (loopback, no -require-token)")
 		}
@@ -560,22 +582,31 @@ func buildServeSnapshots(ctx context.Context, argv []string) (_ *snapshotServer,
 		if err != nil {
 			return nil, fmt.Errorf("-agent-token-ttl: %w", err)
 		}
-		admin := tenantadmin.Handler(accessSvc, tenantadmin.Hooks{
+		hooks := tenantadmin.Hooks{
 			DefaultTokenTTL: defTTL,
 			DeleteMemory: func(ctx context.Context, tenant string) error {
 				router.forget(tenant)
+				if router.refs != nil {
+					if err := router.refs.DeleteTenant(ctx, tenant); err != nil {
+						return err
+					}
+				}
 				return reg.RemoveTenantMaps(ctx, tenant)
 			},
 			Changed: func() {
-				router.forgetAll()
+				router.tenantsChanged()
 				if syncs != nil {
 					syncs.poke()
 				}
 			},
-		})
+		}
+		if router.refs != nil {
+			hooks.CheckMapSources, hooks.MapKey = checkMapSources, router.refs.PublicKey
+		}
+		admin := tenantadmin.Handler(accessSvc, hooks)
 		// Checks are served from memory; this notices a change another process made to the store.
 		go accessSvc.Watch(ctx, 3*time.Second, func() {
-			router.forgetAll()
+			router.tenantsChanged()
 			if syncs != nil {
 				syncs.poke()
 			}

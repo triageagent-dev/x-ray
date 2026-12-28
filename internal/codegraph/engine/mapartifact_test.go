@@ -55,7 +55,7 @@ func TestMapArtifact_KeepsVectorsAndNoPath(t *testing.T) {
 	if strings.Contains(text.String(), "secret-path") {
 		t.Error("the file names a path of the sender")
 	}
-	out, err := DecodeMapArtifact(&b, roomy, artifactFP, nil, false)
+	out, err := DecodeMapArtifact(&b, roomy, artifactFP, MapArtifactOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestMapArtifact_KeepsVectorsAndNoPath(t *testing.T) {
 	if err := EncodeMapArtifact(&b, in, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	if out, err = DecodeMapArtifact(&b, roomy, artifactFP, nil, false); err != nil || len(out.Body.Cache) != 0 || len(out.Body.Files) != 3 || out.Header.Nodes != 3 || !out.Header.NoEmbed {
+	if out, err = DecodeMapArtifact(&b, roomy, artifactFP, MapArtifactOptions{}); err != nil || len(out.Body.Cache) != 0 || len(out.Body.Files) != 3 || out.Header.Nodes != 3 || !out.Header.NoEmbed {
 		t.Fatalf("without vectors: %+v %v", out, err)
 	}
 
@@ -91,7 +91,7 @@ func TestMapArtifact_OpensWithItsTenantsKeyOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := func(b []byte, id *age.X25519Identity) error {
-		_, err := DecodeMapArtifact(bytes.NewReader(b), roomy, artifactFP, id, true)
+		_, err := DecodeMapArtifact(bytes.NewReader(b), roomy, artifactFP, MapArtifactOptions{Identity: id, MustEncrypt: true})
 		return err
 	}
 	if err := open(b.Bytes(), mine); err != nil {
@@ -163,7 +163,7 @@ func TestMapArtifact_HostileInputIsRefusedAndBounded(t *testing.T) {
 		w := gzip.NewWriter(&b)
 		_, _ = w.Write([]byte(strings.Join(tc.lines, "\n")))
 		w.Close()
-		_, err := DecodeMapArtifact(&b, lim, artifactFP, nil, false)
+		_, err := DecodeMapArtifact(&b, lim, artifactFP, MapArtifactOptions{})
 		if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -176,12 +176,12 @@ func TestMapArtifact_HostileInputIsRefusedAndBounded(t *testing.T) {
 	j, _ := json.Marshal(mapRecord{Node: &parser.NodeInfo{Kind: "Section", Body: fmt.Sprintf("%x", noise)}})
 	_, _ = w.Write([]byte(h + "\n" + file + "\n" + string(j)))
 	w.Close()
-	if _, err := DecodeMapArtifact(&b, lim, artifactFP, nil, false); !errors.Is(err, ErrMapTooLarge) {
+	if _, err := DecodeMapArtifact(&b, lim, artifactFP, MapArtifactOptions{}); !errors.Is(err, ErrMapTooLarge) {
 		t.Errorf("a file over the limit: %v", err)
 	}
 	if snap, err := EncodeSnapshot(&Snapshot{}); err != nil {
 		t.Fatal(err)
-	} else if _, err := DecodeMapArtifact(bytes.NewReader(snap), lim, artifactFP, nil, false); err == nil {
+	} else if _, err := DecodeMapArtifact(bytes.NewReader(snap), lim, artifactFP, MapArtifactOptions{}); err == nil {
 		t.Error("a snapshot file was taken")
 	}
 }
@@ -198,7 +198,7 @@ func TestMapArtifact_AFullMapFits(t *testing.T) {
 	if int64(b.Len()) <= lim.MaxBytes {
 		t.Fatal("the vectors are not what makes this file large")
 	}
-	if out, err := DecodeMapArtifact(&b, lim, fp, nil, false); err != nil || len(out.Body.Cache) != 2000 {
+	if out, err := DecodeMapArtifact(&b, lim, fp, MapArtifactOptions{}); err != nil || len(out.Body.Cache) != 2000 {
 		t.Fatal(err)
 	}
 }
@@ -244,7 +244,7 @@ func TestMapArtifact_WithoutVectorsNoRoomForThem(t *testing.T) {
 	w := gzip.NewWriter(&b)
 	_, _ = w.Write([]byte(strings.Join(lines, "\n")))
 	w.Close()
-	if _, err := DecodeMapArtifact(&b, lim, fp, nil, false); !errors.Is(err, ErrMapTooLarge) || strings.Contains(err.Error(), " 0 ") {
+	if _, err := DecodeMapArtifact(&b, lim, fp, MapArtifactOptions{}); !errors.Is(err, ErrMapTooLarge) || strings.Contains(err.Error(), " 0 ") {
 		t.Fatal(err)
 	}
 }
@@ -274,5 +274,41 @@ func TestEmbedMap_ReplacesVectorsOfAnotherLength(t *testing.T) {
 func TestMapModel_WithoutAnEmbedder(t *testing.T) {
 	if _, err := NewRegistry(nil, artifactFP, 1, 0, false, zerolog.Nop()).MapModel(context.Background()); err == nil {
 		t.Fatal("no error")
+	}
+}
+
+// age gives nothing before it has read 64 KiB: a small limit must not count that.
+func TestMapArtifact_ASmallLimitAndAnEncryptedMap(t *testing.T) {
+	id, _ := age.GenerateX25519Identity()
+	fp := EmbedFingerprint{Model: "m", Dims: 768}
+	lim := MapLimits{MaxBytes: 64 << 10, MaxNodes: 2000}
+	for _, vectors := range []bool{true, false} {
+		var b bytes.Buffer
+		if err := EncodeMapArtifact(&b, vecMap(2000, fp), vectors, id.Recipient().String()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeMapArtifact(&b, lim, fp, MapArtifactOptions{Identity: id}); err != nil {
+			t.Errorf("vectors %v: %v", vectors, err)
+		}
+	}
+}
+
+func TestMapArtifact_OfAnotherModelWithoutItsVectors(t *testing.T) {
+	old := EmbedFingerprint{Model: "old", Dims: 9}
+	var b bytes.Buffer
+	if err := EncodeMapArtifact(&b, vecMap(3, old), true, ""); err != nil {
+		t.Fatal(err)
+	}
+	out, err := DecodeMapArtifact(bytes.NewReader(b.Bytes()), roomy, artifactFP, MapArtifactOptions{OtherModel: true})
+	if err != nil || len(out.Body.Cache) != 0 || len(out.Header.SummaryVec) != 0 || !out.Header.NoEmbed || out.Header.Nodes != 3 {
+		t.Fatalf("%+v %v", out, err)
+	}
+	huge := vecMap(1, EmbedFingerprint{Model: "huge", Dims: maxDims + 1})
+	b.Reset()
+	if err := EncodeMapArtifact(&b, huge, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeMapArtifact(&b, roomy, artifactFP, MapArtifactOptions{OtherModel: true}); !errors.Is(err, ErrOtherModel) {
+		t.Errorf("vectors of any length are read past: %v", err)
 	}
 }

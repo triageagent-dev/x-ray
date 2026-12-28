@@ -23,6 +23,7 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/httpguard"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/tenantmaps"
 	"github.com/triageagent-dev/x-ray/v2/internal/memfiles"
 )
 
@@ -32,13 +33,18 @@ import (
 type scopedResolver struct {
 	*engine.Registry
 	visible func(label string) bool
-	tenant  string // the caller's own, whose maps answer to their short names; "" for none
+	tenant  string                      // the caller's own, whose maps answer to their short names; "" for none
+	missing func(mapName string) string // why a map of the tenant is not served, "" for one it does not have; may be nil
 }
 
 func (s scopedResolver) Resolve(ctx context.Context, mapName, query string) ([]mcpserver.Resolved, error) {
 	if s.tenant != "" && mapName != "" {
 		if label, ok := s.Registry.OwnedMapEntry(s.tenant, mapName); ok {
 			mapName = label
+		} else if s.missing != nil {
+			if why := s.missing(mapName); why != "" {
+				return nil, fmt.Errorf("your map %q is not served now: %s", mapName, why)
+			}
 		}
 	}
 	return s.Registry.Resolve(engine.WithLabelFilter(ctx, s.visible), mapName, query)
@@ -192,7 +198,8 @@ type tenantRouter struct {
 	// store anyway (ADR-069, the local column).
 	open bool
 
-	maps engine.MapLimits // what a tenant may keep of its own maps
+	maps engine.MapLimits    // what a tenant may keep of its own maps
+	refs *tenantmaps.Manager // set when these come from a registry (-store cells, ADR-074); nil: they are uploaded
 
 	shards *shardRouter // set when several replicas share the tenants (ADR-073)
 	pages  *shardPages  // the UI's part of that
@@ -223,18 +230,31 @@ func (t *tenantRouter) forgetAll() {
 	t.mu.Unlock()
 }
 
+// tenantsChanged follows a change of the tenants' records: a map whose source is gone
+// stops being served now.
+func (t *tenantRouter) tenantsChanged() {
+	t.forgetAll()
+	if t.refs != nil {
+		t.refs.Recheck()
+	}
+}
+
 func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if c, ok := t.handlers[tenant.Key]; ok && c.flushDir == tenant.FlushDir {
 		return c.h
 	}
+	var missing func(string) string
+	if t.refs != nil {
+		missing = func(name string) string { return t.refs.Missing(tenant.Key, name) }
+	}
 	var sink mcpserver.MemoryFileSink
 	if tenant.FlushDir != "" {
 		sink = memfiles.WriterFor(tenant.FlushDir)
 	}
 	h := mcpserver.NewReadOnly(mcpserver.Deps{
-		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key), tenant: tenant.Key},
+		Resolver:    scopedResolver{Registry: t.reg, visible: engine.TenantVisibility(tenant.Key), tenant: tenant.Key, missing: missing},
 		Logger:      t.logger,
 		SkillsMap:   t.skillsMap,
 		Memory:      scopeMemory(t.memory, engine.TenantVisibility(tenant.Key)),
@@ -252,7 +272,8 @@ func (t *tenantRouter) handlerFor(tenant access.Tenant) http.Handler {
 
 func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/mcp/t/"), "/")
-	granted := t.open
+	_, mapName, isMaps := tenantMapsPath(r.URL.Path)
+	granted, admin := t.open, t.open // a local open server trusts its machine
 	if !t.open {
 		// The token is checked before the path, so the answer to a failed sign-in
 		// does not depend on the tenant: no token, or a wrong or expired one, is
@@ -264,7 +285,8 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		granted = agent.Allows(key)
+		admin = agent.Admin
+		granted = agent.Allows(key) || (admin && isMaps && t.refs != nil) // an admin adds maps, and reads no memory for it
 	}
 	var tenant access.Tenant
 	known := access.ValidTenantKey(key)
@@ -277,8 +299,12 @@ func (t *tenantRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, name, ok := tenantMapsPath(r.URL.Path); ok {
-		t.serveMaps(w, r, tenant, name)
+	if isMaps {
+		if t.refs != nil {
+			t.serveMapRefs(w, r, tenant, mapName, admin)
+		} else {
+			t.serveMaps(w, r, tenant, mapName)
+		}
 		return
 	}
 	if t.shards != nil {

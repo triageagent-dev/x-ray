@@ -14,7 +14,20 @@
 # Maps arrive as mental_map cells in the same namespace: an inline graph
 # (data.graph) or a digest-pinned OCI reference (data.graphRef), read every
 # 30 s; the embedder below must match the label, dimensions and input cap the
-# maps were built with.
+# maps were built with. They are shared by every tenant.
+#
+# A tenant's own maps come from a registry as well (ADR-074): an admin names the
+# repositories with tenant_set_map_sources, and `xray graph push -to` adds a map.
+# For a private registry or encrypted maps, mount the logins and the tenants' keys
+# from Secrets that your secret manager fills, and name the folders in args:
+#
+#   args: [..., -map-credentials-dir=/maps/logins, -map-keys-dir=/maps/keys]
+#   extraVolumes:
+#     - {name: map-logins, secret: {secretName: xray-map-logins}}   # acme.json, a docker config
+#     - {name: map-keys, secret: {secretName: xray-map-keys}}       # acme.key, of `xray graph keygen`
+#   extraVolumeMounts:
+#     - {name: map-logins, mountPath: /maps/logins, readOnly: true}
+#     - {name: map-keys, mountPath: /maps/keys, readOnly: true}
 namespace: xray
 
 image:
