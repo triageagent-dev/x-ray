@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -13,6 +14,8 @@ import (
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/parser"
 )
 
@@ -49,16 +52,16 @@ func TestMapCells_RegisterUpdateAndRemoveMapsFromTheCluster(t *testing.T) {
 		Spec: mcell.MemoryCellSpec{ID: "n-1", Kind: "note", Title: "t", Content: "c", Confidence: "1", Status: "active"}})
 	_ = cl.Create(ctx, &mcell.MemoryCell{ObjectMeta: metav1.ObjectMeta{Name: "fact", Namespace: "xray"},
 		Spec: mcell.MemoryCellSpec{ID: "fact", Kind: "stable_fact", Title: "t", Content: "c", Confidence: "1", Status: "active"}})
-	if n, err := mc.sync(ctx); err != nil || n != 0 || len(reg.Labels()) != 0 {
-		t.Fatalf("nothing to register: %d %v %v", n, err, reg.Labels())
+	if err := mc.sync(ctx); err != nil || len(reg.Labels()) != 0 {
+		t.Fatalf("nothing to register: %v %v", err, reg.Labels())
 	}
 
 	cell := inlineMapCell(t, "map-trial", "trial-triage-services", "frontend calls cart")
 	if err := cl.Create(ctx, cell); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := mc.sync(ctx); err != nil || n != 1 {
-		t.Fatalf("register: %d %v", n, err)
+	if err := mc.sync(ctx); err != nil || len(reg.Labels()) != 1 {
+		t.Fatalf("register: %v %v", err, reg.Labels())
 	}
 	if got := reg.Labels(); len(got) != 1 || got[0] != "trial-triage-services" {
 		t.Fatalf("labels: %v", got)
@@ -68,12 +71,6 @@ func TestMapCells_RegisterUpdateAndRemoveMapsFromTheCluster(t *testing.T) {
 		t.Fatalf("map not served: %v", err)
 	}
 
-	// Unchanged: nothing is re-registered (the registry would re-embed its routing vector).
-	hashes := mc.hashes["trial-triage-services"]
-	if _, err := mc.sync(ctx); err != nil || mc.hashes["trial-triage-services"] != hashes {
-		t.Fatalf("a second sync changed the registration: %v", err)
-	}
-
 	// The cell changes: the map is swapped.
 	cur := &mcell.MemoryCell{}
 	_ = cl.Get(ctx, clientKey("map-trial"), cur)
@@ -81,18 +78,18 @@ func TestMapCells_RegisterUpdateAndRemoveMapsFromTheCluster(t *testing.T) {
 	if err := cl.Update(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mc.sync(ctx); err != nil {
+	if err := mc.sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if mc.hashes["trial-triage-services"] == hashes {
-		t.Fatal("an updated cell was not re-registered")
+	if out, err := mcpserver.SearchDirect(ctx, mcpserver.Deps{Resolver: reg}, "trial-triage-services", "checkout", 1, nil, index.Select{}, false); err != nil || !strings.Contains(out, "checkout\"") && !strings.Contains(out, "and checkout") {
+		t.Fatalf("the updated map is not served: %v %s", err, out)
 	}
 
 	// The cell goes: so does the map.
 	if err := cl.Delete(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mc.sync(ctx); err != nil {
+	if err := mc.sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(reg.Labels()) != 0 {
@@ -104,9 +101,8 @@ func clientKey(name string) types.NamespacedName {
 	return types.NamespacedName{Namespace: "xray", Name: name}
 }
 
-// A map cell that names a tenant's memory is refused once and not pulled again
-// while it is unchanged (review of audit T3).
-func TestMapCells_ReservedLabelIsRefusedOnce(t *testing.T) {
+// A map cell that names a tenant's memory is refused (audit T3).
+func TestMapCells_ReservedLabelIsRefused(t *testing.T) {
 	ctx := context.Background()
 	s := runtime.NewScheme()
 	_ = mcell.AddToScheme(s)
@@ -122,14 +118,11 @@ func TestMapCells_ReservedLabelIsRefusedOnce(t *testing.T) {
 	if err := cl.Create(ctx, inlineMapCell(t, "squat", "mem.acme", "planted")); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = mc.sync(ctx)
+	_ = mc.sync(ctx)
 	for _, l := range reg.Labels() {
 		if l == "mem.acme" {
 			t.Fatal("a map cell registered a tenant's memory label")
 		}
-	}
-	if mc.hashes["mem.acme"] == "" {
-		t.Fatal("a refused cell is not remembered, so it is pulled again every pass")
 	}
 }
 
@@ -152,7 +145,7 @@ func TestMapCells_GoingBackAfterARefusedUpdate(t *testing.T) {
 		if err := cl.Update(ctx, &cell); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mc.sync(ctx); err != nil {
+		if err := mc.sync(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
