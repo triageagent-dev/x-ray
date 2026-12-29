@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
@@ -177,37 +176,6 @@ func SearchDirectIndex(ctx context.Context, ix *index.Index, query, repoFilter s
 		if n := selectionNote(sel, selected, len(hits)); n != "" {
 			out["note"] = n
 		}
-	}
-	return jsonString(out)
-}
-
-// RememberDirect writes one note into the agent-notes map (Deps.MemoryMap).
-// Direct-call twin of the remember tool; like it, there is no map to choose.
-// ttl is as ParseTTL returns it: 0 for the server default, TTLNever for never.
-func RememberDirect(ctx context.Context, d Deps, text, title string, attrs map[string]string, ttl time.Duration) (string, error) {
-	out, err := remember(ctx, d, text, title, attrs, ttl)
-	if err != nil {
-		return "", err
-	}
-	return jsonString(out)
-}
-
-// RecallDirect reads the newest notes (or, with a query, the best-matching
-// ones) from the agent-notes map. Direct-call twin of the recall tool.
-func RecallDirect(ctx context.Context, d Deps, query string, limit int) (string, error) {
-	out, err := recall(ctx, d, query, limit)
-	if err != nil {
-		return "", err
-	}
-	return jsonString(out)
-}
-
-// ForgetDirect removes one note from the agent-notes map by qualified name.
-// Direct-call twin of the forget tool.
-func ForgetDirect(ctx context.Context, d Deps, qn string) (string, error) {
-	out, err := forget(ctx, d, qn)
-	if err != nil {
-		return "", err
 	}
 	return jsonString(out)
 }

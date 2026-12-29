@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	"encoding/json"
 	"hash/fnv"
 	"strings"
 	"testing"
@@ -225,16 +224,9 @@ func TestRegisterRecall_NeedsOnlyANotesMap(t *testing.T) {
 	if _, ok := none.ListTools()["recall"]; ok {
 		t.Fatal("recall registered without a notes map")
 	}
-	s, err := RecallDirect(context.Background(), Deps{Graph: g, Index: ix, MemoryMap: "session"}, "", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal([]byte(s), &got); err != nil {
-		t.Fatal(err)
-	}
-	if got["count"] != float64(2) {
-		t.Fatalf("direct twin must carry the same fields: %v", got)
+	got, err := recall(context.Background(), Deps{Graph: g, Index: ix, MemoryMap: "session"}, "", 0)
+	if err != nil || got["count"] != 2 {
+		t.Fatalf("%v %v", got, err)
 	}
 }
 

@@ -8,15 +8,9 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
-	"errors"
-	"fmt"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
-	"strings"
-	"sync"
 	"time"
+
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 
 	"github.com/rs/zerolog"
 	"k8s.io/apimachinery/pkg/labels"
@@ -28,32 +22,30 @@ import (
 )
 
 type mapCells struct {
-	c          client.Client
-	ns         string
-	reg        *engine.Registry
-	pullSecret string
-	logger     zerolog.Logger
-
-	mu     sync.Mutex
-	hashes map[string]string // map label → hash of the payload last registered
-	owner  map[string]string // cell name → map label it registered
+	c      client.Client
+	ns     string
+	maps   *xray.MapCells
+	logger zerolog.Logger
 }
 
 func newMapCells(c client.Client, ns string, reg *engine.Registry, pullSecret string, logger zerolog.Logger) *mapCells {
-	return &mapCells{c: c, ns: ns, reg: reg, pullSecret: pullSecret, logger: logger, hashes: map[string]string{}, owner: map[string]string{}}
+	return &mapCells{c: c, ns: ns, logger: logger, maps: &xray.MapCells{Registry: reg, Logger: logger,
+		Pull: func(ctx context.Context, ns, ref string) ([]byte, error) {
+			return xray.PullGraphArtifact(ctx, c, ns, pullSecret, ref)
+		}}}
 }
 
 // sync lists the namespace's mental_map cells once and brings the registry level
 // with them. The store's own cells (notes, tenants, agents) carry a label the
 // selector leaves out, so a large notes map is not listed here.
-func (m *mapCells) sync(ctx context.Context) (registered int, err error) {
+func (m *mapCells) sync(ctx context.Context) error {
 	req, err := labels.NewRequirement("xray.triageagent.dev/store", selection.DoesNotExist, nil)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	var l mcell.MemoryCellList
 	if err := m.c.List(ctx, &l, client.InNamespace(m.ns), client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*req)}); err != nil {
-		return 0, err
+		return err
 	}
 	seen := map[string]bool{}
 	for i := range l.Items {
@@ -62,79 +54,18 @@ func (m *mapCells) sync(ctx context.Context) (registered int, err error) {
 			continue
 		}
 		seen[cell.Name] = true
-		label := cell.Spec.Subject
-		if label == "" {
-			label = cell.Spec.ID
-		}
-		var payload string
-		var load func() ([]byte, error)
-		if e, ok := cell.Spec.Data[xray.GraphDataKey]; ok && e.Bytes != "" {
-			payload = e.Bytes
-			load = func() ([]byte, error) { return base64.StdEncoding.DecodeString(e.Bytes) }
-		} else if e, ok := cell.Spec.Data[xray.GraphRefDataKey]; ok && strings.TrimSpace(e.Bytes) != "" {
-			payload = strings.TrimSpace(e.Bytes)
-			load = func() ([]byte, error) {
-				return xray.PullGraphArtifact(ctx, m.c, m.ns, m.pullSecret, payload)
-			}
-		} else {
-			continue
-		}
-		sum := sha256.Sum256([]byte(payload))
-		h := hex.EncodeToString(sum[:])
-		m.mu.Lock()
-		unchanged := m.hashes[label] == h
-		m.mu.Unlock()
-		if unchanged {
-			registered++
-			continue
-		}
-		raw, err := load()
-		if err != nil {
-			m.logger.Warn().Err(err).Str("cell", cell.Name).Str("map", label).Msg("map cell: could not load the graph; will retry")
-			continue
-		}
-		// Its hash goes with it: if the new graph is refused, going back to the
-		// old one must load it.
-		m.reg.RemoveSnapshotByLabel(label)
-		m.mu.Lock()
-		delete(m.hashes, label)
-		m.mu.Unlock()
-		if err := m.reg.AddSnapshotBytes(ctx, raw); err != nil {
-			if errors.Is(err, engine.ErrReservedLabel) {
-				// Refused for its name: remember this payload, so an unchanged
-				// cell is not pulled and refused again every pass.
-				m.mu.Lock()
-				m.hashes[label] = h
-				m.mu.Unlock()
-			}
-			m.logger.Warn().Err(err).Str("cell", cell.Name).Str("map", label).Msg("map cell: not registered")
-			continue
-		}
-		m.mu.Lock()
-		m.hashes[label] = h
-		m.owner[cell.Name] = label
-		m.mu.Unlock()
-		registered++
-		m.logger.Info().Str("cell", cell.Name).Str("map", label).Int("bytes", len(raw)).Bool("oci", strings.HasPrefix(payload, "sha") || strings.Contains(payload, "@sha256:")).Msg("map registered from a cell")
-	}
-	// A cell that is gone takes its map with it.
-	m.mu.Lock()
-	for name, label := range m.owner {
-		if !seen[name] {
-			m.reg.RemoveSnapshotByLabel(label)
-			delete(m.hashes, label)
-			delete(m.owner, name)
-			m.logger.Info().Str("cell", name).Str("map", label).Msg("map removed: its cell is gone")
+		if err := m.maps.Apply(ctx, cell); err != nil {
+			m.logger.Warn().Err(err).Str("cell", cell.Name).Msg("map cell: not registered; will retry")
 		}
 	}
-	m.mu.Unlock()
-	return registered, nil
+	m.maps.Keep(seen)
+	return nil
 }
 
 // run syncs now and then every interval until ctx is done.
 func (m *mapCells) run(ctx context.Context, every time.Duration) {
 	for {
-		if _, err := m.sync(ctx); err != nil && ctx.Err() == nil {
+		if err := m.sync(ctx); err != nil && ctx.Err() == nil {
 			m.logger.Warn().Err(err).Msg("map cells: listing failed")
 		}
 		select {
@@ -144,5 +75,3 @@ func (m *mapCells) run(ctx context.Context, every time.Duration) {
 		}
 	}
 }
-
-var _ = fmt.Sprintf

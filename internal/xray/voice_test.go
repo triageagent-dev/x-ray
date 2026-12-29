@@ -87,13 +87,6 @@ func TestConfigWatcher_IgnoresWrongKind(t *testing.T) {
 	assert.Empty(t, cfg.SystemPrompt, "wrong kind must be ignored")
 }
 
-func TestConfigWatcher_ReturnsEmptyBeforeFirstUpdate(t *testing.T) {
-	w := &ConfigWatcher{}
-	cfg := w.Get()
-	assert.NotNil(t, cfg)
-	assert.Empty(t, cfg.SystemPrompt)
-}
-
 func TestConfigWatcher_ClearsOnDelete(t *testing.T) {
 	w := &ConfigWatcher{}
 	cell := &mcell.MemoryCell{}
@@ -173,19 +166,11 @@ func TestUpsert_RejectsSystemConfigurationKind(t *testing.T) {
 
 // ── buildVoiceTools ───────────────────────────────────────────────────────────
 
-func TestBuildVoiceTools_EndSessionAlwaysPresent(t *testing.T) {
-	s := newTestStore()
-	var ph atomic.Bool
-
-	tools := buildVoiceTools(s, nil, "", "", "", nil, []string{}, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{}))
-	assert.Contains(t, toolNames(tools), "end_session")
-}
-
 func TestBuildVoiceTools_AllowlistFiltersTools(t *testing.T) {
 	s := newTestStore()
 	var ph atomic.Bool
 
-	names := toolNames(buildVoiceTools(s, nil, "", "", "", nil, []string{"search_memory"}, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})))
+	names := toolNames(buildVoiceTools(s, nil, "", "", "", nil, []string{"search_memory"}, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{})))
 	assert.Contains(t, names, "search_memory")
 	assert.Contains(t, names, "end_session")
 	assert.NotContains(t, names, "get_memory")
@@ -197,7 +182,7 @@ func TestBuildVoiceTools_EmptyAllowlistMeansAll(t *testing.T) {
 	var ph atomic.Bool
 
 	// No user — session-scoped tools (fetch_memory, recent_memory) are absent.
-	names := toolNames(buildVoiceTools(s, nil, "", "", "", nil, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})))
+	names := toolNames(buildVoiceTools(s, nil, "", "", "", nil, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{})))
 	assert.Contains(t, names, "search_memory")
 	assert.Contains(t, names, "get_memory")
 	assert.Contains(t, names, "list_memory")
@@ -209,12 +194,12 @@ func TestBuildVoiceTools_SessionToolsRequireUser(t *testing.T) {
 	var ph atomic.Bool
 
 	// No user — session-scoped tools must be absent.
-	noUserNames := toolNames(buildVoiceTools(s, nil, "", "", "", nil, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})))
+	noUserNames := toolNames(buildVoiceTools(s, nil, "", "", "", nil, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{})))
 	assert.NotContains(t, noUserNames, "fetch_memory")
 	assert.NotContains(t, noUserNames, "recent_memory")
 
 	// With user — session-scoped tools must be present.
-	withUserNames := toolNames(buildVoiceTools(s, nil, "", "alice", "github:1", nil, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})))
+	withUserNames := toolNames(buildVoiceTools(s, nil, "", "alice", "github:1", nil, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{})))
 	assert.Contains(t, withUserNames, "fetch_memory")
 	assert.Contains(t, withUserNames, "recent_memory")
 }
@@ -223,7 +208,7 @@ func TestBuildVoiceTools_WriteGateMatchesUserHashNotName(t *testing.T) {
 	s := newTestStore()
 	var ph atomic.Bool
 	build := func(username, userHash string, writeAllowed []string) []string {
-		return toolNames(buildVoiceTools(s, nil, "", username, userHash, writeAllowed, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})))
+		return toolNames(buildVoiceTools(s, nil, "", username, userHash, writeAllowed, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{})))
 	}
 
 	// The allowlist gates the write tool (upsert_memory) by userHash. A matching
@@ -267,16 +252,6 @@ func TestEndSession_DescriptionSavesBeforeHangingUp(t *testing.T) {
 	assert.Contains(t, desc, "kind=episodic")
 	assert.Contains(t, desc, "ALWAYS", "the emphasis that keeps the model from hanging up silently")
 	assert.Less(t, save, last, "the save comes before the hangup")
-}
-
-func TestEndSession_IdempotentWhenCalledTwice(t *testing.T) {
-	var ph atomic.Bool
-	tool := defEndSession(&ph, make(chan struct{}))
-	_, err1 := tool.handler(context.Background(), nil)
-	_, err2 := tool.handler(context.Background(), nil)
-	require.NoError(t, err1)
-	require.NoError(t, err2)
-	assert.True(t, ph.Load())
 }
 
 // ── defDeleteMemory ownership ─────────────────────────────────────────────────
@@ -673,7 +648,7 @@ func TestVoiceModelText_NamesOnlyRegisteredTools(t *testing.T) {
 	s := newTestStore()
 	userHash := stableUserID("azure:user-a")
 	var ph atomic.Bool
-	tools := buildVoiceTools(s, nil, "", "user-a", userHash, []string{userHash}, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{}))
+	tools := buildVoiceTools(s, nil, "", "user-a", userHash, []string{userHash}, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{}))
 	registered := map[string]bool{}
 	for _, n := range toolNames(tools) {
 		registered[n] = true

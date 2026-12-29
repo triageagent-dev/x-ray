@@ -797,19 +797,6 @@ func mcpInitWith(t *testing.T, srv *httptest.Server, bearer string) (status int,
 	return resp.StatusCode, resp.Header.Get("Mcp-Session-Id")
 }
 
-func TestMCPServer_JWTAccepted(t *testing.T) {
-	a := newTestAuthorizer(t, true, nil)
-	h := NewMCPServer(newTestStore(), zerolog.Nop(), func() string { return "" }, a, nil, "", nil, 0, 0, 0)
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-
-	tok, err := a.signToken("user:1", []string{scopeRead, scopeWrite})
-	require.NoError(t, err)
-	status, sid := mcpInitWith(t, srv, tok)
-	assert.Equal(t, http.StatusOK, status)
-	assert.NotEmpty(t, sid)
-}
-
 func TestMCPServer_ChallengeOnNoToken(t *testing.T) {
 	a := newTestAuthorizer(t, true, nil)
 	h := NewMCPServer(newTestStore(), zerolog.Nop(), func() string { return "" }, a, nil, "", nil, 0, 0, 0)

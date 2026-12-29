@@ -125,7 +125,7 @@ func registerRemember(s *server.MCPServer, d Deps) {
 	}))
 }
 
-// remember is the shared body of the MCP tool and RememberDirect: refuses an
+// remember is the body of the remember tool: refuses an
 // empty note here (before anything is written) and shapes the reply.
 //
 // There is deliberately NO map argument. The note always lands in
@@ -157,7 +157,7 @@ func remember(ctx context.Context, d Deps, text, title string, attrs map[string]
 // Code's own memory files run to tens of kilobytes.
 const MaxNoteBytes = 256 << 10
 
-// forget is the shared body of the MCP tool and ForgetDirect. Like remember it
+// forget is the body of the forget tool. Like remember it
 // names no map: the qn must be a note in Deps.MemoryMap, and the engine
 // refuses any other node (engine.Registry.Forget).
 func forget(ctx context.Context, d Deps, qn string) (map[string]any, error) {

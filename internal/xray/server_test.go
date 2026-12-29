@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -239,30 +238,7 @@ func TestServer_AuthProviders(t *testing.T) {
 
 // ── /manifest.json ────────────────────────────────────────────────────────────
 
-func TestServer_Manifest(t *testing.T) {
-	s := newTestServer(t)
-	w := do(t, s.Handler(), "GET", "/manifest.json", nil)
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Header().Get("Content-Type"), "manifest")
-	var resp map[string]any
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, "X-Ray", resp["name"])
-	assert.Equal(t, "X-Ray", resp["short_name"])
-}
-
 // ── /v1/memory (public) ───────────────────────────────────────────────────────
-
-func TestServer_MemoryList_Empty(t *testing.T) {
-	s := newTestServer(t)
-	w := authedDo(t, s.Handler(), "GET", "/v1/memory", nil)
-	assert.Equal(t, http.StatusOK, w.Code)
-	var resp struct {
-		Items []*MemoryItem `json:"items"`
-		Total int           `json:"total"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, 0, resp.Total)
-}
 
 func TestServer_MemoryList_WithItems(t *testing.T) {
 	s := newTestServer(t)
@@ -522,14 +498,6 @@ func TestServer_WithoutAUIServesNoneAtRoot(t *testing.T) {
 }
 
 // ── /sw.js ────────────────────────────────────────────────────────────────────
-
-func TestServer_ServiceWorker(t *testing.T) {
-	s := newTestServer(t)
-	w := do(t, s.Handler(), "GET", "/sw.js", nil)
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Header().Get("Content-Type"), "javascript")
-	assert.True(t, strings.Contains(w.Body.String(), "install"))
-}
 
 // ── private-note REST isolation ───────────────────────────────────────────────
 

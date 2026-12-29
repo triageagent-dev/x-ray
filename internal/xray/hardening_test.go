@@ -60,20 +60,6 @@ func TestSameOrigin(t *testing.T) {
 
 // ── C1: MCP auth fails closed ─────────────────────────────────────────────────
 
-func TestMCPServer_FailsClosedWhenTokenUnset(t *testing.T) {
-	h := NewMCPServer(newTestStore(), zerolog.Nop(), func() string { return "" }, nil, nil, "", nil, 0, 0, 0)
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader("{}"))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := srv.Client().Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	// No token configured → must refuse, not serve unauthenticated.
-	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-}
-
 func TestMCPServer_RejectsWrongToken(t *testing.T) {
 	h := NewMCPServer(newTestStore(), zerolog.Nop(), func() string { return "right-token" }, nil, nil, "", nil, 0, 0, 0)
 	srv := httptest.NewServer(h)

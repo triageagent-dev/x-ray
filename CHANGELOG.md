@@ -5,6 +5,19 @@
 ### Added
 - **Generic OpenID Connect sign-in (ADR-074).** `--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret` and `--oidc-group` (or `OIDC_*`, chart `oidc.secretName`). Authentik, Keycloak, Dex and similar issuers work through discovery. Only accounts in that group get a session: the check is on the ID token's groups claim (`--oidc-groups-claim`, default `groups`; a dotted path such as `realm_access.roles` reads a nested claim). The authorize request asks for `openid profile email`; `--oidc-scopes` adds more, such as `groups`, because some issuers reject an unknown scope. The ID token signature is verified against the issuer JWKS. The login sends a nonce and PKCE (S256); the ID token nonce must match, and when `aud` has several values `azp` must name this client. The session id is `oidc:<sub>`. Without `--oidc-group` the server refuses to start unless `--allow-any-user`. `--access-users` and `--access-admins` take `oidc:<sub>`, compared exactly because an OIDC subject is case-sensitive. Existing deployments derive the same session and MCP signing keys.
 
+## [2.24.3] - 2026-12-29
+
+### Fixed
+- Memory server: a map cell whose label is reserved for a tenant was pulled and refused again on every pass. It is refused once and left alone until it changes, as on the snapshot server (`TestMapCells_ARefusedCellIsLeftAlone`).
+
+## [2.24.2] - 2026-12-29
+
+### Fixed
+- `search_graph` and `search_graph_docs` without a `map` went to the maps of notes for many questions, which touch every subject, and missed the map with the answer. Notes kept in a store are searched with `recall`; these two tools take them only by name, or when there is no other map (`TestResolve_NotesDoNotTakeThePlaceOfAMap`).
+
+### Removed
+- Code that no program used, and tests that repeated others. Nothing changes for a user.
+
 ## [2.24.1] - 2026-12-28
 
 ### Fixed

@@ -91,53 +91,6 @@ func TestCompression_RealReduction(t *testing.T) {
 	}
 }
 
-// TestLossyCompress_ReductionOnLongBody isolates the per-field win.
-func TestLossyCompress_ReductionOnLongBody(t *testing.T) {
-	body := sampleCorpus()[0].Content
-	preview, truncated := LossyCompress(body, 500)
-	if !truncated {
-		t.Fatal("expected the long sample body to be truncated")
-	}
-	pct := float64(len(body)-len(preview)) / float64(len(body)) * 100
-	t.Logf("single body: %d → %d chars (%.1f%% smaller)", len(body), len(preview), pct)
-	if len(preview) >= len(body) {
-		t.Error("preview must be shorter than the original")
-	}
-}
-
-// TestComparison_BeforeAfter prints a side-by-side table of the serialized
-// payload size with compression OFF (the pre-change baseline) vs ON, at a few
-// budgets, so the win is reportable in concrete numbers. It is a measurement
-// harness as much as a guard: it fails only if ON is ever larger than OFF.
-func TestComparison_BeforeAfter(t *testing.T) {
-	corpus := sampleCorpus()
-
-	// OFF: zero Config — identical to the behaviour before ADR-038.
-	off := CompressRows(corpus, Config{})
-	offBytes := serializedLen(off.Rows, off.Constant)
-
-	t.Logf("corpus: %d rows of markdown-heavy memory content", len(corpus))
-	t.Logf("%-32s %8s %8s %8s %9s %8s", "config", "rows", "bytes", "~tokens", "saved", "vs OFF")
-	t.Logf("%-32s %8d %8d %8d %9s %8s", "OFF (baseline, no changes)", len(off.Rows), offBytes, offBytes/4, "—", "—")
-
-	cases := []struct {
-		name string
-		cfg  Config
-	}{
-		{"LossyCompress+factor (limit=500)", Config{MaxContentChars: 500}},
-		{"LossyCompress+factor (limit=200)", Config{MaxContentChars: 200}},
-	}
-	for _, c := range cases {
-		res := CompressRows(append([]Row(nil), corpus...), c.cfg)
-		onBytes := serializedLen(res.Rows, res.Constant)
-		pct := float64(offBytes-onBytes) / float64(offBytes) * 100
-		t.Logf("%-32s %8d %8d %8d %9d %7.1f%%", c.name, len(res.Rows), onBytes, onBytes/4, offBytes-onBytes, pct)
-		if onBytes > offBytes {
-			t.Errorf("%s: ON payload (%d) larger than OFF (%d)", c.name, onBytes, offBytes)
-		}
-	}
-}
-
 func BenchmarkCompressRows(b *testing.B) {
 	corpus := sampleCorpus()
 	cfg := Config{MaxContentChars: 500}

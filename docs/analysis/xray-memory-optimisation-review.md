@@ -1,5 +1,7 @@
 # X-Ray Memory Optimization Review & Architectural Recommendations
 
+> A review of 2026-11-17, kept as it was written. Files have moved or gone since, so its links and line numbers are not current; the code and `docs/adr/` are.
+
 ## 1. Executive Summary & Runtime Memory Constraints
 
 In [`charts/xray/values.yaml`](../../charts/xray/values.yaml#L435-L440), the main `xray` container is configured with:

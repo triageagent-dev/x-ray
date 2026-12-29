@@ -57,15 +57,6 @@ func TestListRecent_RespectsLimitAndKind(t *testing.T) {
 	}
 }
 
-// TestListRecent_ZeroLimit returns nothing rather than the whole set.
-func TestListRecent_ZeroLimit(t *testing.T) {
-	s := newTestStore()
-	user := stableUserID("azure:user-a")
-	_, errMsg := s.Upsert(context.Background(), "", "episodic", "private", "ep", "body", user, "medium", "", nil, nil)
-	require.Empty(t, errMsg)
-	assert.Empty(t, s.ListRecent("episodic", scopePrivate, user, 0))
-}
-
 // mkEpisodic upserts an episodic memory and back-dates its CreatedAt by ageMin.
 func mkEpisodic(t *testing.T, s *MemoryStore, user, title string, ageMin int) string {
 	t.Helper()

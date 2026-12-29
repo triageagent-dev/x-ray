@@ -6,6 +6,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -161,6 +162,10 @@ type Resolved struct {
 	RouteScore float64
 }
 
+// ErrReservedLabel is a map refused because its label belongs to a tenant. It is here, and
+// not in the engine that returns it, for callers that must not depend on the engine.
+var ErrReservedLabel = errors.New("map label is reserved for tenant memory")
+
 // Resolver routes a tool call to the right loaded map's graph. This
 // interface is domain-neutral: a "map" is any loaded graph — code, a service
 // dependency graph, or another domain — identified by its label. Search tools
@@ -223,12 +228,12 @@ func NewReadOnly(d Deps) http.Handler {
 
 	registerSearchCodeRO(s, d)
 	registerSearchDocsRO(s, d)
-	registerGetNodeRO(s, d)
-	registerImpactRO(s, d)
-	registerRiskRO(s, d)
+	registerGetNode(s, d)
+	registerImpact(s, d)
+	registerRisk(s, d)
 	registerStatsRO(s, d)
 	if !d.NoUpdate {
-		registerUpdateRO(s, d)
+		registerUpdate(s, d)
 	}
 	registerSkillTools(s, d)
 	registerRecall(s, d)
@@ -253,18 +258,15 @@ func RegisterReadTools(s *server.MCPServer, d Deps) {
 	if d.Resolver != nil {
 		registerSearchCodeRO(s, d)
 		registerSearchDocsRO(s, d)
-		registerGetNodeRO(s, d)
-		registerImpactRO(s, d)
-		registerRiskRO(s, d)
 		registerStatsRO(s, d)
-		return
+	} else {
+		registerSearchCode(s, d)
+		registerSearchDocs(s, d)
+		registerStats(s, d)
 	}
-	registerSearchCode(s, d)
-	registerSearchDocs(s, d)
 	registerGetNode(s, d)
 	registerImpact(s, d)
 	registerRisk(s, d)
-	registerStats(s, d)
 }
 
 // logged wraps a tool handler with one structured debug line PER CALL carrying
@@ -559,6 +561,25 @@ func registerSearchDocs(s *server.MCPServer, d Deps) {
 	}))
 }
 
+// graphOf is the graph that holds qn: the one there is, or that of the map qn names.
+func (d Deps) graphOf(ctx context.Context, qn string) (*graph.Graph, error) {
+	if d.Resolver == nil {
+		return d.Graph, nil
+	}
+	r, err := d.Resolver.ResolveByQN(ctx, qn)
+	return r.Graph, err
+}
+
+func (d Deps) update(ctx context.Context, paths []string) (changed, removed, skipped int, unowned []string, err error) {
+	if d.Resolver != nil {
+		return d.Resolver.UpdateByPaths(ctx, paths)
+	}
+	if d.Updater == nil {
+		return 0, 0, 0, nil, errors.New("update not available (no updater wired)")
+	}
+	return d.Updater.Update(ctx, paths)
+}
+
 // get_graph_node — return one node's full CONTENT (the graph's own stored text:
 // whole doc, section body, manifest YAML, or code signature) plus its
 // relationships (calls/called_by/imports). Content comes from memory, not a file
@@ -578,7 +599,11 @@ func registerGetNode(s *server.MCPServer, d Deps) {
 		if only, _ := req.GetArguments()["relations_only"].(bool); only {
 			build = NodeRelationsJSON
 		}
-		out, ok := build(d.Graph, qn)
+		g, err := d.graphOf(ctx, qn)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		out, ok := build(g, qn)
 		if !ok {
 			return mcp.NewToolResultError("node not found: " + qn), nil
 		}
@@ -801,6 +826,11 @@ func registerImpact(s *server.MCPServer, d Deps) {
 		if len(seeds) == 0 {
 			return mcp.NewToolResultError("seeds is required"), nil
 		}
+		// All seeds must belong to one project's graph; route by the first.
+		g, err := d.graphOf(ctx, seeds[0])
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		depth := 2
 		if dpt, ok := args["depth"].(float64); ok && dpt > 0 {
 			depth = int(dpt)
@@ -813,7 +843,7 @@ func registerImpact(s *server.MCPServer, d Deps) {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		return jsonResult(impactResult(d.Graph, seeds, depth, maxNodes, opt))
+		return jsonResult(impactResult(g, seeds, depth, maxNodes, opt))
 	}))
 }
 
@@ -831,6 +861,10 @@ func registerRisk(s *server.MCPServer, d Deps) {
 		if qn == "" {
 			return mcp.NewToolResultError("qn is required"), nil
 		}
+		g, err := d.graphOf(ctx, qn)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		depth := 2
 		if dpt, ok := args["depth"].(float64); ok && dpt > 0 {
 			depth = int(dpt)
@@ -839,7 +873,7 @@ func registerRisk(s *server.MCPServer, d Deps) {
 		if mn, ok := args["max_nodes"].(float64); ok && mn > 0 {
 			maxNodes = int(mn)
 		}
-		return jsonResult(d.Graph.Risk(qn, depth, maxNodes))
+		return jsonResult(g.Risk(qn, depth, maxNodes))
 	}))
 }
 
@@ -868,14 +902,11 @@ func registerUpdate(s *server.MCPServer, d Deps) {
 		mcp.WithDescription("Re-index changed files into the live code graph (re-parse, re-resolve dependents, re-embed only changed nodes) so search/trace/impact reflect your latest edits. Use after editing files if the auto-update hook did not run. Returns how many files changed/were removed."),
 		mcp.WithArray("paths", mcp.Description("File paths to re-index. Absolute, or relative to a served repo root — a relative path must name an existing file under exactly one served repo; to record a DELETION pass an absolute path. Paths that resolve to no served repo come back in \"unowned\"."), mcp.Required()),
 	), logged(d, "update_code_graph", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if d.Updater == nil {
-			return mcp.NewToolResultError("update not available (no updater wired)"), nil
-		}
 		paths := toStrings(req.GetArguments()["paths"])
 		if len(paths) == 0 {
 			return mcp.NewToolResultError("paths is required"), nil
 		}
-		changed, removed, skipped, unowned, err := d.Updater.Update(ctx, paths)
+		changed, removed, skipped, unowned, err := d.update(ctx, paths)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

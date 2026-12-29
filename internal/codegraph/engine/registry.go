@@ -12,7 +12,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -161,7 +160,7 @@ func (r *Registry) AddSnapshot(path string) error {
 }
 
 // ErrReservedLabel is returned for a map that would take a tenant's memory label.
-var ErrReservedLabel = errors.New("map label is reserved for tenant memory")
+var ErrReservedLabel = mcpserver.ErrReservedLabel
 
 // addSnapshotFile registers a snapshot file. At start-up (atStart) a mem.*
 // file may register, so -store-import can copy a file-held tenant memory into
@@ -421,15 +420,31 @@ func (r *Registry) Resolve(ctx context.Context, mapName, query string) ([]mcpser
 		if err != nil {
 			return nil, fmt.Errorf("embed for routing: %w", err)
 		}
-		for _, re := range r.rankBySummary(qv) {
-			if len(picked) >= fanout {
-				break
+		var notes []routedEntry
+		take := func(re routedEntry) {
+			if len(picked) < fanout && !hasEntry(picked, re.e) {
+				picked = append(picked, re)
 			}
+		}
+		for _, re := range r.rankBySummary(qv) {
 			if !labelVisible(ctx, re.e.label) {
 				continue
 			}
-			if !hasEntry(picked, re.e) {
-				picked = append(picked, re)
+			// Notes touch every subject, so their maps rank high for any question and
+			// take the place of the map that has the answer. recall searches them; here
+			// they are picked by name, or when there is nothing else.
+			re.e.mu.RLock()
+			stored := re.e.storeBacked
+			re.e.mu.RUnlock()
+			if stored {
+				notes = append(notes, re)
+				continue
+			}
+			take(re)
+		}
+		if len(picked) == 0 {
+			for _, re := range notes {
+				take(re)
 			}
 		}
 	}

@@ -115,7 +115,7 @@ So on short real cells the win is **~13–23%**. The 500-char cap rarely engages
 ### Measured reduction — synthetic (`internal/headroom` unit tests)
 
 `CompressRows` run directly on long markdown-heavy rows — pure package tests, no
-voice/MCP code involved. `TestComparison_BeforeAfter`, `TestLossyCompress_ReductionOnLongBody`:
+voice/MCP code involved. `TestCompression_RealReduction`:
 
 | config | rows | bytes | reduction |
 |--------|------|-------|-----------|
@@ -127,7 +127,7 @@ voice/MCP code involved. `TestComparison_BeforeAfter`, `TestLossyCompress_Reduct
 Rows are never dropped (12 → 12); all reduction is markdown-stripping +
 truncation + field factoring. The win scales with body length and how tight the
 limit is: short cells → low double digits; long blog/project bodies at a 200–500
-cap → 57–80%. Pinned by `TestComparison_BeforeAfter` (fails if ON ever exceeds
+cap → 57–80%. Pinned by `TestCompression_RealReduction` (fails if ON ever exceeds
 OFF).
 
 ### Other

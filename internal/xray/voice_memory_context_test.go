@@ -22,7 +22,7 @@ import (
 func voiceTool(t *testing.T, s *MemoryStore, enabled []string, name string) (voiceToolDef, bool) {
 	t.Helper()
 	var ph atomic.Bool
-	for _, d := range buildVoiceTools(s, nil, "", "alice", "hash-alice", nil, enabled, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{})) {
+	for _, d := range buildVoiceTools(s, nil, "", "alice", "hash-alice", nil, enabled, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, make(chan struct{})) {
 		if d.decl.Name == name {
 			return d, true
 		}

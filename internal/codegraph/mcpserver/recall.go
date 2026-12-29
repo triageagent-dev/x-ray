@@ -83,7 +83,7 @@ func registerRecall(s *server.MCPServer, d Deps) {
 	}))
 }
 
-// recall is the shared body of the MCP tool and RecallDirect.
+// recall is the body of the recall tool.
 func recall(ctx context.Context, d Deps, query string, limit int) (map[string]any, error) {
 	if d.MemoryMap == "" {
 		return nil, fmt.Errorf("memory is not enabled on this server")

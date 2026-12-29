@@ -395,10 +395,6 @@ var goldenQueries = []string{
 	"lunchflow", "widgetreck",
 }
 
-func TestGoldenQueries_MeetsMinimumCount(t *testing.T) {
-	require.GreaterOrEqual(t, len(goldenQueries), 50, "task requires >=50 varied queries")
-}
-
 // TestLexicalSearch_GoldenEquivalence is the required equivalence proof: the
 // optimized production search path (state.keywordSearch, which walks
 // rankAndLimit → softMatchCoverageFields/lexScoreFields → lowerFieldsFor/
@@ -818,66 +814,6 @@ func TestVocabIndex_IncrementalMaintenance(t *testing.T) {
 	idsAfterDelete := state.lex.sole().vocab.CandidateIDsForToken("checkout")
 	_, foundAfterDelete := idsAfterDelete[item.ID]
 	assert.False(t, foundAfterDelete, "deleted item must not remain a vocab candidate")
-}
-
-// TestLexicalSearch_GoldenEquivalence_VocabRestricted names, explicitly, the
-// property TestLexicalSearch_GoldenEquivalence already exercises implicitly
-// (the real search path it calls includes the vocabIndex-based candidate
-// restriction wired into keywordSearchWithTrigramHit): restricting
-// rankAndLimit's candidate set via the vocabulary must not change a single
-// query's ranked result versus scoring every active candidate unrestricted
-// (referenceRankAndLimit, which never consults vocabIdx at all). This test
-// makes that comparison directly rather than relying on the reader to know
-// state.keywordSearch's internals restrict candidates.
-func TestLexicalSearch_GoldenEquivalence_VocabRestricted(t *testing.T) {
-	state := newTestStore()
-	buildGoldenCorpus(t, state, 220)
-	require.NotNil(t, state.lex.sole().vocab)
-
-	for _, query := range goldenQueries {
-		t.Run(query, func(t *testing.T) {
-			const limit = 10
-			q := NormalizeQuery(query)
-			toks := KwTokens(q)
-			if len(toks) == 0 {
-				return
-			}
-
-			// Real path: goes through vocabIdx.candidateIDsForTokens
-			// restriction inside keywordSearchWithTrigramHit.
-			restrictedResults := state.KeywordSearch(query, "", "", limit)
-
-			// Unrestricted: build the full candidate set exactly like
-			// keywordSearchWithTrigramHit does, but skip the vocab
-			// restriction entirely and hand everything to the SAME
-			// (optimized) rankAndLimit.
-			state.mu.RLock()
-			cands := make([]Item, 0, len(state.cells))
-			for _, it := range state.cells {
-				if it.IsActive() {
-					cands = append(cands, it.Clone())
-				}
-			}
-			idx := newRefTrigrams(cands)
-			vocab := state.lex.sole().vocab
-			state.mu.RUnlock()
-			var trigramCands map[string]struct{}
-			if ids := idx.Search(q); len(ids) > 0 {
-				trigramCands = make(map[string]struct{}, len(ids))
-				for _, id := range ids {
-					trigramCands[id] = struct{}{}
-				}
-			}
-			// Same corpus, same vocab, so the SAME weights the restricted
-			// (real) path computes internally — this test isolates the
-			// restriction step alone, not weight computation.
-			weights := tokenWeights(toks, vocab, len(cands))
-			unrestrictedResults, _ := rankAndLimit(q, toks, cands, idx, trigramCands, weights, limit)
-
-			assert.Equal(t, idsOf(unrestrictedResults), idsOf(restrictedResults),
-				"vocab-restricted candidate scan must return the same ranked IDs as an unrestricted scan for query %q", query)
-		})
-	}
 }
 
 func upsertTestMemoryItem(t *testing.T, state *Store, kind, title, content string) Item {

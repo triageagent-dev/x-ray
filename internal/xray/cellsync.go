@@ -3,7 +3,6 @@ package xray
 import (
 	"context"
 	"crypto/sha1" //nolint:gosec
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"maps"
@@ -44,7 +43,7 @@ const graphDataKey = "graph"
 type CellSyncer struct {
 	client.Client
 	memory *MemoryStore
-	mapReg MapRegistrar // optional; registers graph-carrying cells as in-memory maps
+	maps   *MapCells // optional; registers graph-carrying cells as in-memory maps
 	logger zerolog.Logger
 
 	// pullSecret names a dockerconfigjson Secret in the cell's namespace that
@@ -52,22 +51,6 @@ type CellSyncer struct {
 	// graphFetch is the puller; nil uses the registry client.
 	pullSecret string
 	graphFetch GraphFetcher
-
-	// mapHashes records the content hash of the gob last registered under each map
-	// label, so a reconcile of an unchanged graph-carrying cell skips the expensive
-	// re-register (which re-synthesizes the routing vector — an embedder call). The
-	// startup reconcile burst replays each cell several times; without this guard
-	// every replay re-embeds. Keyed by map label.
-	mapMu     sync.Mutex
-	mapHashes map[string]string
-
-	// mapOwner keeps the label of each cell that carries a map, by resource name,
-	// for the delete path, which has only the name; guarded by mapMu.
-	mapOwner map[string]string
-
-	// mapSync lets one map load at a time: the startup pass and the watch both see
-	// each cell, and the second must find the first one's hash.
-	mapSync sync.Mutex
 
 	// ids maps a cell's resource name to its id, so a delete (which carries only
 	// the name) can be applied to the indexes; guarded by idsMu.
@@ -94,7 +77,9 @@ func NewCellSyncer(c client.Client, memory *MemoryStore, logger zerolog.Logger) 
 
 // SetMapRegistrar wires the recall registry so graph-carrying cells (Data["graph"])
 // are loaded as searchable in-memory maps. No-op transport when nil.
-func (s *CellSyncer) SetMapRegistrar(r MapRegistrar) { s.mapReg = r }
+func (s *CellSyncer) SetMapRegistrar(r MapRegistrar) {
+	s.maps = &MapCells{Registry: r, Pull: s.pullGraph, Logger: s.logger}
+}
 
 // SetLeader gates the syncer's own cluster writes and sweeps on is, which
 // reports whether this replica holds the lease (pkg/leaderlease). A nil is, the
@@ -198,7 +183,7 @@ func (s *CellSyncer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// spec is gone, so recover the label from its resource name — the same
 			// name syncMapCell's label derives from (mental-map-<subject> / the id) —
 			// unless syncMapCell has seen the cell and kept the label itself.
-			if s.mapReg != nil {
+			if s.maps != nil {
 				s.dropMap(req.Name, mapLabelFromResourceName(req.Name))
 			}
 			return ctrl.Result{}, nil
@@ -392,79 +377,13 @@ func mapLabelForCell(cell *mcell.MemoryCell) string {
 	return cell.Spec.ID
 }
 
-// syncMapCell decodes the cell's graph blob and (re-)registers it as an in-memory
-// map. Replacing an existing label drops the old graph first so an update swaps
-// cleanly rather than leaking the prior in-memory copy. No-op when no registrar
+// syncMapCell registers the cell's graph as an in-memory map. No-op when no registrar
 // is wired.
 func (s *CellSyncer) syncMapCell(ctx context.Context, cell *mcell.MemoryCell) error {
-	if s.mapReg == nil {
+	if s.maps == nil {
 		return nil
 	}
-	label := mapLabelForCell(cell)
-	s.mapSync.Lock()
-	defer s.mapSync.Unlock()
-
-	// The graph is inline (Data["graph"], base64) or a digest-pinned OCI reference
-	// (Data["graphRef"], plain text); inline wins when both are present.
-	var (
-		payload string // what the change check hashes: the base64 blob, or the reference
-		load    func() ([]byte, error)
-	)
-	if e, ok := cell.Spec.Data[graphDataKey]; ok && e.Bytes != "" {
-		payload = e.Bytes
-		load = func() ([]byte, error) {
-			raw, err := base64.StdEncoding.DecodeString(e.Bytes)
-			if err != nil {
-				return nil, fmt.Errorf("decode graph blob: %w", err)
-			}
-			return raw, nil
-		}
-	} else if e, ok := cell.Spec.Data[graphRefDataKey]; ok && strings.TrimSpace(e.Bytes) != "" {
-		payload = strings.TrimSpace(e.Bytes)
-		load = func() ([]byte, error) { return s.pullGraph(ctx, cell.Namespace, payload) }
-	} else {
-		return nil
-	}
-
-	// Skip when this label's graph is what is already registered: re-registering
-	// re-synthesizes the routing vector (an embedder call), and the startup
-	// reconcile burst replays each cell several times. Hash the base64 string, or
-	// the reference, directly: it changes iff the graph does, and a hit decodes or
-	// pulls nothing.
-	sum := sha1.Sum([]byte(payload)) //nolint:gosec
-	h := hex.EncodeToString(sum[:])
-	s.mapMu.Lock()
-	if s.mapHashes == nil {
-		s.mapHashes = map[string]string{}
-		s.mapOwner = map[string]string{}
-	}
-	s.mapOwner[cell.Name] = label
-	unchanged := s.mapHashes[label] == h
-	s.mapMu.Unlock()
-	if unchanged {
-		return nil
-	}
-
-	raw, err := load()
-	if err != nil {
-		return err
-	}
-	// Drop any prior registration under this label before re-adding so an update
-	// replaces the graph instead of leaving the stale copy resident. Its hash goes
-	// with it: if the new graph is refused, going back to the old one must load it.
-	s.mapReg.RemoveSnapshotByLabel(label)
-	s.mapMu.Lock()
-	delete(s.mapHashes, label)
-	s.mapMu.Unlock()
-	if err := s.mapReg.AddSnapshotBytes(ctx, raw); err != nil {
-		return fmt.Errorf("register map snapshot: %w", err)
-	}
-	s.mapMu.Lock()
-	s.mapHashes[label] = h
-	s.mapMu.Unlock()
-	s.logger.Info().Str("cell", cell.Name).Str("label", label).
-		Int("bytes", len(raw)).Msg("registered graph-carrying cell as in-memory map")
-	return nil
+	return s.maps.Apply(ctx, cell)
 }
 
 // pullGraph pulls the artifact a graphRef names.
@@ -484,58 +403,21 @@ func (s *CellSyncer) pullGraph(ctx context.Context, namespace, ref string) ([]by
 	return fetch(ctx, digest, kc)
 }
 
-// mapPending reports a graphRef cell whose map has not registered yet, because
-// the pull failed or the registry was unreachable. The reconciler retries it.
+// mapPending reports a graphRef cell whose map has not registered yet. The reconciler
+// retries it.
 func (s *CellSyncer) mapPending(cell *mcell.MemoryCell) bool {
-	if s.mapReg == nil {
-		return false
-	}
-	if e, ok := cell.Spec.Data[graphDataKey]; ok && e.Bytes != "" {
-		return false
-	}
-	e, ok := cell.Spec.Data[graphRefDataKey]
-	if !ok || strings.TrimSpace(e.Bytes) == "" {
-		return false
-	}
-	sum := sha1.Sum([]byte(strings.TrimSpace(e.Bytes))) //nolint:gosec
-	s.mapMu.Lock()
-	defer s.mapMu.Unlock()
-	return s.mapHashes[mapLabelForCell(cell)] != hex.EncodeToString(sum[:])
+	return s.maps != nil && s.maps.Pending(cell)
 }
 
 // removeMapCell de-registers a map that was carried by a (now-deleted) cell.
-// Derives the label the same way syncMapCell registered it. No-op when no
-// registrar is wired.
 func (s *CellSyncer) removeMapCell(cell *mcell.MemoryCell) {
-	if s.mapReg == nil {
-		return
-	}
 	s.dropMap(cell.Name, mapLabelForCell(cell))
 }
 
-// dropMap de-registers the map the named cell carried, unless another cell
-// carries the same label. label is used for a cell syncMapCell has not seen.
 func (s *CellSyncer) dropMap(resource, label string) {
-	s.mapMu.Lock()
-	seen, ok := s.mapOwner[resource]
-	s.mapMu.Unlock()
-	if ok {
-		label = seen
-		s.mapSync.Lock() // a load in progress ends first, then its map goes
-		defer s.mapSync.Unlock()
+	if s.maps != nil {
+		s.maps.Drop(resource, label)
 	}
-	s.mapMu.Lock()
-	defer s.mapMu.Unlock()
-	delete(s.mapOwner, resource)
-	for _, l := range s.mapOwner {
-		if l == label {
-			return
-		}
-	}
-	// Forget the hash so a later recreate re-registers rather than being skipped
-	// as "unchanged".
-	delete(s.mapHashes, label)
-	s.mapReg.RemoveSnapshotByLabel(label)
 }
 
 func (s *CellSyncer) markIndexed(ctx context.Context, cell *mcell.MemoryCell) error {

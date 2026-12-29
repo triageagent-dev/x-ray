@@ -6,7 +6,7 @@
 
 **X-Ray** is an agentic memory substrate for local and Kubernetes-native use, written in Go. It keeps authored memory (typed items, `MemoryCell` objects in a cluster) and derived memory (a code graph, `xray graph`), and searches both by keyword and by meaning (exact cosine). The binary has two servers:
 
-- **`xray serve`, the memory server** (`cmd/xray/main.go`, `internal/xray/`): MCP, REST `/v1`, server-sent events and Gemini Live voice, with GitHub, Entra, Google or OIDC sign-in and OAuth 2.1 for MCP. The Helm chart runs it by default.
+- **`xray serve`, the memory server** (`cmd/xray/memoryserver.go`, `internal/xray/`): MCP, REST `/v1`, server-sent events and Gemini Live voice, with GitHub, Entra, Google or OIDC sign-in and OAuth 2.1 for MCP. The Helm chart runs it by default.
 - **`xray graph serve-snapshots`, the tenant memory server** (`cmd/xray/graph_servesnapshots.go`, `internal/codegraph/`): code maps plus one private memory per tenant (`mem.<tenant>` at `/mcp/t/<tenant>`), with notes, tenants and agents in SQLite (`-store-path`) or `MemoryCell`s (`-store cells`). Locally on loopback the path names the tenant and no token is asked; with `-require-token` every route needs an agent token (only its hash is stored) and a browser signs in at `/login` (ADR-069, ADR-070, ADR-071). No voice, no REST, no OAuth.
 
 It also ships as Go packages (`pkg/memory`, `pkg/codegraph`, `pkg/memstore`, `pkg/xray`), so the docs cover three ways to run it: locally, on Kubernetes, and as a Go package.
@@ -23,9 +23,12 @@ It also ships as Go packages (`pkg/memory`, `pkg/codegraph`, `pkg/memstore`, `pk
 ```
 xray/
 ├── cmd/xray/                # Main binary entry point
-│   ├── main.go              # Server initialization, k8s Secret watch, voice setup
+│   ├── main.go              # Picks `xray graph <sub>` or the memory server, and lists its start-up steps
+│   ├── options.go           # Flags of the memory server and their checks
+│   ├── memoryserver.go      # The memory server put together: store, cluster, mesh, web, voice, MCP
 │   ├── graph*.go            # `xray graph <sub>`: serve, snapshot, serve-snapshots, search, impact, ...
-│   ├── graph_servesnapshots.go # the tenant memory server: buildServeSnapshots builds the handler
+│   ├── graph_servesnapshots.go # the tenant memory server: buildServeSnapshots lists its start-up steps
+│   ├── graph_servesnapshots_options.go, _steps.go # its flags, and the steps and pages
 │   ├── graph_tenantmaps.go  # a tenant's own maps: /mcp/t/<tenant>/maps and `xray graph push` (ADR-072)
 │   ├── graph_tenants.go     # /mcp/t/<tenant> router, scoped map visibility, memory-dir sync
 │   └── graph_authmode.go    # -require-token: agent tokens, /login sessions, per-agent UI visibility
@@ -38,14 +41,14 @@ xray/
 │   │   ├── memory.go        # Server adapter over pkg/memstore (Store + Searcher); sessions, counters, stats flusher
 │   │   ├── cellsync.go      # CellSyncer on pkg/memstore/cellsync: decisions, mirror into the Store, private-owner migration
 │   │   ├── auth.go          # Session store & OAuth session management
-│   │   ├── mcpserver.go     # Optional MCP server for external tool access
+│   │   ├── mcpserver.go     # MCP server: who may call which tool
+│   │   ├── mcptools.go      # MCP server: the memory tools, one method each
 │   ├── codegraph/           # Code graph (`xray graph`): parser, engine, graph, index, mcpserver, httpguard, ...
 │   │   ├── access/          # Tenants and agents: token hashes, grants, expiry, first admin; the SQLite store
 │   │   ├── cellstore/       # -store cells: notes, tenants and agents as MemoryCells
 │   │   ├── tenantadmin/     # /mcp/admin tools
 │   │   └── httpguard/       # Host/Origin guard, bearer check, /login sessions
 │   ├── webui/               # Embeds the UI export, serves it with a per-document CSP
-│   ├── config/              # Configuration & Kubernetes Secret watchers
 │   └── version/             # Version injection via ldflags
 ├── pkg/memory/              # Public library: the memory store, in the caller's process
 ├── pkg/memstore/            # Public: the memory engine — Item, Store, Searcher, lexical engine, dedup, Lexicon, Vocabulary (ADR-062)

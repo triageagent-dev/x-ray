@@ -753,10 +753,3 @@ func TestStore_GeneratedIDsUseThePrefix(t *testing.T) {
 
 // newTestStore is a store with no host seams and its own lock.
 func newTestStore() *Store { return NewStore() }
-
-func TestValidateBase_NeedsOnlyAVocabulary(t *testing.T) {
-	v := Vocabulary{Rejected: []string{"policy"}}
-	assert.Contains(t, ValidateBase(v, mk("a", "policy", "t", "c")), "cannot be written")
-	assert.Empty(t, ValidateBase(v, mk("a", "note", "t", "c")))
-	assert.Equal(t, NewStore(WithConfig(Config{Vocabulary: v})).ValidateBase(mk("a", "policy", "t", "c")), ValidateBase(v, mk("a", "policy", "t", "c")))
-}

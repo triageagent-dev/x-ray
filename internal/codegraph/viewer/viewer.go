@@ -10,11 +10,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
-	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
 )
@@ -54,65 +53,14 @@ func Handler(prefix string, m Maps, deps mcpserver.Deps, version string) http.Ha
 	mux.HandleFunc("GET /projects", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, m.ProjectList())
 	})
-	mux.HandleFunc("GET /graph", func(w http.ResponseWriter, r *http.Request) {
-		res, err := m.ResolveMap(r.Context(), r.URL.Query().Get("project"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		writeJSON(w, res.Graph.Dump())
-	})
-	mux.HandleFunc("GET /node", func(w http.ResponseWriter, r *http.Request) {
-		qn := r.URL.Query().Get("qn")
-		if qn == "" {
-			http.Error(w, "qn query param required", http.StatusBadRequest)
-			return
-		}
-		res, err := m.ResolveByQN(r.Context(), qn)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		out, ok := mcpserver.NodeJSON(res.Graph, qn)
-		if !ok {
-			http.Error(w, "node not found", http.StatusNotFound)
-			return
-		}
-		writeJSON(w, out)
-	})
-	mux.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query().Get("q")
-		if q == "" {
-			http.Error(w, "q query param required", http.StatusBadRequest)
-			return
-		}
-		attr, err := index.ParseAttrFilter(r.URL.Query().Get("attr"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		order, err := index.ParseOrder(r.URL.Query().Get("order"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		limit := 0
-		if v := r.URL.Query().Get("limit"); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				limit = n
-			}
-		}
-		out, err := mcpserver.SearchDirect(r.Context(), deps,
-			r.URL.Query().Get("project"), q, limit,
-			mcpserver.KindsForFilter(r.URL.Query().Get("kind")), index.Select{Attr: attr, Order: order},
-			r.URL.Query().Get("cutoff") == "gap")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(out))
-	})
+	graphOf := func(r mcpserver.Resolved, err error) (*graph.Graph, error) { return r.Graph, err }
+	mux.HandleFunc("GET /graph", GraphPage(func(ctx context.Context, project string) (*graph.Graph, error) {
+		return graphOf(m.ResolveMap(ctx, project))
+	}))
+	mux.HandleFunc("GET /node", NodePage(func(ctx context.Context, qn string) (*graph.Graph, error) {
+		return graphOf(m.ResolveByQN(ctx, qn))
+	}))
+	mux.HandleFunc("GET /search", SearchPage(MapSearch(deps)))
 	return http.StripPrefix(strings.TrimSuffix(prefix, "/"), mux)
 }
 
