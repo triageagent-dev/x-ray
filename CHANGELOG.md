@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.24.3] - 2026-12-29
+
 ### Fixed
 - Memory server: a map cell whose label is reserved for a tenant was pulled and refused again on every pass. It is refused once and left alone until it changes, as on the snapshot server (`TestMapCells_ARefusedCellIsLeftAlone`).
 
