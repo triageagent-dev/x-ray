@@ -72,6 +72,12 @@ type options struct {
 	googleClientID            string
 	googleClientSecret        string
 	googleDomain              string
+	oidcIssuer                string
+	oidcClientID              string
+	oidcClientSecret          string
+	oidcGroup                 string
+	oidcGroupsClaim           string
+	oidcScopes                string
 	accessUsers               string
 	accessAdmins              string
 	dev                       bool
@@ -151,11 +157,17 @@ func parseOptions() *options {
 	flag.StringVar(&o.googleClientID, "google-client-id", "", "Google OAuth client ID")
 	flag.StringVar(&o.googleClientSecret, "google-client-secret", "", "Google OAuth client secret")
 	flag.StringVar(&o.googleDomain, "google-domain", "", "Required Google Workspace domain (the ID token's hd claim) for access")
-	flag.StringVar(&o.accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
+	flag.StringVar(&o.oidcIssuer, "oidc-issuer", "", "OIDC issuer URL (Authentik, Keycloak, Dex, …), https except on localhost; endpoints come from discovery")
+	flag.StringVar(&o.oidcClientID, "oidc-client-id", "", "OIDC client ID")
+	flag.StringVar(&o.oidcClientSecret, "oidc-client-secret", "", "OIDC client secret")
+	flag.StringVar(&o.oidcGroup, "oidc-group", "", "Required OIDC group for access (the ID token's groups claim)")
+	flag.StringVar(&o.oidcGroupsClaim, "oidc-groups-claim", "", "ID token claim that holds group names (default groups); a dotted path such as realm_access.roles reads a nested claim")
+	flag.StringVar(&o.oidcScopes, "oidc-scopes", "", "Extra OIDC authorize scopes, space- or comma-separated (openid profile email are always requested; add groups if the issuer needs that scope to put groups on the ID token)")
+	flag.StringVar(&o.accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>, oidc:<sub>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
 	flag.StringVar(&o.accessAdmins, "access-admins", "", "Comma-separated principals, in the same forms as --access-users except google:*@<domain>, granted the admin interface (MCP token, voice writes); they may also sign in")
 	flag.BoolVar(&o.webUI, "ui", true, "Serve the embedded web UI at / (when this binary was built with one)")
 	flag.BoolVar(&o.dev, "dev", false, "Dev mode: disable auth requirement and allow all CORS origins")
-	flag.BoolVar(&o.allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id) or any Google account (no --google-domain) sign in. Without it the server refuses to start with a provider and no restriction")
+	flag.BoolVar(&o.allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id), any Google account (no --google-domain) or any OIDC account (no --oidc-group) sign in. Without it the server refuses to start with a provider and no restriction")
 	flag.BoolVar(&o.mcpOAuth, "mcp-oauth", false, "Enable the co-located OAuth 2.1 authorization server for MCP (RFC 9728 discovery + /authorize + /token, mounted on the main server)")
 	flag.StringVar(&o.mcpResourceURL, "mcp-resource-url", "", "MCP resource URL advertised in OAuth metadata (default: <public-url>/mcp)")
 	flag.DurationVar(&o.mcpTokenTTL, "mcp-token-ttl", 15*time.Minute, "Lifetime of issued MCP access tokens")
@@ -190,6 +202,15 @@ func parseOptions() *options {
 	envDefault(&o.googleClientID, "GOOGLE_CLIENT_ID")
 	envDefault(&o.googleClientSecret, "GOOGLE_CLIENT_SECRET")
 	envDefault(&o.googleDomain, "GOOGLE_DOMAIN")
+	envDefault(&o.oidcIssuer, "OIDC_ISSUER")
+	envDefault(&o.oidcClientID, "OIDC_CLIENT_ID")
+	envDefault(&o.oidcClientSecret, "OIDC_CLIENT_SECRET")
+	envDefault(&o.oidcGroup, "OIDC_GROUP")
+	envDefault(&o.oidcGroupsClaim, "OIDC_GROUPS_CLAIM")
+	envDefault(&o.oidcScopes, "OIDC_SCOPES")
+	if o.oidcGroupsClaim == "" {
+		o.oidcGroupsClaim = "groups"
+	}
 	envDefault(&o.accessUsers, "ACCESS_USERS")
 	envDefault(&o.accessAdmins, "ACCESS_ADMINS")
 	return o
@@ -220,8 +241,8 @@ func setUpLogging(level string) {
 func (o *options) check() {
 	// Production safety checks — fatal unless --dev is set.
 	if !o.dev {
-		if o.githubClientID == "" && o.azureClientID == "" && o.googleClientID == "" {
-			log.Fatal().Msg("no OAuth provider configured — set --github-client-id, --azure-client-id or --google-client-id, or pass --dev for local development")
+		if o.githubClientID == "" && o.azureClientID == "" && o.googleClientID == "" && o.oidcClientID == "" {
+			log.Fatal().Msg("no OAuth provider configured — set --github-client-id, --azure-client-id, --google-client-id or --oidc-client-id, or pass --dev for local development")
 		}
 		if o.mcpAddr != "" && o.mcpTokenSecret == "" {
 			log.Fatal().Msg("--mcp-address requires --mcp-token-secret in production — pass --dev to skip")
@@ -236,8 +257,8 @@ func (o *options) check() {
 	// --dev means sign-in is off. Together with a provider the server would run two
 	// authorisation models at once (MCP and CORS follow the flag, the API follows
 	// the provider), so the combination is refused.
-	if o.dev && (o.githubClientID != "" || o.azureClientID != "" || o.googleClientID != "") {
-		log.Fatal().Msg("--dev turns sign-in off and cannot be combined with --github-client-id, --azure-client-id or --google-client-id")
+	if o.dev && (o.githubClientID != "" || o.azureClientID != "" || o.googleClientID != "" || o.oidcClientID != "") {
+		log.Fatal().Msg("--dev turns sign-in off and cannot be combined with --github-client-id, --azure-client-id, --google-client-id or --oidc-client-id")
 	}
 	if err := checkStaticClientFlags(o.mcpOAuth, o.mcpStaticClientID, o.mcpStaticClientRedirects); err != nil {
 		log.Fatal().Err(err).Msg("invalid --mcp-static-client-id / --mcp-static-client-redirect-uris")
@@ -268,7 +289,7 @@ func (o *options) checkSignIn() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("--access-users / --access-admins")
 	}
-	if err := accessGrants.RequireProviders(o.googleClientID != "", o.githubClientID != "", o.azureClientID != ""); err != nil {
+	if err := accessGrants.RequireProviders(o.googleClientID != "", o.githubClientID != "", o.azureClientID != "", o.oidcClientID != ""); err != nil {
 		log.Fatal().Err(err).Msg("--access-users / --access-admins")
 	}
 	if nu, na := accessGrants.Counts(); nu+na > 0 {
@@ -280,5 +301,19 @@ func (o *options) checkSignIn() {
 			log.Fatal().Msg("google sign-in needs --google-domain (any Google account would otherwise get a session); pass --allow-any-user to admit everyone")
 		}
 		log.Warn().Msg("google OAuth without --google-domain: any Google user can log in (--allow-any-user)")
+	}
+	if o.oidcClientID != "" {
+		if o.oidcIssuer == "" || o.oidcClientSecret == "" {
+			log.Fatal().Msg("OIDC sign-in needs --oidc-issuer and --oidc-client-secret")
+		}
+		if err := xray.CheckOIDCIssuer(o.oidcIssuer); err != nil {
+			log.Fatal().Err(err).Msg("invalid --oidc-issuer")
+		}
+		if o.oidcGroup == "" {
+			if !o.allowAnyUser {
+				log.Fatal().Msg("OIDC sign-in needs --oidc-group (any account of that issuer would otherwise get a session); pass --allow-any-user to admit everyone")
+			}
+			log.Warn().Msg("OIDC without --oidc-group: any account of the issuer can log in (--allow-any-user)")
+		}
 	}
 }

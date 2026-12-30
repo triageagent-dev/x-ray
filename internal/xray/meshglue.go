@@ -224,24 +224,26 @@ type loginClaimReply struct {
 	OK        bool   `json:"ok"`
 	UIOrigin  string `json:"uiOrigin,omitempty"`
 	ExpiresAt int64  `json:"expiresAt,omitempty"` // unix seconds
+	Nonce     string `json:"nonce,omitempty"`
+	Verifier  string `json:"verifier,omitempty"`
 }
 
 // JoinMesh lets a sign-in started on this replica complete on another: the
 // provider's callback may reach any replica, which asks the one the state names.
 // Call before the mesh starts.
 func (s *Server) JoinMesh(mm *mesh.Mesh, self string) {
-	joinLoginMesh(mm, self, s.logger, s.google, s.github, s.azure)
+	joinLoginMesh(mm, self, s.logger, s.google, s.github, s.azure, s.oidc)
 }
 
-func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleAuth, gh *githubAuth, az *azureAuth) {
-	consume := map[string]func(string) (loginState, bool){"google": g.consumeState, "github": gh.consumeState, "entra": az.consumeState}
+func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleAuth, gh *githubAuth, az *azureAuth, oidc *oidcAuth) {
+	consume := map[string]func(string) (loginState, bool){"google": g.consumeState, "github": gh.consumeState, "entra": az.consumeState, "oidc": oidc.consumeState}
 	mm.HandleRequest(frameLoginClaim, func(_ string, data json.RawMessage) any {
 		var c loginClaim
 		if json.Unmarshal(data, &c) != nil || consume[c.Provider] == nil {
 			return loginClaimReply{}
 		}
 		st, ok := consume[c.Provider](c.State) // single use: the first replica to ask gets it
-		return loginClaimReply{OK: ok, UIOrigin: st.uiOrigin, ExpiresAt: st.expiresAt.Unix()}
+		return loginClaimReply{OK: ok, UIOrigin: st.uiOrigin, ExpiresAt: st.expiresAt.Unix(), Nonce: st.nonce, Verifier: st.verifier}
 	})
 	claim := func(provider string) func(owner, state string) (loginState, bool) {
 		return func(owner, state string) (loginState, bool) {
@@ -254,10 +256,11 @@ func joinLoginMesh(mm *mesh.Mesh, self string, logger zerolog.Logger, g *googleA
 				}
 				return loginState{}, false // the owner is gone or refused: sign in again
 			}
-			return loginState{expiresAt: time.Unix(r.ExpiresAt, 0), uiOrigin: r.UIOrigin}, true
+			return loginState{expiresAt: time.Unix(r.ExpiresAt, 0), uiOrigin: r.UIOrigin, nonce: r.Nonce, verifier: r.Verifier}, true
 		}
 	}
 	g.self, g.claim = self, claim("google")
 	gh.self, gh.claim = self, claim("github")
 	az.self, az.claim = self, claim("entra")
+	oidc.self, oidc.claim = self, claim("oidc")
 }

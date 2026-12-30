@@ -443,7 +443,7 @@ func TestReplicas_AForgedAuthorizationCodeIsDropped(t *testing.T) {
 // against the token endpoint at tokenURL.
 func googleReplica(mm *mesh.Mesh, self, tokenURL string) *googleAuth {
 	g := newTestGoogleAuth(tokenURL)
-	joinLoginMesh(mm, self, zerolog.Nop(), g, newGitHubAuth(GitHubOAuthConfig{}), newAzureAuth(AzureOAuthConfig{}))
+	joinLoginMesh(mm, self, zerolog.Nop(), g, newGitHubAuth(GitHubOAuthConfig{}), newAzureAuth(AzureOAuthConfig{}), newOIDCAuth(OIDCOAuthConfig{}))
 	return g
 }
 
@@ -474,6 +474,30 @@ func TestReplicas_ASignInStartedOnOneReplicaCompletesOnTheOther(t *testing.T) {
 	again := googleReturn(b, state, cookies)
 	assert.Equal(t, http.StatusBadRequest, again.Code, "a sign-in completes once across replicas")
 	assert.Nil(t, sessionCookie(again))
+}
+
+func TestReplicas_AnOIDCSignInCompletesOnTheOtherWithItsNonceAndVerifier(t *testing.T) {
+	withSessionKey(t, "shared-secret")
+	f := startFakeOIDC(t)
+	ma, mb := meshtest.Pair(t)
+	oidcReplica := func(mm *mesh.Mesh, self string) *oidcAuth {
+		o := newTestOIDCAuth(f.issuer)
+		joinLoginMesh(mm, self, zerolog.Nop(), newTestGoogleAuth(""), newGitHubAuth(GitHubOAuthConfig{}), newAzureAuth(AzureOAuthConfig{}), o)
+		return o
+	}
+	a, b := oidcReplica(ma, "a"), oidcReplica(mb, "b")
+	meshtest.Run(t, ma, mb)
+
+	// The token endpoint checks the verifier, and the callback the nonce.
+	state, cookies := oidcStart(t, f, a, oidcClaims(f.issuer), "")
+	w := oidcReturn(b, state, cookies)
+	require.Equal(t, http.StatusFound, w.Code, w.Body.String())
+	c := sessionCookie(w)
+	require.NotNil(t, c)
+	t.Cleanup(func() { sessions.invalidate(c.Value) })
+
+	again := oidcReturn(b, state, cookies)
+	assert.Equal(t, http.StatusBadRequest, again.Code, "a sign-in completes once across replicas")
 }
 
 func TestReplicas_ASignInWhoseOwnerCannotBeAskedIsRefused(t *testing.T) {

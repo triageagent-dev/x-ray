@@ -123,11 +123,14 @@ args:
   - --metrics-address=:9090
   #
   # Sign-in, required unless --dev. Create the Secret named by github.secretName
-  # (or azure.secretName, google.secretName), set that value, and add:
+  # (or azure.secretName, google.secretName, oidc.secretName), set that value, and add:
   # - --public-url=https://xray.example.com
   #   (a path, https://gw.example.com/path, mounts the server there; the image's
   #   UI must be built with BASE_PATH=/path)
   # - --github-org=YOUR_GITHUB_ORG      # required with GitHub sign-in (or --allow-any-user)
+  # - --oidc-group=xray-users           # required with OIDC sign-in (or --allow-any-user)
+  # - --oidc-groups-claim=realm_access.roles  # only for a nested groups claim
+  # - --oidc-scopes=groups              # only if the issuer needs that scope for the groups claim
   #
   # MCP over OAuth on the main port, with a token per user (set mcp.oauth.enabled
   # to true, and remove --mcp-address=:8083 above):
@@ -155,7 +158,7 @@ args:
   # - --ui-callback-origins=https://xray-ui.example.com
   # OAuth client IDs and secrets are NOT passed as flags: as --flag=$(VAR) they
   # would land in the process argv. They reach the binary as environment variables
-  # from the Secret named by github.secretName, azure.secretName or google.secretName.
+  # from the Secret named by github.secretName, azure.secretName, google.secretName or oidc.secretName.
 
 # Main-container health probes against /healthz. Defaults preserve prior
 # hardcoded behaviour; override per-deployment (e.g. slower startup needs a
@@ -560,6 +563,22 @@ google:
   # --allow-any-user). Empty = no Google sign-in.
   secretName: ""
 
+# Generic OpenID Connect (Authentik, Keycloak, Dex, …)
+# kubectl create secret generic oidc-oauth -n xray \
+#   --from-literal=OIDC_CLIENT_ID=<id> --from-literal=OIDC_CLIENT_SECRET=<secret> \
+#   --from-literal=OIDC_ISSUER=https://auth.example/application/o/xray/
+# Restrict who may sign in with --oidc-group=GROUP. Without a group the server
+# refuses to start unless --allow-any-user. Redirect URI:
+# <publicURL>/v1/auth/oidc/callback
+# The issuer must use https (http only on localhost).
+# Authorize asks for openid profile email. Add --oidc-scopes=groups when the
+# issuer needs that scope to put groups on the ID token. A nested claim, such
+# as Keycloak's realm_access.roles, is --oidc-groups-claim=realm_access.roles.
+oidc:
+  # Name of the Secret holding OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and
+  # OIDC_ISSUER. Empty = no OIDC sign-in.
+  secretName: ""
+
 # MCP server — set enabled: true to expose Model Context Protocol endpoint.
 mcp:
   enabled: true
@@ -581,7 +600,7 @@ mcp:
   # nginx `/` route already reaches it (no extra ingress path needed). MCP clients
   # authenticate with an X-Ray-issued, audience-bound JWT (per-user scopes); the
   # static tokenSecret above still works as a fallback. Requires the user to be
-  # logged into the web app (GitHub/Entra/Google) in the same browser first.
+  # logged into the web app (GitHub/Entra/Google/OIDC) in the same browser first.
   # The signing key is derived from the OAuth client secret(s) (ADR-050), so tokens
   # survive a restart and validate on every replica. With no OAuth client secret
   # the key is random per process and tokens end at a restart.

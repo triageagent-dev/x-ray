@@ -26,7 +26,7 @@ var grants AccessGrants
 // SetAccessGrants installs the grants. Call before serving.
 func SetAccessGrants(g AccessGrants) { grants = g }
 
-const principalForms = "google:<address>, google:*@<domain>, github:<numeric user id>, azure:<object id>"
+const principalForms = "google:<address>, google:*@<domain>, github:<numeric user id>, azure:<object id>, oidc:<sub>"
 
 var azureOID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -34,8 +34,9 @@ var azureOID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 // be in the Workspace domain (--google-domain): sign-in then admits only that
 // domain's managed accounts (the hd claim), whereas a consumer Google account can
 // carry a verified address on any domain and would match a list without that
-// check. GitHub and Entra principals are the numeric id and the object id, the
-// same ids the session carries: a login or UPN can be renamed and re-registered.
+// check. GitHub, Entra and OIDC principals are the numeric id, the object id
+// and the subject, the same ids the session carries: a login, UPN or username
+// can be renamed and re-registered. An OIDC subject is kept as written.
 func NewAccessGrants(users, admins, domain string) (AccessGrants, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	u, err := parsePrincipals(users, domain, true)
@@ -77,10 +78,14 @@ func parsePrincipal(e, domain string, wildcard bool) (string, error) {
 	if strings.IndexFunc(e, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return "", fmt.Errorf("%q holds whitespace or a control character; use one of %s", e, principalForms)
 	}
-	e = strings.ToLower(e)
-	provider, id, _ := strings.Cut(e, ":")
+	provider, id, ok := strings.Cut(e, ":")
+	if !ok {
+		return "", fmt.Errorf("%q has no known provider prefix; use one of %s", e, principalForms)
+	}
+	provider = strings.ToLower(provider)
 	switch provider {
 	case "google":
+		id = strings.ToLower(id)
 		local, host, ok := strings.Cut(id, "@")
 		if !ok || local == "" {
 			return "", fmt.Errorf("%q is not an address; use one of %s", e, principalForms)
@@ -99,23 +104,30 @@ func parsePrincipal(e, domain string, wildcard bool) (string, error) {
 			return "", fmt.Errorf("%q: a domain entry admits members to sign in; name each admin", e)
 		}
 	case "github":
+		id = strings.ToLower(id)
 		if id == "" || strings.Trim(id, "0123456789") != "" {
 			return "", fmt.Errorf("%q is not a numeric GitHub user id; use one of %s", e, principalForms)
 		}
 	case "azure":
+		id = strings.ToLower(id)
 		if !azureOID.MatchString(id) {
 			return "", fmt.Errorf("%q is not an Entra object id (a GUID); use one of %s", e, principalForms)
 		}
+	case "oidc":
+		if id == "" {
+			return "", fmt.Errorf("%q is not an OIDC subject; use one of %s", e, principalForms)
+		}
+		// The subject is case-sensitive: keep it as written.
 	default:
 		return "", fmt.Errorf("%q has no known provider prefix; use one of %s", e, principalForms)
 	}
-	return e, nil
+	return provider + ":" + id, nil
 }
 
 // RequireProviders fails when a principal names a provider that is not
 // configured, so a grant can never sit unused behind a missing sign-in.
-func (g AccessGrants) RequireProviders(google, github, azure bool) error {
-	configured := map[string]bool{"google": google, "github": github, "azure": azure}
+func (g AccessGrants) RequireProviders(google, github, azure, oidc bool) error {
+	configured := map[string]bool{"google": google, "github": github, "azure": azure, "oidc": oidc}
 	for _, p := range slices.Concat(g.users, g.admins) {
 		provider, _, _ := strings.Cut(p, ":")
 		if !configured[provider] {
@@ -130,7 +142,8 @@ func (g AccessGrants) Counts() (users, admins int) { return len(g.users), len(g.
 
 // principalOf is the normalised principal a session is matched as: the full
 // address for Google (the session id is the account's sub), the session id for
-// GitHub and Entra. A non-ASCII Google address yields "", which no list holds, so
+// GitHub and Entra, and the session id unchanged for OIDC, whose subject is
+// case-sensitive. A non-ASCII Google address yields "", which no list holds, so
 // it matches nothing (isASCII).
 func principalOf(userID, username string) string {
 	if isGoogleSession(userID) {
@@ -138,6 +151,9 @@ func principalOf(userID, username string) string {
 			return ""
 		}
 		return "google:" + strings.ToLower(username)
+	}
+	if strings.HasPrefix(userID, "oidc:") {
+		return userID
 	}
 	return strings.ToLower(userID)
 }
@@ -190,9 +206,10 @@ func isASCII(s string) bool {
 }
 
 // promptName is the name a model is told: a Google session is named by its full
-// address for the grants, but only the local part goes into a prompt.
+// address for the grants, and an OIDC one by its address when the issuer sends no
+// username, but only the local part goes into a prompt.
 func promptName(userID, username string) string {
-	if isGoogleSession(userID) {
+	if isGoogleSession(userID) || strings.HasPrefix(userID, "oidc:") {
 		local, _, _ := strings.Cut(username, "@")
 		return local
 	}

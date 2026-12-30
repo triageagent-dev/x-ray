@@ -52,6 +52,11 @@ func TestNewAccessGrants_ParsesEveryForm(t *testing.T) {
 	assert.True(t, g.allowsUser("azure:"+strings.ToUpper(oidA), "x"), "an Entra id is compared lower-cased")
 	assert.True(t, g.allowsUser("google:1", "alice@example.com"))
 	assert.True(t, g.isAdmin("github:7", "x"))
+	oidc, err := NewAccessGrants("oidc:User-1", "oidc:admin-9", "")
+	require.NoError(t, err)
+	assert.True(t, oidc.allowsUser("oidc:User-1", "alice"))
+	assert.False(t, oidc.allowsUser("oidc:user-1", "alice"), "an OIDC subject is compared exactly")
+	assert.True(t, oidc.isAdmin("oidc:admin-9", "root"))
 	nu, na := g.Counts()
 	assert.Equal(t, 3, nu)
 	assert.Equal(t, 1, na)
@@ -61,6 +66,7 @@ func TestNewAccessGrants_RejectsMalformedPrincipals(t *testing.T) {
 	for _, bad := range []string{
 		"alice@example.com",             // bare address: no provider
 		"gitlab:42",                     // unknown prefix
+		"oidc:",                         // empty OIDC subject
 		"github:octocat",                // a login, not the numeric id
 		"github:",                       // empty id
 		"github:4 2",                    // not digits
@@ -149,17 +155,30 @@ func TestAccessGrants_NonASCIIGoogleAddressMatchesNothing(t *testing.T) {
 	assert.True(t, g.allowsUser("google:2", "k@example.com"))
 }
 
+func TestAccessGrants_OIDCSubjectIsCaseSensitive(t *testing.T) {
+	g, err := NewAccessGrants("OIDC:User-1", "oidc:Admin-9", "")
+	require.NoError(t, err)
+	assert.True(t, g.allowsUser("oidc:User-1", "alice"))
+	assert.False(t, g.allowsUser("oidc:user-1", "alice"))
+	assert.True(t, g.isAdmin("oidc:Admin-9", "root"))
+	assert.False(t, g.isAdmin("oidc:admin-9", "root"))
+}
+
 func TestAccessGrants_RequireProviders(t *testing.T) {
 	g, err := NewAccessGrants("google:a@example.com", "github:42,azure:"+oidA, "example.com")
 	require.NoError(t, err)
-	assert.NoError(t, g.RequireProviders(true, true, true))
-	assert.Error(t, g.RequireProviders(false, true, true), "google entry, no google client")
-	assert.Error(t, g.RequireProviders(true, false, true), "github entry, no github client")
-	assert.Error(t, g.RequireProviders(true, true, false), "azure entry, no azure client")
-	assert.NoError(t, AccessGrants{}.RequireProviders(false, false, false))
+	assert.NoError(t, g.RequireProviders(true, true, true, false))
+	assert.Error(t, g.RequireProviders(false, true, true, false), "google entry, no google client")
+	assert.Error(t, g.RequireProviders(true, false, true, false), "github entry, no github client")
+	assert.Error(t, g.RequireProviders(true, true, false, false), "azure entry, no azure client")
+	assert.NoError(t, AccessGrants{}.RequireProviders(false, false, false, false))
 	gh, err := NewAccessGrants("github:42", "", "")
 	require.NoError(t, err)
-	assert.NoError(t, gh.RequireProviders(false, true, false))
+	assert.NoError(t, gh.RequireProviders(false, true, false, false))
+	oidc, err := NewAccessGrants("oidc:user-1", "", "")
+	require.NoError(t, err)
+	assert.NoError(t, oidc.RequireProviders(false, false, false, true))
+	assert.Error(t, oidc.RequireProviders(false, false, false, false), "oidc entry, no oidc client")
 }
 
 func TestGoogleCallback_RefusesAccountNotOnUsersList(t *testing.T) {
@@ -323,6 +342,11 @@ func TestPromptName_GoogleAddressKeepsOnlyTheLocalPart(t *testing.T) {
 	assert.Equal(t, "mallory", promptName("github:42", "mallory"))
 }
 
+func TestPromptName_OIDCAddressKeepsOnlyTheLocalPart(t *testing.T) {
+	assert.Equal(t, "alice", promptName("oidc:user-1", "alice@example.com"))
+	assert.Equal(t, "alice", promptName("oidc:user-1", "alice"))
+}
+
 func TestNewAccessGrants_BlankListFailsClosed(t *testing.T) {
 	for _, blank := range []string{",", " , ", " ,, "} {
 		_, err := NewAccessGrants(blank, "", "example.com")
@@ -339,8 +363,8 @@ func TestNewAccessGrants_BlankListFailsClosed(t *testing.T) {
 func TestNewAccessGrants_DomainEntry(t *testing.T) {
 	g, err := NewAccessGrants("Google:*@Example.com", "google:boss@example.com", "example.com")
 	require.NoError(t, err)
-	assert.NoError(t, g.RequireProviders(true, false, false))
-	assert.Error(t, g.RequireProviders(false, true, true), "the domain entry is a google principal")
+	assert.NoError(t, g.RequireProviders(true, false, false, false))
+	assert.Error(t, g.RequireProviders(false, true, true, false), "the domain entry is a google principal")
 
 	_, err = NewAccessGrants("google:*@other.test", "", "example.com")
 	assert.Error(t, err, "another domain")

@@ -29,7 +29,7 @@ An agent that uses an X-Ray already running needs only an MCP client, or `pkg/xr
 | Store | `MemoryCell` objects | A SQLite file (`-store-path`) or `MemoryCell` objects (`-store cells`) |
 | Code maps | `mental_map` cells | Snapshot files (`-snapshot-dir`) or `mental_map` cells |
 | Interfaces | MCP, REST `/v1`, server-sent events, Gemini Live voice, web UI | MCP (`/mcp`, `/mcp/t/<tenant>`, `/mcp/admin`), graph web UI |
-| Who is the caller | GitHub, Entra or Google sign-in; OAuth 2.1 or a shared token for MCP | Local: the tenant path, no token. Auth mode: an agent token, sign-in at `/login` |
+| Who is the caller | GitHub, Entra, Google or OIDC sign-in; OAuth 2.1 or a shared token for MCP | Local: the tenant path, no token. Auth mode: an agent token, sign-in at `/login` |
 | Runs | On Kubernetes (the chart's default), locally with `make run` | Locally on loopback, or on Kubernetes with `-store cells` |
 
 ## What it does
@@ -41,7 +41,7 @@ An agent that uses an X-Ray already running needs only an MCP client, or `pkg/xr
 - **Tenants.** The tenant memory server keeps one memory per tenant, and the maps a tenant adds itself (`xray graph push`), private to the agents granted that tenant, and can write a tenant's memory as Claude Code's own memory files and read them back. Tenants and agents are records changed while the server runs; only a token's hash is stored.
 - **Web UI.** Embedded in the binary. The memory server serves the memory graph at `/`: search, per-kind lists, voice, and a live view of recalls. The tenant memory server serves the code maps and memories at `/ui`, each agent seeing what it is granted.
 - **Interfaces.** MCP on both servers. The memory server adds a REST API, a server-sent event stream and a Gemini Live voice WebSocket. The Go packages below run the same store and graph in your own process.
-- **Access control.** The memory server: GitHub, Microsoft Entra or Google sign-in, an optional GitHub org and team restriction, and OAuth 2.1 for MCP clients with read and write scopes. The tenant memory server: loopback with no token locally, or `-require-token` with an agent token on every route and a tenant grant per agent.
+- **Access control.** The memory server: GitHub, Microsoft Entra, Google or generic OpenID Connect sign-in, an optional GitHub org and team restriction, and OAuth 2.1 for MCP clients with read and write scopes. The tenant memory server: loopback with no token locally, or `-require-token` with an agent token on every route and a tenant grant per agent.
 
 ## How a recall shows up
 
@@ -172,8 +172,8 @@ helm show values oci://ghcr.io/triageagent-dev/charts/xray --version <version> >
 
 Edit `values.yaml`:
 
-- set `github.secretName: github-oauth` (or `azure.secretName` for Microsoft Entra, `google.secretName` for Google);
-- in `args`, uncomment `--public-url=https://xray.example.com` and `--github-org=<your org>`, with your own address and organisation (`--github-team` narrows it to a team);
+- set `github.secretName: github-oauth` (or `azure.secretName` for Microsoft Entra, `google.secretName` for Google, `oidc.secretName` for a generic OpenID Connect issuer);
+- in `args`, uncomment `--public-url=https://xray.example.com` and `--github-org=<your org>`, with your own address and organisation (`--github-team` narrows it to a team). With OIDC, set `--oidc-group=<group>` instead, `--oidc-groups-claim=realm_access.roles` for a nested claim, and `--oidc-scopes=groups` when the issuer needs that scope to put groups on the ID token;
 - set `ingress.enabled: true` with a `hostname`, or use `httpRoute` for a Gateway API route.
 
 ```bash
@@ -187,7 +187,7 @@ To give each MCP client a token of its own, which also makes its writes count as
 
 Clients that register themselves (Claude Code) need nothing more: open registration accepts loopback and custom-scheme redirect URIs. A client that is given a client ID and posts the code to its own https callback is pre-registered with `--mcp-static-client-id=<id>` and `--mcp-static-client-redirect-uris=<uri>[,<uri>]`; the redirect URI must match exactly. Enter that ID, with no secret, in the client's settings.
 
-With any sign-in provider, `--access-users=<principal>[,…]` and `--access-admins=<principal>[,…]` (or `ACCESS_USERS`, `ACCESS_ADMINS`) name who may sign in and who also gets the admin interface (an MCP token, voice writes), without editing `writeAllowedUsers`. A principal is `google:<address>` (in `--google-domain`), `google:*@<domain>` (every account of `--google-domain`; in `--access-users` only, sign-in without admin), `github:<numeric user id>` or `azure:<Entra object id>`; ids rather than logins, because a login can be renamed and re-registered. Once either list is set, only listed principals sign in, whichever provider they use, and the server refuses to start with a principal for a provider that has no client id.
+With any sign-in provider, `--access-users=<principal>[,…]` and `--access-admins=<principal>[,…]` (or `ACCESS_USERS`, `ACCESS_ADMINS`) name who may sign in and who also gets the admin interface (an MCP token, voice writes), without editing `writeAllowedUsers`. A principal is `google:<address>` (in `--google-domain`), `google:*@<domain>` (every account of `--google-domain`; in `--access-users` only, sign-in without admin), `github:<numeric user id>`, `azure:<Entra object id>` or `oidc:<sub>` (the subject is compared exactly); ids rather than logins, because a login can be renamed and re-registered. Once either list is set, only listed principals sign in, whichever provider they use, and the server refuses to start with a principal for a provider that has no client id.
 
 **Replicas.** The chart runs one. Above one (`replicaCount: 3`) the memory server (`xray serve`, not an `xray graph` mode) gets `--leader-elect`, so one replica runs the sweeps that delete expired memory, and a mutual-TLS mesh over which the replicas share their counters, each person's daily token spend, logins, OAuth client registrations and MCP authorization codes (ADR-068). Run X-Ray in a namespace of its own and limit the mesh port (8085) to the release's pods with a NetworkPolicy. Search-hit pulses, the voice session cap and rate limits are per pod.
 

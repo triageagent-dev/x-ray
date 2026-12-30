@@ -6,7 +6,7 @@ import { apiFetch, beginLogin, api } from "@/lib/api"
 import { asset } from "@/lib/utils"
 
 export default function LoginPage() {
-  const [providers, setProviders] = useState<{ github?: boolean; azure?: boolean; google?: boolean } | null>(null)
+  const [providers, setProviders] = useState<{ github?: boolean; azure?: boolean; google?: boolean; oidc?: boolean } | null>(null)
 
   useEffect(() => {
     apiFetch(`${api}/auth/providers`)
@@ -66,6 +66,20 @@ export default function LoginPage() {
                 <path d="M21.35 11.1H12v2.98h5.35c-.23 1.4-1.66 4.1-5.35 4.1-3.22 0-5.85-2.67-5.85-5.96S8.78 6.26 12 6.26c1.83 0 3.06.78 3.76 1.45l2.57-2.47C16.68 3.7 14.55 2.8 12 2.8 6.92 2.8 2.8 6.92 2.8 12s4.12 9.2 9.2 9.2c5.31 0 8.83-3.73 8.83-8.99 0-.6-.07-1.06-.15-1.51z" fill="currentColor" />
               </svg>
               Sign in with Google
+            </a>
+          )}
+
+          {providers?.oidc && (
+            <a
+              href={`${api}/auth/oidc`}
+              onClick={start("oidc")}
+              className="flex items-center gap-3 rounded-lg border border-white/20 bg-white/5 px-6 py-3 text-sm font-medium text-white transition-colors hover:bg-white/10"
+            >
+              <svg viewBox="0 0 24 24" className="h-5 w-5 flex-none" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M3 12h18M12 3c2.5 2.8 3.8 5.8 3.8 9s-1.3 6.2-3.8 9c-2.5-2.8-3.8-5.8-3.8-9S9.5 5.8 12 3z" />
+              </svg>
+              Sign in with OIDC
             </a>
           )}
         </div>

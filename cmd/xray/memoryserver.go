@@ -286,7 +286,7 @@ func (s *memoryServer) persistSignIns() {
 	// out despite a valid row in the CR. The flush callback only marks stats
 	// dirty; the actual CR write needs the writer wired below, which happens
 	// before any flush can fire. See ADR-047.
-	if key := sessionHMACKey(s.githubClientSecret, s.azureClientSecret, s.googleClientSecret); key != nil {
+	if key := sessionHMACKey(s.githubClientSecret, s.azureClientSecret, s.googleClientSecret, s.oidcClientSecret); key != nil {
 		xray.SetSessionPersistence(key, s.memory.FlushStats)
 		s.logger.Info().Msg("session persistence enabled — logins survive restart, shared across replicas")
 	} else {
@@ -400,6 +400,16 @@ func (s *memoryServer) newWeb() {
 			PublicURL:         s.publicURL,
 			UICallbackOrigins: uiOrigins,
 		}),
+		xray.WithOIDCOAuth(xray.OIDCOAuthConfig{
+			Issuer:            s.oidcIssuer,
+			ClientID:          s.oidcClientID,
+			ClientSecret:      s.oidcClientSecret,
+			Group:             s.oidcGroup,
+			GroupsClaim:       s.oidcGroupsClaim,
+			Scopes:            s.oidcScopes,
+			PublicURL:         s.publicURL,
+			UICallbackOrigins: uiOrigins,
+		}),
 		xray.WithBasePath(xray.BasePath(s.publicURL)))
 	if s.mesh != nil {
 		s.web.JoinMesh(s.mesh, s.meshSelf) // a sign-in may complete on any replica
@@ -469,7 +479,7 @@ func (s *memoryServer) enableMCP() {
 	// session HMAC key (ADR-050), so every replica converges on one key and
 	// cross-replica token validation works. nil seed (no secret) ⇒ random
 	// per-process key, single-replica only.
-	mcpSeed := xray.MCPSigningSeed(s.githubClientSecret, s.azureClientSecret, s.googleClientSecret)
+	mcpSeed := xray.MCPSigningSeed(s.githubClientSecret, s.azureClientSecret, s.googleClientSecret, s.oidcClientSecret)
 	mcpAuth, err := xray.NewMCPAuthorizer(issuer, resourceURL, s.mcpTokenTTL, s.dev, nil, mcpSeed, s.logger)
 	if err != nil {
 		log.Fatal().Err(err).Msg("MCP authorizer init failed")

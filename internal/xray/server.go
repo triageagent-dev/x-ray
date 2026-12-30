@@ -30,6 +30,7 @@ type Server struct {
 	github        *githubAuth
 	azure         *azureAuth
 	google        *googleAuth
+	oidc          *oidcAuth
 	allowedOrigin string // CORS origin; empty = "*" (dev only)
 	basePath      string // path the server is mounted under ("/path"); "" at the host root
 	maxBodyBytes  int64  // request body cap for non-WS routes; 0 = unlimited
@@ -46,12 +47,18 @@ type ServerOption func(*serverOptions)
 
 type serverOptions struct {
 	google   GoogleOAuthConfig
+	oidc     OIDCOAuthConfig
 	basePath string
 }
 
 // WithGoogleOAuth turns on Google sign-in.
 func WithGoogleOAuth(cfg GoogleOAuthConfig) ServerOption {
 	return func(o *serverOptions) { o.google = cfg }
+}
+
+// WithOIDCOAuth turns on generic OpenID Connect sign-in.
+func WithOIDCOAuth(cfg OIDCOAuthConfig) ServerOption {
+	return func(o *serverOptions) { o.oidc = cfg }
 }
 
 // WithBasePath mounts the server under a path (BasePath of the public URL) for
@@ -73,6 +80,7 @@ func NewServer(logger zerolog.Logger, memory *MemoryStore, uiFS fs.FS, ghCfg Git
 		github:        newGitHubAuth(ghCfg),
 		azure:         newAzureAuth(azCfg),
 		google:        newGoogleAuth(o.google),
+		oidc:          newOIDCAuth(o.oidc),
 		allowedOrigin: allowedOrigin,
 		basePath:      o.basePath,
 		maxBodyBytes:  maxBodyBytes,
@@ -244,7 +252,7 @@ func (s *Server) limitBody(next http.Handler) http.Handler {
 // (same-origin browser), Authorization: Bearer (MCP clients, and a UI served
 // from another origin), and the WebSocket subprotocol (that UI's /v1/voice
 // upgrade, which cannot set headers).
-// Auth is disabled entirely when no GitHub client ID is configured.
+// Auth is disabled entirely when no sign-in provider is configured (--dev).
 func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Auth not configured — allow everything through.
@@ -357,18 +365,21 @@ func (s *Server) registerAuthRoutes() {
 	s.mux.HandleFunc("/v1/auth/entra/callback", s.azure.handleCallback)
 	s.mux.HandleFunc("/v1/auth/google", s.google.handleLogin)
 	s.mux.HandleFunc("/v1/auth/google/callback", s.google.handleCallback)
+	s.mux.HandleFunc("/v1/auth/oidc", s.oidc.handleLogin)
+	s.mux.HandleFunc("/v1/auth/oidc/callback", s.oidc.handleCallback)
 	s.mux.HandleFunc("/v1/auth/logout", s.github.handleLogout)
 
 	// /v1/auth/providers — which providers are configured, for rendering login
 	// buttons. Unauthenticated, so it returns only booleans: org/team/tenant
 	// restriction details are recon data and must not leak to anonymous callers
-	// (the login UI only consumes `github`/`azure`/`google`).
+	// (the login UI only consumes `github`/`azure`/`google`/`oidc`).
 	s.mux.HandleFunc("/v1/auth/providers", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
 			"github": s.github.cfg.ClientID != "",
 			"azure":  s.azure.cfg.ClientID != "",
 			"google": s.google.cfg.ClientID != "",
+			"oidc":   s.oidc.cfg.ClientID != "",
 		})
 	})
 
@@ -711,7 +722,7 @@ func (s *Server) getMemoryItemByID(id string) (*memoryGetOutput, error) {
 // provider-scoped SSO ID (pre-hash).
 // authDisabled reports that no sign-in provider is configured (--dev).
 func (s *Server) authDisabled() bool {
-	return s.github.cfg.ClientID == "" && s.azure.cfg.ClientID == "" && s.google.cfg.ClientID == ""
+	return s.github.cfg.ClientID == "" && s.azure.cfg.ClientID == "" && s.google.cfg.ClientID == "" && s.oidc.cfg.ClientID == ""
 }
 
 // devUser is the built-in user of a server with sign-in off. It is a real
