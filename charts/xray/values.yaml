@@ -570,6 +570,7 @@ google:
 # Restrict who may sign in with --oidc-group=GROUP. Without a group the server
 # refuses to start unless --allow-any-user. Redirect URI:
 # <publicURL>/v1/auth/oidc/callback
+# The issuer must use https (http only on localhost).
 # Authorize asks for openid profile email. Add --oidc-scopes=groups when the
 # issuer needs that scope to put groups on the ID token. A nested claim, such
 # as Keycloak's realm_access.roles, is --oidc-groups-claim=realm_access.roles.

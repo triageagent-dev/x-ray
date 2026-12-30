@@ -157,7 +157,7 @@ func parseOptions() *options {
 	flag.StringVar(&o.googleClientID, "google-client-id", "", "Google OAuth client ID")
 	flag.StringVar(&o.googleClientSecret, "google-client-secret", "", "Google OAuth client secret")
 	flag.StringVar(&o.googleDomain, "google-domain", "", "Required Google Workspace domain (the ID token's hd claim) for access")
-	flag.StringVar(&o.oidcIssuer, "oidc-issuer", "", "OIDC issuer URL (Authentik, Keycloak, Dex, …); endpoints come from discovery")
+	flag.StringVar(&o.oidcIssuer, "oidc-issuer", "", "OIDC issuer URL (Authentik, Keycloak, Dex, …), https except on localhost; endpoints come from discovery")
 	flag.StringVar(&o.oidcClientID, "oidc-client-id", "", "OIDC client ID")
 	flag.StringVar(&o.oidcClientSecret, "oidc-client-secret", "", "OIDC client secret")
 	flag.StringVar(&o.oidcGroup, "oidc-group", "", "Required OIDC group for access (the ID token's groups claim)")
@@ -305,6 +305,9 @@ func (o *options) checkSignIn() {
 	if o.oidcClientID != "" {
 		if o.oidcIssuer == "" || o.oidcClientSecret == "" {
 			log.Fatal().Msg("OIDC sign-in needs --oidc-issuer and --oidc-client-secret")
+		}
+		if err := xray.CheckOIDCIssuer(o.oidcIssuer); err != nil {
+			log.Fatal().Err(err).Msg("invalid --oidc-issuer")
 		}
 		if o.oidcGroup == "" {
 			if !o.allowAnyUser {

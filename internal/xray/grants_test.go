@@ -342,6 +342,11 @@ func TestPromptName_GoogleAddressKeepsOnlyTheLocalPart(t *testing.T) {
 	assert.Equal(t, "mallory", promptName("github:42", "mallory"))
 }
 
+func TestPromptName_OIDCAddressKeepsOnlyTheLocalPart(t *testing.T) {
+	assert.Equal(t, "alice", promptName("oidc:user-1", "alice@example.com"))
+	assert.Equal(t, "alice", promptName("oidc:user-1", "alice"))
+}
+
 func TestNewAccessGrants_BlankListFailsClosed(t *testing.T) {
 	for _, blank := range []string{",", " , ", " ,, "} {
 		_, err := NewAccessGrants(blank, "", "example.com")

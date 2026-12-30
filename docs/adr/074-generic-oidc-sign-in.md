@@ -18,6 +18,11 @@ ID, since `sub` is stable and the username and email can change.
 
 - **Endpoints come from discovery** at `{issuer}/.well-known/openid-configuration`.
   The discovery document's `issuer` must match `--oidc-issuer`.
+- **The issuer must use `https`.** The signing keys come from it, so whoever can
+  change that traffic can sign in as anyone. The server refuses to start with an
+  `http` issuer, and refuses discovery whose authorization, token or JWKS endpoint
+  is `http`, or a redirect to one. `http` is accepted only on `localhost`, a name
+  under `.localhost` (RFC 6761) or a loopback address, for local development.
 - **The ID token signature is verified against the issuer JWKS.** Unlike Google
   (ADR-063), a generic issuer is not a single trusted token endpoint we hard-code.
   RS256/384/512 and ES256/384/512 are accepted. `iss`, `aud`, `exp`, `nonce` and

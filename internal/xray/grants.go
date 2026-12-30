@@ -206,9 +206,10 @@ func isASCII(s string) bool {
 }
 
 // promptName is the name a model is told: a Google session is named by its full
-// address for the grants, but only the local part goes into a prompt.
+// address for the grants, and an OIDC one by its address when the issuer sends no
+// username, but only the local part goes into a prompt.
 func promptName(userID, username string) string {
-	if isGoogleSession(userID) {
+	if isGoogleSession(userID) || strings.HasPrefix(userID, "oidc:") {
 		local, _, _ := strings.Cut(username, "@")
 		return local
 	}

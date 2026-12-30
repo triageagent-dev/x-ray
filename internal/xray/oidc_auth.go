@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -42,8 +43,43 @@ type OIDCOAuthConfig struct {
 	UICallbackOrigins []string
 }
 
-// oidcHTTP bounds discovery, token exchange and JWKS fetches.
-var oidcHTTP = &http.Client{Timeout: 10 * time.Second}
+// oidcHTTP bounds discovery, token exchange and JWKS fetches. A redirect is held
+// to the same rule as the URL it came from (checkOIDCURL).
+var oidcHTTP = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return checkOIDCURL(req.URL.String())
+	},
+}
+
+// CheckOIDCIssuer refuses an issuer that is not https. The signing keys come from
+// the issuer, so whoever can change that traffic can sign in as anyone.
+func CheckOIDCIssuer(issuer string) error { return checkOIDCURL(issuer) }
+
+// checkOIDCURL accepts an https URL, or an http one on this machine for local
+// development: localhost, a name under .localhost (RFC 6761) or a loopback address.
+func checkOIDCURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("%q is not an absolute URL", raw)
+	}
+	if u.Scheme == "https" || (u.Scheme == "http" && isLocalHost(u.Hostname())) {
+		return nil
+	}
+	return fmt.Errorf("%q must use https (http is allowed only on localhost)", raw)
+}
+
+func isLocalHost(host string) bool {
+	host = strings.ToLower(host)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 
 type oidcDiscovery struct {
 	Issuer                string `json:"issuer"`
@@ -152,19 +188,24 @@ func (o *oidcAuth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "OIDC discovery failed", http.StatusBadGateway)
 		return
 	}
+	authorize, err := url.Parse(disc.AuthorizationEndpoint)
+	if err != nil {
+		http.Error(w, "OIDC discovery failed", http.StatusBadGateway)
+		return
+	}
 	state, nonce, verifier := o.newState(resolveUIOrigin(r.URL.Query().Get("ui"), o.cfg.UICallbackOrigins))
 	setStateCookie(w, BasePath(o.cfg.PublicURL), state)
-	q := url.Values{
-		"client_id":             {o.cfg.ClientID},
-		"response_type":         {"code"},
-		"redirect_uri":          {o.callbackURL()},
-		"scope":                 {oidcScope(o.cfg.Scopes)},
-		"state":                 {state},
-		"nonce":                 {nonce},
-		"code_challenge":        {oidcPKCEChallenge(verifier)},
-		"code_challenge_method": {"S256"},
-	}
-	http.Redirect(w, r, disc.AuthorizationEndpoint+"?"+q.Encode(), http.StatusFound)
+	q := authorize.Query() // the endpoint may carry a query of its own
+	q.Set("client_id", o.cfg.ClientID)
+	q.Set("response_type", "code")
+	q.Set("redirect_uri", o.callbackURL())
+	q.Set("scope", oidcScope(o.cfg.Scopes))
+	q.Set("state", state)
+	q.Set("nonce", nonce)
+	q.Set("code_challenge", oidcPKCEChallenge(verifier))
+	q.Set("code_challenge_method", "S256")
+	authorize.RawQuery = q.Encode()
+	http.Redirect(w, r, authorize.String(), http.StatusFound)
 }
 
 func (o *oidcAuth) handleCallback(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +259,9 @@ func (o *oidcAuth) discovery() (oidcDiscovery, error) {
 	if o.cfg.Issuer == "" {
 		return oidcDiscovery{}, fmt.Errorf("no OIDC issuer")
 	}
+	if err := CheckOIDCIssuer(o.cfg.Issuer); err != nil {
+		return oidcDiscovery{}, err
+	}
 	resp, err := oidcHTTP.Get(o.cfg.Issuer + "/.well-known/openid-configuration")
 	if err != nil {
 		return oidcDiscovery{}, err
@@ -239,6 +283,11 @@ func (o *oidcAuth) discovery() (oidcDiscovery, error) {
 	}
 	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" || d.JWKSURI == "" {
 		return oidcDiscovery{}, fmt.Errorf("OIDC discovery is missing an endpoint")
+	}
+	for _, endpoint := range []string{d.AuthorizationEndpoint, d.TokenEndpoint, d.JWKSURI} {
+		if err := checkOIDCURL(endpoint); err != nil {
+			return oidcDiscovery{}, fmt.Errorf("OIDC discovery endpoint: %w", err)
+		}
 	}
 	o.disc = d
 	return d, nil

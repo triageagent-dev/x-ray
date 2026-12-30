@@ -365,6 +365,79 @@ func TestOIDCDiscovery_RejectsIssuerMismatch(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestCheckOIDCIssuer_RequiresHTTPSExceptOnThisMachine(t *testing.T) {
+	for _, ok := range []string{
+		"https://auth.example/application/o/xray/", "HTTPS://auth.example",
+		"http://localhost:9000", "http://authentik.localhost:9000/application/o/xray/",
+		"http://127.0.0.1:5556/dex", "http://[::1]:5556",
+	} {
+		assert.NoError(t, CheckOIDCIssuer(ok), ok)
+	}
+	for _, bad := range []string{
+		"http://auth.example", "http://10.0.0.5:9000", "http://localhost.evil.example",
+		"http://notlocalhost", "http://127.0.0.1.evil.example", "http://localhost@evil.example",
+		"ftp://localhost", "auth.example", "https://", "",
+	} {
+		assert.Error(t, CheckOIDCIssuer(bad), bad)
+	}
+}
+
+// oidcDiscoveryServer serves a discovery document changed by mutate.
+func oidcDiscoveryServer(t *testing.T, mutate func(d map[string]string)) string {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		d := map[string]string{
+			"issuer":                 srv.URL,
+			"authorization_endpoint": srv.URL + "/authorize",
+			"token_endpoint":         srv.URL + "/token",
+			"jwks_uri":               srv.URL + "/jwks",
+		}
+		mutate(d)
+		json.NewEncoder(w).Encode(d) //nolint:errcheck
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestOIDCDiscovery_RefusesAnEndpointWithoutHTTPS(t *testing.T) {
+	_, err := newTestOIDCAuth(oidcDiscoveryServer(t, func(map[string]string) {})).discovery()
+	require.NoError(t, err, "loopback endpoints are allowed")
+	for _, key := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri"} {
+		t.Run(key, func(t *testing.T) {
+			o := newTestOIDCAuth(oidcDiscoveryServer(t, func(d map[string]string) { d[key] = "http://auth.example/x" }))
+			_, err := o.discovery()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "must use https")
+			w := httptest.NewRecorder()
+			o.handleLogin(w, httptest.NewRequest(http.MethodGet, "/v1/auth/oidc", nil))
+			assert.Equal(t, http.StatusBadGateway, w.Code)
+		})
+	}
+}
+
+func TestOIDCDiscovery_RefusesARedirectToHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://auth.example"+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	_, err := newTestOIDCAuth(srv.URL).discovery()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must use https")
+}
+
+func TestOIDCLogin_KeepsTheQueryOfTheAuthorizationEndpoint(t *testing.T) {
+	o := newTestOIDCAuth(oidcDiscoveryServer(t, func(d map[string]string) { d["authorization_endpoint"] += "?tenant=a%26b" }))
+	w := httptest.NewRecorder()
+	o.handleLogin(w, httptest.NewRequest(http.MethodGet, "/v1/auth/oidc", nil))
+	require.Equal(t, http.StatusFound, w.Code)
+	loc, err := url.Parse(w.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "a&b", loc.Query().Get("tenant"))
+	assert.Equal(t, testOIDCClient, loc.Query().Get("client_id"))
+	assert.NotEmpty(t, loc.Query().Get("state"))
+}
+
 func TestServer_OIDCRoutesAndProvider(t *testing.T) {
 	f := startFakeOIDC(t)
 	s := NewServer(zerolog.Nop(), NewMemoryStore(), nil, GitHubOAuthConfig{}, AzureOAuthConfig{}, "", 0, nil,
